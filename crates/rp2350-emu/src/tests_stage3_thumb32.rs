@@ -2445,83 +2445,6 @@ mod dp_register_misc {
         assert_eq!(c.reg(0), 0x0F_0E_0D_0C);
     }
 
-    /// Parallel add/sub with invalid par_op1 under signed modifier (line 1694).
-    #[test]
-    fn parallel_invalid_signed() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        // par_op1=011 → invalid for signed group
-        let hw0: u16 = 0xFAB0u16 | 1;
-        let hw1: u16 = 0xF000u16 | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
-    /// Parallel add/sub with invalid par_op1 under unsigned modifier (line 1704).
-    #[test]
-    fn parallel_invalid_unsigned() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        let hw0: u16 = 0xFAB0u16 | 1;
-        let hw1: u16 = 0xF000u16 | (0b100 << 4) | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
-    /// Parallel add/sub with invalid par_op2 under reserved modifier (line 1710).
-    #[test]
-    fn parallel_invalid_par_op2_reserved() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        // par_op2 = 011 (reserved)
-        let hw0: u16 = 0xFA90u16 | 1;
-        let hw1: u16 = 0xF000u16 | (0b011 << 4) | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
-    /// parallel_signed_16 with invalid op (line 1726).
-    #[test]
-    fn parallel_signed_16_invalid_op() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        // par_op1=011 (invalid for signed-16 group, routes via Q modifier)
-        let hw0: u16 = 0xFAB0u16 | 1;
-        let hw1: u16 = 0xF000u16 | (0b001 << 4) | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
-    /// parallel_unsigned_16 invalid op (line 1756).
-    #[test]
-    fn parallel_unsigned_16_invalid_op() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        // par_op1=011 unsigned
-        let hw0: u16 = 0xFAB0u16 | 1;
-        let hw1: u16 = 0xF000u16 | (0b101 << 4) | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
-    /// parallel_signed_8 invalid op (line 1806).
-    #[test]
-    fn parallel_signed_8_invalid_op() {
-        let mut c = CortexM33::for_test(0);
-        c.set_reg(1, 0);
-        c.set_reg(2, 0);
-        // par_op1=011 for signed-8 group (only 000/100 valid)
-        let hw0: u16 = 0xFAB0u16 | 1;
-        let hw1: u16 = 0xF000u16 | 2u16;
-        let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 1);
-    }
-
     /// Parallel signed 8 SUB (par_op1=100, par_op2=000).
     #[test]
     fn parallel_ssub8() {
@@ -4599,5 +4522,74 @@ mod worker_bus_exec {
         pc += 0x100;
 
         let _ = pc;
+    }
+}
+
+// ===========================================================================
+// DSP instructions that were undefined, or executed without an effect.
+// The encodings come from arm-none-eabi-as.
+// ===========================================================================
+mod packed_dsp {
+    use super::*;
+
+    #[test]
+    fn packed_results_match_the_architecture() {
+        // hw0, hw1, R1, R2, expected R0, expected Q
+        let cases: &[(u16, u16, u32, u32, u32, bool)] = &[
+            // pkhbt r0,r1,r2,lsl #16
+            (0xEAC1, 0x4002, 0x1111_2222, 0x3333_4444, 0x4444_2222, false),
+            // pkhtb r0,r1,r2,asr #16
+            (0xEAC1, 0x4022, 0x1111_2222, 0x3333_4444, 0x1111_3333, false),
+            // pkhtb r0,r1,r2,asr #32
+            (0xEAC1, 0x0022, 0x1111_2222, 0x8000_0000, 0x1111_FFFF, false),
+            // uqadd8 r0,r1,r2
+            (0xFA81, 0xF052, 0xF010_8001, 0x2010_80FF, 0xFF20_FFFF, false),
+            // qadd8 r0,r1,r2
+            (0xFA81, 0xF012, 0x7F80_10FF, 0x01FF_1001, 0x7F80_2000, false),
+            // uhadd8 r0,r1,r2
+            (0xFA81, 0xF062, 0xFF01_0203, 0xFF01_0404, 0xFF01_0303, false),
+            // shsub8 r0,r1,r2
+            (0xFAC1, 0xF022, 0x0080_7F05, 0x017F_8002, 0xFF80_7F01, false),
+            // uqsub8 r0,r1,r2
+            (0xFAC1, 0xF052, 0x1020_3040, 0x2010_3041, 0x0010_0000, false),
+            // qsub8 r0,r1,r2
+            (0xFAC1, 0xF012, 0x807F_0500, 0x01FF_0380, 0x807F_027F, false),
+            // shadd8 r0,r1,r2
+            (0xFA81, 0xF022, 0x7F80_FF02, 0x7F80_0003, 0x7F80_FF02, false),
+            // uhsub8 r0,r1,r2
+            (0xFAC1, 0xF062, 0x00FF_1005, 0xFF00_2002, 0x807F_F801, false),
+            // ssat16 r0,#8,r1
+            (0xF321, 0x0007, 0x0100_FF00, 0x0000_0000, 0x007F_FF80, true),
+            // usat16 r0,#8,r1
+            (0xF3A1, 0x0008, 0x0100_FFFF, 0x0000_0000, 0x00FF_0000, true),
+        ];
+        for &(hw0, hw1, r1, r2, expected, q) in cases {
+            let mut c = CortexM33::for_test(0);
+            c.set_reg(1, r1);
+            c.set_reg(2, r2);
+            c.regs.set_ge_flags(0b1010);
+            c.execute_one_wide(hw0, hw1);
+            assert_eq!(c.reg(0), expected, "{hw0:04x} {hw1:04x}");
+            assert_eq!(c.regs.flag_q(), q, "{hw0:04x} {hw1:04x}");
+            // Only the plain parallel operations write GE.
+            assert_eq!(c.regs.ge_flags(), 0b1010, "{hw0:04x} {hw1:04x}");
+        }
+    }
+
+    #[test]
+    fn unallocated_parallel_encodings_fault() {
+        let encodings = [
+            (0xFAB1u16, 0xF002u16),
+            (0xFAB1, 0xF012),
+            (0xFAB1, 0xF042),
+            (0xFAB1, 0xF052),
+            (0xFA91, 0xF032),
+            (0xFA91, 0xF072),
+        ];
+        for (hw0, hw1) in encodings {
+            let mut c = CortexM33::for_test(0);
+            c.execute_one_wide(hw0, hw1);
+            assert!(c.pending_fault.is_some(), "{hw0:04x} {hw1:04x}");
+        }
     }
 }

@@ -47,6 +47,13 @@ public release simply ships those current versions.
   `VSTR.64` / `VLDM.64` / `VSTM.64` memory transfers aliasing `D0..D15`
   onto `S0..S31`, while keeping unsupported double-precision arithmetic
   faulting with `UsageFault`.
+- **`rp2350-emu` Cortex-M33 DSP instructions**: Implemented `PKHBT` and
+  `PKHTB`. The saturating and halving byte operations (`QADD8`, `QSUB8`,
+  `SHADD8`, `SHSUB8`, `UQADD8`, `UQSUB8`, `UHADD8`, `UHSUB8`) executed
+  without an effect. `SSAT16` and `USAT16` ran as a 32-bit saturation
+  with `ASR #32`. Unallocated parallel encodings now raise a
+  `UsageFault`. The two-cycle cost of `PKHxx`, `SSAT16` and `USAT16` is
+  assumed, not measured.
 - **`rp2350-emu` DMA trigger aliases and transfer counts**: Decoded
   trigger writes at the last word of each control-block alias
   (`AL1_TRANS_COUNT_TRIG` at `0x1c`, `AL2_WRITE_ADDR_TRIG` at `0x2c`),

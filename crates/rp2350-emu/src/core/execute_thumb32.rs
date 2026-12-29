@@ -310,6 +310,19 @@ impl CortexM33 {
                 self.regs.r[rd] = (self.regs.r[rd] & 0xFFFF) | (imm16 << 16);
                 1 // M33 measured: 1 cycle
             }
+            // SSAT16 (0b10010) / USAT16 (0b11010) use the encoding of a zero ASR shift.
+            0b10010 | 0b11010 if hw1 & 0x70C0 == 0 => {
+                let limit = 1i32 << (hw1 & 0xF);
+                let min = if op == 0b10010 { -limit } else { 0 };
+                let low = self.regs.r[rn] as i16 as i32;
+                let high = (self.regs.r[rn] >> 16) as i16 as i32;
+                let (sat_low, sat_high) = (low.clamp(min, limit - 1), high.clamp(min, limit - 1));
+                if (sat_low, sat_high) != (low, high) {
+                    self.regs.set_flag_q();
+                }
+                self.regs.r[rd] = (sat_low as u16 as u32) | ((sat_high as u16 as u32) << 16);
+                2 // Assumed equal to the other DSP operations. Not measured.
+            }
             // SSAT — signed saturate (LSL: op=0b10000, ASR: op=0b10010)
             0b10000 | 0b10010 => {
                 let sat_bit = ((hw1 & 0x1F) + 1) as u32;
@@ -490,6 +503,16 @@ impl CortexM33 {
                     }
                 }
                 cy
+            }
+            // PKHBT (LSL) / PKHTB (ASR)
+            0b0110 if !s && shift_type & 1 == 0 => {
+                let (top, bottom) = if shift_type == 0 {
+                    (shifted, self.regs.r[rn])
+                } else {
+                    (self.regs.r[rn], shifted)
+                };
+                self.regs.r[rd] = (top & 0xFFFF_0000) | (bottom & 0xFFFF);
+                2 // Assumed equal to the other DSP operations. Not measured.
             }
             // ADD / CMN
             0b1000 => {
@@ -1583,6 +1606,9 @@ impl CortexM33 {
                 let rn = (hw0 & 0xF) as usize;
                 let par_op1 = ((hw0 >> 4) & 0x7) as u8;
                 let par_op2 = ((hw1 >> 4) & 0x7) as u8;
+                if par_op1 & 0x3 == 0x3 || par_op2 & 0x3 == 0x3 {
+                    return self.thumb32_undefined(hw0, hw1, bus);
+                }
                 return self.thumb32_parallel_add_sub(rd, rn, rm, par_op1, par_op2);
             }
             // hw1[7]=1: misc (REV/CLZ) or saturating (QADD/SEL)
@@ -1850,32 +1876,15 @@ impl CortexM33 {
         // par_op2 = hw1[6:4] = modifier (signed/Q/halving/unsigned/UQ/UH)
         let a = self.regs.r[rn];
         let b = self.regs.r[rm];
-        match par_op2 {
-            // Signed variants
-            0b000 => match par_op1 {
-                0b001 | 0b010 | 0b110 | 0b101 => {
-                    self.parallel_signed_16(rd, a, b, par_op1, false, false)
-                }
-                0b000 | 0b100 => self.parallel_signed_8(rd, a, b, par_op1),
-                _ => 1,
-            },
-            // Q-saturating signed (16-bit only)
-            0b001 => self.parallel_signed_16(rd, a, b, par_op1, true, false),
-            // Halving signed (16-bit only)
-            0b010 => self.parallel_signed_16(rd, a, b, par_op1, false, true),
-            // Unsigned variants
-            0b100 => match par_op1 {
-                0b001 | 0b010 | 0b110 | 0b101 => {
-                    self.parallel_unsigned_16(rd, a, b, par_op1, false, false)
-                }
-                0b000 | 0b100 => self.parallel_unsigned_8(rd, a, b, par_op1),
-                _ => 1,
-            },
-            // Q-saturating unsigned (16-bit only)
-            0b101 => self.parallel_unsigned_16(rd, a, b, par_op1, true, false),
-            // Halving unsigned (16-bit only)
-            0b110 => self.parallel_unsigned_16(rd, a, b, par_op1, false, true),
-            _ => 1,
+        if par_op1 & 0b011 == 0 {
+            return self.parallel_8(rd, a, b, par_op1, par_op2);
+        }
+        let saturating = par_op2 & 0b011 == 0b001;
+        let halving = par_op2 & 0b011 == 0b010;
+        if par_op2 & 0b100 == 0 {
+            self.parallel_signed_16(rd, a, b, par_op1, saturating, halving)
+        } else {
+            self.parallel_unsigned_16(rd, a, b, par_op1, saturating, halving)
         }
     }
 
@@ -1896,8 +1905,7 @@ impl CortexM33 {
             0b001 => (a_lo + b_lo, a_hi + b_hi), // ADD16
             0b010 => (a_lo - b_hi, a_hi + b_lo), // ASX
             0b110 => (a_lo + b_hi, a_hi - b_lo), // SAX
-            0b101 => (a_lo - b_lo, a_hi - b_hi), // SUB16
-            _ => return 1,
+            _ => (a_lo - b_lo, a_hi - b_hi),     // SUB16
         };
         let (lo, hi) = if sat {
             (r_lo.clamp(-32768, 32767), r_hi.clamp(-32768, 32767))
@@ -1940,8 +1948,7 @@ impl CortexM33 {
             0b001 => (a_lo as i32 + b_lo as i32, a_hi as i32 + b_hi as i32), // ADD16
             0b010 => (a_lo as i32 - b_hi as i32, a_hi as i32 + b_lo as i32), // ASX
             0b110 => (a_lo as i32 + b_hi as i32, a_hi as i32 - b_lo as i32), // SAX
-            0b101 => (a_lo as i32 - b_lo as i32, a_hi as i32 - b_hi as i32), // SUB16
-            _ => return 1,
+            _ => (a_lo as i32 - b_lo as i32, a_hi as i32 - b_hi as i32),     // SUB16
         };
         let (lo, hi) = if sat {
             (
@@ -2014,53 +2021,40 @@ impl CortexM33 {
         2 // M33 measured: 2 cycles (DSP hardware)
     }
 
-    fn parallel_signed_8(&mut self, rd: usize, a: u32, b: u32, op: u8) -> u32 {
+    fn parallel_8(&mut self, rd: usize, a: u32, b: u32, op: u8, modifier: u8) -> u32 {
+        let subtract = op == 0b100;
+        let unsigned = modifier & 0b100 != 0;
+        let (min, max) = if unsigned { (0, 255) } else { (-128, 127) };
+        let lane = |value: u32, i: u32| {
+            let byte = (value >> (i * 8)) as u8;
+            if unsigned {
+                byte as i32
+            } else {
+                byte as i8 as i32
+            }
+        };
         let mut result = 0u32;
         let mut ge = 0u32;
         for i in 0..4u32 {
-            let a_byte = ((a >> (i * 8)) & 0xFF) as i8 as i32;
-            let b_byte = ((b >> (i * 8)) & 0xFF) as i8 as i32;
-            let r = match op {
-                0b000 => a_byte + b_byte,
-                0b100 => a_byte - b_byte,
-                _ => return 1,
+            let (x, y) = (lane(a, i), lane(b, i));
+            let exact = if subtract { x - y } else { x + y };
+            // GE is the carry of an unsigned addition. For the rest it means "not negative".
+            let ge_lane = if unsigned && !subtract {
+                exact > max
+            } else {
+                exact >= 0
             };
-            if r >= 0 {
-                ge |= 1 << i;
-            }
-            result |= ((r as u8) as u32) << (i * 8);
-        }
-        self.regs.set_ge_flags(ge);
-        self.regs.r[rd] = result;
-        2 // M33 measured: 2 cycles (DSP hardware)
-    }
-
-    fn parallel_unsigned_8(&mut self, rd: usize, a: u32, b: u32, op: u8) -> u32 {
-        let mut result = 0u32;
-        let mut ge = 0u32;
-        for i in 0..4u32 {
-            let a_byte = (a >> (i * 8)) & 0xFF;
-            let b_byte = (b >> (i * 8)) & 0xFF;
-            let r: i32 = match op {
-                0b000 => (a_byte + b_byte) as i32,
-                0b100 => a_byte as i32 - b_byte as i32,
-                _ => return 1,
+            ge |= (ge_lane as u32) << i;
+            let lane_result = match modifier & 0b011 {
+                0b001 => exact.clamp(min, max),
+                0b010 => exact >> 1,
+                _ => exact,
             };
-            match op {
-                0b000 => {
-                    if r >= 0x100 {
-                        ge |= 1 << i;
-                    }
-                }
-                _ => {
-                    if r >= 0 {
-                        ge |= 1 << i;
-                    }
-                }
-            }
-            result |= ((r as u32) & 0xFF) << (i * 8);
+            result |= (lane_result as u8 as u32) << (i * 8);
         }
-        self.regs.set_ge_flags(ge);
+        if modifier & 0b011 == 0 {
+            self.regs.set_ge_flags(ge);
+        }
         self.regs.r[rd] = result;
         2 // M33 measured: 2 cycles (DSP hardware)
     }
