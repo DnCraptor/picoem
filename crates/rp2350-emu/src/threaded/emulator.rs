@@ -780,7 +780,11 @@ fn core_worker_body(
         // Merge coordinator-/peer-asserted IRQs into this core's NVIC.
         // `take_irq_pending` is an `AcqRel` swap-to-zero — the non-zero
         // return is the consume-and-merge trigger (LLD V7 §2).
-        let pending = shared.atomics.take_irq_pending(idx);
+        let mut pending = shared.atomics.take_irq_pending(idx);
+        // The FIFO's line, as `Emulator::route_fifo_irqs` has it
+        if shared.sio.fifo_irq(idx) && !core.ppb.is_irq_active(crate::irq::IRQ_SIO_IRQ_FIFO) {
+            pending |= 1 << crate::irq::IRQ_SIO_IRQ_FIFO;
+        }
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
         }
@@ -1427,6 +1431,26 @@ mod tests {
             !threaded.shared.atomics.is_wfe_waiting(0),
             "FIFO push hook must wake core 0 from WFE"
         );
+    }
+
+    /// The interrupt of the FIFO, as in the serial runtime: once for each word.
+    #[test]
+    fn fifo_push_interrupts_peer() {
+        use crate::tests::{FIFO_TAKEN, fifo_irq_emu};
+        let mut emu = fifo_irq_emu(true);
+        emu.bus.write32(0xD000_0054, 10, 0);
+        let mut threaded = ThreadedEmulator::from_emulator(emu);
+        threaded.run_quanta(20);
+        assert_eq!(threaded.shared.memory.read32(FIFO_TAKEN), 10);
+        {
+            use crate::core::CoreBus;
+            let mut bus = WorkerBus::new(0, threaded.shared.clone());
+            bus.write32(0xD000_0054, 200, 0);
+            bus.write32(0xD000_0054, 3000, 0);
+        }
+        threaded.run_quanta(40);
+        assert_eq!(threaded.shared.memory.read32(FIFO_TAKEN), 3210);
+        assert_eq!(threaded.shared.memory.read32(FIFO_TAKEN + 4), 3);
     }
 
     // ----- §11 item 17: spinlock contention -----------------------------

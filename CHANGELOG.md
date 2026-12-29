@@ -90,6 +90,16 @@ public release simply ships those current versions.
 
 ### Fixed
 
+- **SIO FIFO interrupt**: a word in the FIFO between the cores raises the
+  receiver's own line, IRQ 25 of the RP2350, 15 or 16 of the RP2040, as a
+  level of `FIFO_ST`'s VLD, WOF and ROE. The serial runtimes and the threaded
+  RP2350 had only the event for WFE, so that the pico-sdk's
+  `multicore_lockout_start_blocking()` waited for ever: a firmware with a
+  second core hung at its first write to the flash.
+- **`picoem-common` PIO**: `FDEBUG.TXSTALL` and `RXSTALL` are set by a state
+  machine that waits for its FIFO. They were always 0, and a firmware that
+  waits for the end of a transfer by TXSTALL hung. TXOVER and RXUNDER are
+  still not modelled.
 - The SPI SD card requires a complete CMD32, CMD33, CMD38 sequence for
   each erase. CMD13 reports a failed write. Folder-backed FAT32 partitions
   fit within the capacity reported by CMD9.

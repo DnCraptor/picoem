@@ -447,6 +447,12 @@ impl Sio {
         (vld as u32) | ((rdy as u32) << 1) | ((wof as u32) << 2) | ((roe as u32) << 3)
     }
 
+    /// The level of `core`'s own FIFO line, SIO_IRQ_PROC0 or 1: VLD, WOF or
+    /// ROE of its FIFO_ST (RP2040 datasheet §2.3.1.4).
+    pub(crate) fn fifo_irq(&self, core: usize) -> bool {
+        self.fifo_st_read(core) & 0b1101 != 0
+    }
+
     fn fifo_st_write(&mut self, val: u32, core: usize) {
         if val & 0x4 != 0 {
             self.fifo_wof[core] = false;

@@ -35141,3 +35141,120 @@ fn dma_paced_by_a_pwm_slice() {
     let done = bus.read32(DMA + 0x400, 0);
     assert_eq!(done & 3, 3, "INTR of both");
 }
+
+// ----- SIO_IRQ_FIFO -----
+
+/// The sum of the words that the handler took, and how often it ran.
+pub(crate) const FIFO_TAKEN: u32 = 0x2000_3000;
+
+/// Core 1 waits in a loop, with a handler for its FIFO that takes one word
+/// each time and does not ask how many there are. Core 0 is halted.
+pub(crate) fn fifo_irq_emu(enabled: bool) -> Emulator {
+    let mut emu = Emulator::new(Config::default());
+    let (vectors, handler, main) = (0x2000_1000, 0x2000_1400, 0x2000_1500);
+    emu.poke(vectors + (16 + 25) * 4, handler + 1);
+    for (i, word) in [
+        0x6D81_4805, // ldr r0, =SIO_BASE; ldr r1, [r0, #0x58]
+        0x6813_4A05, // ldr r2, =FIFO_TAKEN; ldr r3, [r2]
+        0x6013_185B, // adds r3, r3, r1; str r3, [r2]
+        0x3301_6853, // ldr r3, [r2, #4]; adds r3, #1
+        0x4770_6053, // str r3, [r2, #4]; bx lr
+        0xBF00_BF00, // nop; nop
+        0xD000_0000,
+        FIFO_TAKEN,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        emu.poke(handler + i as u32 * 4, word);
+    }
+    emu.poke(main, 0xE7FE_E7FE); // b .
+    emu.core_mut(0).halt();
+    let core = emu.core_mut(1);
+    core.ppb.vtor = vectors;
+    if enabled {
+        core.ppb.write32(0xE000_E100, 1 << 25); // NVIC_ISER0
+    }
+    core.regs.msp = 0x2000_3F00;
+    core.regs.r[13] = 0x2000_3F00;
+    core.regs.set_pc(main);
+    core.regs.xpsr = 1 << 24;
+    core.wake();
+    emu
+}
+
+/// A word for the other core raises that core's interrupt. The line is a
+/// level: the handler comes once for each word it is left with, and not once
+/// more for a word that came while it ran.
+#[test]
+fn fifo_interrupt_comes_for_each_word() {
+    for quantum in [1, 3, 7, 64, 256] {
+        let mut emu = fifo_irq_emu(true);
+        emu.step_quantum = quantum;
+        for word in [10, 200, 3000] {
+            emu.bus.write32(FIFO_WR, word, 0);
+        }
+        emu.run(4000).unwrap();
+        assert_eq!(emu.peek(FIFO_TAKEN), 3210, "quantum {quantum}");
+        assert_eq!(emu.peek(FIFO_TAKEN + 4), 3, "quantum {quantum}");
+        assert_eq!(emu.core_mut(1).regs.ipsr(), 0);
+        assert_eq!(
+            emu.core_mut(0).ppb.nvic_ispr[0].load(Ordering::Relaxed) & (1 << 25),
+            0,
+            "the sender has its own line"
+        );
+    }
+}
+
+/// A write to NVIC_ICPR0 by core 1's firmware.
+fn clear_pending_fifo_irq(emu: &mut Emulator) {
+    emu.core_mut(1).ppb.write32(0xE000_E280, 1 << 25);
+    emu.bus.atomics.clear_irq(1, 25);
+}
+
+/// What the SDK's `irq_set_enabled` does: a word that is there already pends
+/// the interrupt again after the clear.
+#[test]
+fn fifo_interrupt_pends_again_when_it_is_enabled_later() {
+    let mut emu = fifo_irq_emu(false);
+    emu.bus.write32(FIFO_WR, 5, 0);
+    emu.run(1000).unwrap();
+    assert_eq!(emu.peek(FIFO_TAKEN + 4), 0, "not enabled");
+    clear_pending_fifo_irq(&mut emu);
+    emu.core_mut(1).ppb.write32(0xE000_E100, 1 << 25);
+    emu.run(1000).unwrap();
+    assert_eq!(emu.peek(FIFO_TAKEN), 5);
+    assert_eq!(emu.peek(FIFO_TAKEN + 4), 1);
+}
+
+/// A read from the empty FIFO raises it as well, until ROE is cleared.
+#[test]
+fn fifo_interrupt_is_raised_by_the_sticky_errors() {
+    let mut emu = fifo_irq_emu(false);
+    let pending = |emu: &mut Emulator| {
+        clear_pending_fifo_irq(emu);
+        emu.run(256).unwrap();
+        emu.core_mut(1).ppb.nvic_ispr[0].load(Ordering::Relaxed) & (1 << 25) != 0
+    };
+    assert!(!pending(&mut emu));
+    emu.bus.read32(0xD000_0058, 1); // FIFO_RD
+    assert!(pending(&mut emu));
+    emu.bus.write32(0xD000_0050, 1 << 3, 1); // FIFO_ST, ROE
+    assert!(!pending(&mut emu));
+}
+
+/// A Hazard3 sees the line itself, which goes down with the last word.
+#[test]
+fn fifo_interrupt_line_of_a_hazard3() {
+    let mut emu = crate::EmulatorBuilder::new(Config::default())
+        .arch(crate::Arch::RiscV)
+        .build()
+        .unwrap();
+    emu.bus.write32(FIFO_WR, 5, 0);
+    emu.step().unwrap();
+    assert_eq!(emu.bus.atomics.irq_pending_load(0) & (1 << 25), 0);
+    assert_ne!(emu.bus.atomics.irq_pending_load(1) & (1 << 25), 0);
+    emu.bus.read32(0xD000_0058, 1);
+    emu.step().unwrap();
+    assert_eq!(emu.bus.atomics.irq_pending_load(1) & (1 << 25), 0);
+}

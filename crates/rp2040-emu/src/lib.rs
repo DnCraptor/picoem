@@ -832,6 +832,18 @@ impl Emulator {
                 }
             }
         }
+        // The FIFO between the cores has a line for each of them. It is a
+        // level: pended again when the handler has left something there, but
+        // not while the handler is at it.
+        for (core, irq) in [crate::irq::IRQ_SIO_IRQ_PROC0, crate::irq::IRQ_SIO_IRQ_PROC1]
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.cores[core].regs.ipsr() == irq + 16;
+            if self.bus.sio.fifo_irq(core) && !active {
+                self.bus.nvics[core].set_pending(irq as u8);
+            }
+        }
     }
 
     /// Per HLD 2026.04.26 V5 §5.2.3: advance each core's SysTick by
@@ -2158,6 +2170,57 @@ mod stage5_lib_residue {
         let _ = emu.step().unwrap();
         // After the slow path drains, both NVICs see line 0 pending.
         assert!(emu.bus.nvics[0].is_pending(0) || emu.bus.nvics[1].is_pending(0));
+    }
+
+    /// Core 1 waits in a loop, with a handler for its FIFO that takes one
+    /// word each time: it comes once for each word that core 0 sends, on core
+    /// 1's own line.
+    #[test]
+    fn fifo_interrupt_comes_for_each_word() {
+        const TAKEN: u32 = 0x2000_3000;
+        for quantum in [1, 3, 7, 64, 256] {
+            let mut emu = EmulatorBuilder::new(Config::default())
+                .step_quantum(quantum)
+                .build()
+                .unwrap();
+            let (vectors, handler, main) = (0x2000_1000, 0x2000_1400, 0x2000_1500);
+            emu.poke(vectors + (16 + 16) * 4, handler + 1);
+            for (i, word) in [
+                0x6D81_4805, // ldr r0, =SIO_BASE; ldr r1, [r0, #0x58]
+                0x6813_4A05, // ldr r2, =TAKEN; ldr r3, [r2]
+                0x6013_185B, // adds r3, r3, r1; str r3, [r2]
+                0x3301_6853, // ldr r3, [r2, #4]; adds r3, #1
+                0x4770_6053, // str r3, [r2, #4]; bx lr
+                0x46C0_46C0, // nop; nop
+                0xD000_0000,
+                TAKEN,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                emu.poke(handler + i as u32 * 4, word);
+            }
+            emu.poke(main, 0xE7FE_E7FE); // b .
+            emu.cores[0].halt();
+            emu.wake_core1();
+            emu.bus.ppb[1].vtor = vectors;
+            emu.bus.nvics[1].set_enabled(16);
+            emu.cores[1].regs.msp = 0x2000_3F00;
+            emu.cores[1].regs.r[13] = 0x2000_3F00;
+            emu.cores[1].regs.set_pc(main);
+            emu.cores[1].regs.xpsr = 1 << 24;
+
+            emu.bus.set_active_core(0);
+            for word in [10, 200, 3000] {
+                emu.bus.write32(0xD000_0054, word);
+            }
+            emu.run(4000).unwrap();
+            assert_eq!(emu.peek(TAKEN), 3210, "quantum {quantum}");
+            assert_eq!(emu.peek(TAKEN + 4), 3, "quantum {quantum}");
+            assert_eq!(emu.cores[1].regs.ipsr(), 0);
+            assert!(!emu.bus.nvics[0].is_pending(15) && !emu.bus.nvics[0].is_pending(16));
+            assert!(!emu.bus.nvics[1].is_pending(15) && !emu.bus.nvics[1].is_pending(16));
+        }
     }
 
     // ------------------- tick_systick (lines 812, 817) -------------------

@@ -365,6 +365,7 @@ impl PioBlock {
                     &mut self.shared_pin_values,
                     &mut self.shared_pin_dirs,
                 );
+                self.fdebug |= self.sm[i].fifo_stall() << i;
             }
         }
         self.merge_pin_outputs();
@@ -415,8 +416,10 @@ impl PioBlock {
                 .iter()
                 .all(|sm| !sm.enabled || sm.rests(irq_flags, gpio_in))
             {
-                for sm in &mut self.sm {
-                    sm.rest(left);
+                for (i, sm) in self.sm.iter_mut().enumerate() {
+                    if sm.rest(left) != 0 {
+                        self.fdebug |= sm.fifo_stall() << i;
+                    }
                 }
                 break;
             }
@@ -955,6 +958,7 @@ impl PioBlock {
                     &mut self.shared_pin_values,
                     &mut self.shared_pin_dirs,
                 );
+                self.fdebug |= self.sm[sm_idx].fifo_stall() << sm_idx;
             }
             // SMn_PINCTRL
             0x14 => {
@@ -1786,7 +1790,7 @@ mod tests {
                             sm.rx_fifo.level(),
                         )
                     });
-                    (sms, pio.irq_flags, pio.pad_out, pio.pad_oe)
+                    (sms, pio.irq_flags, pio.fdebug, pio.pad_out, pio.pad_oe)
                 };
                 assert_eq!(state(&pios[0]), state(&pios[1]), "after {n} clocks");
             }
@@ -2958,6 +2962,86 @@ mod tests {
         pio.fdebug = 0xFF;
         pio.write32(0x008, 0x11, 3);
         assert_eq!(pio.fdebug, 0xEE);
+    }
+
+    /// FDEBUG.TXSTALL is set by a SM that waits for its TX FIFO, stays set
+    /// when it goes on, and comes back after a clear for as long as it waits.
+    #[test]
+    fn fdebug_txstall_is_set_by_a_wait_for_the_tx_fifo() {
+        const TXSTALL_SM0: u32 = 1 << 24;
+        for step in [PioBlock::step, |pio: &mut PioBlock, pins| {
+            pio.step_n(1, pins)
+        }] {
+            // pull block; jmp 0
+            let mut pio = make_pio_with_program(&[0x80A0, 0x0000]);
+            pio.sm[0].tx_fifo.push(1);
+            step(&mut pio, 0);
+            step(&mut pio, 0);
+            assert_eq!(pio.read32(0x008), 0, "a word was there");
+            step(&mut pio, 0);
+            assert_eq!(pio.read32(0x008), TXSTALL_SM0, "the first stall");
+            pio.write32(0x008, TXSTALL_SM0, 0);
+            assert_eq!(pio.read32(0x008), 0, "cleared by a 1");
+            step(&mut pio, 0);
+            assert_eq!(pio.read32(0x008), TXSTALL_SM0, "it still waits");
+            pio.sm[0].tx_fifo.push(2);
+            step(&mut pio, 0);
+            assert!(!pio.sm[0].stalled);
+            assert_eq!(pio.read32(0x008), TXSTALL_SM0, "sticky");
+            // One that does not run does not set it again
+            step(&mut pio, 0);
+            step(&mut pio, 0);
+            assert!(pio.sm[0].stalled);
+            pio.set_sm_enabled(0, false);
+            pio.write32(0x008, TXSTALL_SM0, 0);
+            step(&mut pio, 0);
+            assert_eq!(pio.read32(0x008), 0, "disabled");
+        }
+    }
+
+    /// The same from an OUT with autopull, on another SM, and of a SM with a
+    /// divider that rests: not before its next cycle.
+    #[test]
+    fn fdebug_txstall_with_autopull_and_a_divider() {
+        let mut pio = PioBlock::new();
+        pio.instr_mem[0] = 0x6001; // out pins, 1
+        pio.sm[2].shiftctrl |= 1 << 17; // AUTOPULL, threshold 32
+        pio.sm[2].osr_count = 32;
+        pio.sm[2].clkdiv_int = 10;
+        pio.set_sm_enabled(2, true);
+        pio.step_n(100, 0);
+        assert!(pio.sm[2].stalled);
+        assert_eq!(pio.fdebug, 1 << 26);
+        pio.write32(0x008, 1 << 26, 0);
+        pio.step_n(9, 0);
+        assert_eq!(pio.fdebug, 0, "no cycle of the SM yet");
+        pio.step_n(1, 0);
+        assert_eq!(pio.fdebug, 1 << 26);
+    }
+
+    /// FDEBUG.RXSTALL is the same for a full RX FIFO; a wait for a pin sets
+    /// neither.
+    #[test]
+    fn fdebug_rxstall_is_set_by_a_wait_for_the_rx_fifo() {
+        let mut pio = make_pio_with_program(&[0x8020, 0x0000]); // push block; jmp 0
+        step_n(&mut pio, 8, 0);
+        assert_eq!(pio.fdebug, 0, "four words fit");
+        step_n(&mut pio, 1, 0);
+        assert_eq!(pio.fdebug, 1 << 0);
+
+        let mut pio = make_pio_with_program(&[0x2085]); // wait 1 gpio, 5
+        step_n(&mut pio, 3, 0);
+        assert!(pio.sm[0].stalled);
+        assert_eq!(pio.fdebug, 0);
+    }
+
+    /// An instruction written to SMn_INSTR that stalls sets it as well.
+    #[test]
+    fn fdebug_txstall_by_a_forced_instruction() {
+        let mut pio = PioBlock::new();
+        pio.write32(0x0D8 + 0x18, 0x80A0, 0); // SM1_INSTR: pull block
+        assert!(pio.sm[1].stalled);
+        assert_eq!(pio.fdebug, 1 << 25);
     }
 
     /// IRQ W1C / XOR / SET / CLR alias dispatcher (line 697–703).

@@ -1826,16 +1826,10 @@ pub const SCENARIOS: &[PeriphScenario] = &[
     // silicon-calibrated 2026-05-06: actual_sysclks = 63 → min=31, max=252
     // (formula: min = floor(0.5 × actual), max = ceil(4 × actual)).
     //
-    // FDEBUG.TXSTALL/RXSTALL are NOT observed because rp2350-emu's PIO
-    // model does not currently implement those bits — there is no
-    // writer to `PioBlock::fdebug` for TXSTALL/RXSTALL anywhere in the
-    // workspace (searched 2026-05-06: `picoem-common/src/pio/mod.rs`
-    // only zero-inits and W1C/SET/CLR/XOR-aliases the field; nothing
-    // sets it from SM execution).  Silicon would set TXSTALL during the
-    // post-DMA drain spin → false-positive divergence.  Tracked as a
-    // separate concern: implement FDEBUG.{TXSTALL, RXSTALL, TXOVER,
-    // RXUNDER} writers in `picoem-common/src/pio/sm.rs` exec_pull /
-    // exec_push paths.
+    // FDEBUG is NOT observed. The scenario was calibrated while the PIO
+    // model had no writer for TXSTALL/RXSTALL; it has now, so they can be
+    // added with the next capture on silicon. TXOVER and RXUNDER are still
+    // not modelled.
     PeriphScenario {
         name: "dma_pio_rx_paced",
         setup: S_DMA_PIO_RX_PACED,
@@ -1852,7 +1846,7 @@ pub const SCENARIOS: &[PeriphScenario] = &[
     //
     // silicon-calibrated 2026-05-06: actual_sysclks = 105 → min=52, max=420
     // (formula: min = floor(0.5 × actual), max = ceil(4 × actual)).
-    // Same FDEBUG model-gap caveat applies (see RX scenario header above).
+    // FDEBUG is not observed either (see RX scenario header above).
     PeriphScenario {
         name: "dma_pio_tx_paced",
         setup: S_DMA_PIO_TX_PACED,

@@ -448,6 +448,12 @@ impl Sio {
         (vld as u32) | ((rdy as u32) << 1) | ((wof as u32) << 2) | ((roe as u32) << 3)
     }
 
+    /// The level of `core`'s SIO_IRQ_FIFO line: VLD, WOF or ROE of its
+    /// FIFO_ST (RP2350 datasheet §3.1.5).
+    pub(crate) fn fifo_irq(&self, core: usize) -> bool {
+        self.fifo_st_read(core) & 0b1101 != 0
+    }
+
     /// Write FIFO_ST: W1C for WOF and ROE bits.
     fn fifo_st_write(&mut self, val: u32, core: usize) {
         if val & 0x4 != 0 {
