@@ -41,7 +41,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::core::bus_trait::CoreBus;
+use crate::core::bus_trait::{CoreBus, GpioOp};
 use crate::dma::DMA_BASE;
 use crate::peripherals::adc::ADC_BASE;
 use crate::peripherals::i2c::I2C0_BASE;
@@ -770,7 +770,9 @@ impl WorkerBus {
             // GPIO_HI_IN — merged bank-1 state plus fresh external overlay.
             0x008 => self.gpio_hi_in_fresh(),
             0x010 => self.shared.gpio.read_out(0), // GPIO_OUT
+            0x014 => self.shared.gpio.read_out(1), // GPIO_HI_OUT
             0x030 => self.shared.gpio.read_oe(0),  // GPIO_OE
+            0x034 => self.shared.gpio.read_oe(1),  // GPIO_HI_OE
             // FIFO
             0x050 => self.shared.sio.fifo_st(core as usize), // FIFO_ST
             0x058 => {
@@ -822,6 +824,15 @@ impl WorkerBus {
             0x038 => self.shared.gpio.set_oe(0, val),
             0x040 => self.shared.gpio.clear_oe(0, val),
             0x048 => self.shared.gpio.xor_oe(0, val),
+            // The same for the pins from 32 on.
+            0x014 => self.shared.gpio.write_out(1, val),
+            0x01C => self.shared.gpio.set_out(1, val),
+            0x024 => self.shared.gpio.clear_out(1, val),
+            0x02C => self.shared.gpio.xor_out(1, val),
+            0x034 => self.shared.gpio.write_oe(1, val),
+            0x03C => self.shared.gpio.set_oe(1, val),
+            0x044 => self.shared.gpio.clear_oe(1, val),
+            0x04C => self.shared.gpio.xor_oe(1, val),
             // FIFO
             0x050 => self.shared.sio.fifo_st_clear(core as usize, val),
             0x054 => {
@@ -1170,7 +1181,7 @@ impl CoreBus for WorkerBus {
 
     fn read8(&mut self, addr: u32, core: u8) -> u8 {
         // Boot RAM (0xEFFF_F000..0xF000_0000) and XIP SRAM
-        // (0x1C00_0000..0x1C00_4000) live at addresses the generic
+        // (0x13FF_C000..0x1400_0000) live at addresses the generic
         // `0x0..=0x2` arm would either miss (boot RAM is 0xE) or
         // absorb as empty flash XIP (xip_sram is inside 0x1). Route
         // them before the generic memory arm so both regions are
@@ -1481,54 +1492,40 @@ impl CoreBus for WorkerBus {
     // state here.
 
     #[inline]
-    fn gpio_read_out(&self) -> u32 {
-        self.shared.gpio.read_out(0)
-    }
-    #[inline]
-    fn gpio_write_out(&mut self, val: u32) {
-        self.shared.gpio.write_out(0, val);
-    }
-    #[inline]
-    fn gpio_set_out(&mut self, mask: u32) {
-        self.shared.gpio.set_out(0, mask);
-    }
-    #[inline]
-    fn gpio_clear_out(&mut self, mask: u32) {
-        self.shared.gpio.clear_out(0, mask);
-    }
-    #[inline]
-    fn gpio_xor_out(&mut self, mask: u32) {
-        self.shared.gpio.xor_out(0, mask);
+    fn gpio_read(&self, oe: bool, bank: usize) -> u32 {
+        if oe {
+            self.shared.gpio.read_oe(bank)
+        } else {
+            self.shared.gpio.read_out(bank)
+        }
     }
 
     #[inline]
-    fn gpio_read_oe(&self) -> u32 {
-        self.shared.gpio.read_oe(0)
-    }
-    #[inline]
-    fn gpio_write_oe(&mut self, val: u32) {
-        self.shared.gpio.write_oe(0, val);
-    }
-    #[inline]
-    fn gpio_set_oe(&mut self, mask: u32) {
-        self.shared.gpio.set_oe(0, mask);
-    }
-    #[inline]
-    fn gpio_clear_oe(&mut self, mask: u32) {
-        self.shared.gpio.clear_oe(0, mask);
-    }
-    #[inline]
-    fn gpio_xor_oe(&mut self, mask: u32) {
-        self.shared.gpio.xor_oe(0, mask);
+    fn gpio_write(&mut self, oe: bool, bank: usize, op: GpioOp, value: u32) {
+        let gpio = &self.shared.gpio;
+        match (oe, op) {
+            (false, GpioOp::Put) => gpio.write_out(bank, value),
+            (false, GpioOp::Xor) => gpio.xor_out(bank, value),
+            (false, GpioOp::Set) => gpio.set_out(bank, value),
+            (false, GpioOp::Clear) => gpio.clear_out(bank, value),
+            (true, GpioOp::Put) => gpio.write_oe(bank, value),
+            (true, GpioOp::Xor) => gpio.xor_oe(bank, value),
+            (true, GpioOp::Set) => gpio.set_oe(bank, value),
+            (true, GpioOp::Clear) => gpio.clear_oe(bank, value),
+        }
     }
 
     #[inline]
-    fn gpio_read_in(&self) -> u32 {
+    fn gpio_read_in(&self, bank: usize) -> u32 {
         // Same semantics as `sio_read32(0x004)` — take the
         // quantum-boundary SIO/PIO merge and re-overlay the external
         // stimulus at read time so host threads driving
         // `gpio_external_in` get sub-quantum visibility to the CPU.
-        self.gpio_in_fresh()
+        if bank == 0 {
+            self.gpio_in_fresh()
+        } else {
+            self.gpio_hi_in_fresh()
+        }
     }
 
     #[inline]
@@ -1573,10 +1570,10 @@ fn is_boot_ram_addr(addr: u32) -> bool {
 }
 
 /// True when `addr` lies inside the 16 KB XIP SRAM scratchpad
-/// (`0x1C00_0000..0x1C00_4000`). Mirrors `Bus::is_xip_sram`.
+/// (`0x13FF_C000..0x1400_0000`). Mirrors `Bus::is_xip_sram`.
 #[inline]
 fn is_xip_sram_addr(addr: u32) -> bool {
-    (0x1C00_0000..0x1C00_4000).contains(&addr)
+    (0x13FF_C000..0x1400_0000).contains(&addr)
 }
 
 /// SYSINFO (0x4000_0000) — read-only. Mirrors `Bus::sysinfo_read`.
@@ -1810,17 +1807,9 @@ mod tests {
         // see `core/bus_trait.rs`).
         let _a: &Arc<CoreAtomics> = bus_dyn.atomics();
         // GPIO OUT/OE/IN typed accessors (Phase 3 Stage 6a).
-        let _ = bus_dyn.gpio_read_out();
-        bus_dyn.gpio_write_out(0);
-        bus_dyn.gpio_set_out(0);
-        bus_dyn.gpio_clear_out(0);
-        bus_dyn.gpio_xor_out(0);
-        let _ = bus_dyn.gpio_read_oe();
-        bus_dyn.gpio_write_oe(0);
-        bus_dyn.gpio_set_oe(0);
-        bus_dyn.gpio_clear_oe(0);
-        bus_dyn.gpio_xor_oe(0);
-        let _ = bus_dyn.gpio_read_in();
+        let _ = bus_dyn.gpio_read(false, 0);
+        bus_dyn.gpio_write(true, 1, GpioOp::Set, 0);
+        let _ = bus_dyn.gpio_read_in(0);
         let _ = bus_dyn.extra_wait_states();
         bus_dyn.reset_extra_wait_states();
         let _ = bus_dyn.mmio_trace_enabled();
@@ -1982,7 +1971,7 @@ mod tests {
     fn worker_bus_xip_sram_roundtrip() {
         let shared = fresh_shared();
         let mut bus = WorkerBus::new(0, shared);
-        let addr = 0x1C00_0200;
+        let addr = 0x13FF_C200;
         bus.write32(addr, 0xAABB_CCDD, 0);
         assert_eq!(bus.read32(addr, 0), 0xAABB_CCDD);
         assert_eq!(bus.read16(addr, 0), 0xCCDD);
@@ -2763,7 +2752,7 @@ mod tests {
         fn xip_sram_narrow_writes_via_worker_bus() {
             let shared = fresh_shared();
             let mut bus = WorkerBus::new(0, shared);
-            let addr = 0x1C00_0080;
+            let addr = 0x13FF_C080;
             bus.write32(addr, 0x0000_0000, 0);
             bus.write16(addr, 0xCAFE, 0);
             assert_eq!(bus.read16(addr, 0), 0xCAFE);

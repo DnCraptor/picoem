@@ -288,17 +288,78 @@ impl StateMachine {
         self.clkdiv_frac = (val >> 8) as u8;
     }
 
+    /// The clock divider in 1/256 of a system clock.
+    #[inline]
+    fn clock_threshold(&self) -> u32 {
+        if self.clkdiv_int == 0 {
+            256u32
+        } else {
+            (self.clkdiv_int as u32) * 256 + self.clkdiv_frac as u32
+        }
+    }
+
+    /// For how many system clocks from now this SM does nothing but count
+    /// its divider and its delay; [`Self::pass`] does that at once.
+    #[inline]
+    pub(super) fn idle_clocks(&self) -> u32 {
+        if !self.enabled {
+            return u32::MAX;
+        }
+        let threshold = self.clock_threshold();
+        if self.clkdiv_acc >= threshold {
+            return 0; // The divider was just lowered
+        }
+        // Up to the cycle after the delay
+        let cycles = self.delay_count as u32 + 1;
+        (threshold * cycles - self.clkdiv_acc).div_ceil(256) - 1
+    }
+
+    /// `clocks` system clocks, no more than [`Self::idle_clocks`], or any
+    /// number of a SM that [`Self::rests`]. Returns the PIO cycles in them.
+    #[inline]
+    pub(super) fn pass(&mut self, clocks: u32) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        let threshold = self.clock_threshold();
+        let sum = self.clkdiv_acc + 256 * clocks;
+        if sum < threshold {
+            self.clkdiv_acc = sum;
+            return 0;
+        }
+        self.clkdiv_acc = sum % threshold;
+        let cycles = sum / threshold;
+        self.delay_count -= self.delay_count.min(cycles as u8);
+        cycles
+    }
+
+    /// Stalled, and the FIFOs, `irq_flags` and `gpio_in` as they are will
+    /// not change that.
+    #[inline]
+    pub(super) fn rests(&self, irq_flags: u8, gpio_in: u32) -> bool {
+        self.stalled
+            && self.delay_count == 0
+            && self.clkdiv_acc < self.clock_threshold()
+            && self.check_stall(&mut { irq_flags }, gpio_in)
+    }
+
+    /// `clocks` system clocks of a SM that rests.
+    pub(super) fn rest(&mut self, clocks: u32) {
+        let cycles = self.pass(clocks) as u64;
+        self.stall_cycles = self.stall_cycles.wrapping_add(cycles as _);
+        if self.pc == 0x19 {
+            self.cycles_stalled_at_pc_0x19 =
+                self.cycles_stalled_at_pc_0x19.wrapping_add(cycles as _);
+        }
+    }
+
     /// Returns true if this SM should execute a PIO cycle this system clock.
     pub fn clock_tick(&mut self) -> bool {
         if !self.enabled {
             return false;
         }
 
-        let threshold = if self.clkdiv_int == 0 {
-            256u32
-        } else {
-            (self.clkdiv_int as u32) * 256 + self.clkdiv_frac as u32
-        };
+        let threshold = self.clock_threshold();
 
         self.clkdiv_acc += 256;
         if self.clkdiv_acc >= threshold {

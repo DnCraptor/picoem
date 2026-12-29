@@ -14,13 +14,15 @@ pub(crate) const CONTROL_FPCA: u32 = 1 << 2;
 /// (basic + optional FP region) would underflow past M/PSPLIM. Phase 7
 /// Stage B introduced the FP-region contribution.
 const UFSR_STKOF: u32 = 1 << 20;
+const MMFSR_MSTKERR: u32 = 1 << 4;
+pub(crate) const MMFSR_MLSPERR: u32 = 1 << 5;
 
-/// CFSR.UFSR.INVPC (bit 17) — integrity check failure on EXC_RETURN.
+/// CFSR.UFSR.INVPC (bit 18) — integrity check failure on EXC_RETURN.
 /// Set by `exit_exception` on an FP-frame mismatch: either EXC_RETURN[4]=0
 /// claims an FP frame but no entry path ever reserved one (FPCAR=0 and
-/// LSPACT=0), or EXC_RETURN[4]=1 claims no FP frame but FPCCR.LSPACT=1 is
-/// still set from a lazy reserve at entry.
-const UFSR_INVPC: u32 = 1 << 17;
+/// LSPACT=0), or EXC_RETURN[4]=1 takes a thread back without an FP frame
+/// but FPCCR.LSPACT=1 is still set from a lazy reserve at entry.
+const UFSR_INVPC: u32 = 1 << 18;
 
 impl CortexM33 {
     // --- EXC_RETURN detection ---
@@ -31,14 +33,16 @@ impl CortexM33 {
     }
 
     // --- IT state encode/decode for exception stacking ---
+    // EPSR.IT (Armv8-M ARM, D1.2 EPSR): IT[7:2] in bits 15:10, IT[1:0] in 26:25.
+    // Fault handlers that step over an instruction read and write them.
 
     pub(crate) fn encode_it_to_xpsr(&self) -> u32 {
         let it = self.it_state as u32;
-        ((it & 0xC0) << 19) | ((it & 0x3F) << 10) // bits [26:25] | [15:10]
+        ((it & 0x03) << 25) | ((it & 0xFC) << 8)
     }
 
     pub(crate) fn decode_it_from_xpsr(xpsr: u32) -> u8 {
-        (((xpsr >> 19) & 0xC0) | ((xpsr >> 10) & 0x3F)) as u8
+        (((xpsr >> 25) & 0x03) | ((xpsr >> 8) & 0xFC)) as u8
     }
 
     // --- Return address selection ---
@@ -72,6 +76,8 @@ impl CortexM33 {
         // even-aligned in the low 28 bits of the address map). Regular
         // PC publishing resumes at the handler's first `decode_execute`.
         bus.set_active_pc(0xFFFF_FFFE, self.core_id);
+        // From here on there is no going back to before an SVC
+        self.undo.valid = false;
 
         // ARMv8-M B1.5.18: exception entry clears the local exclusive
         // monitor. Without this, a LDREX/STREX pair straddling an
@@ -105,7 +111,7 @@ impl CortexM33 {
         let basic_frame: u32 = 32;
         // Extra FP region: 18 words = S0-S15 + FPSCR + 1 reserved.
         let fp_extra: u32 = if had_fp { 72 } else { 0 };
-        let frame_sp = aligned_sp.wrapping_sub(basic_frame + fp_extra);
+        let mut frame_sp = aligned_sp.wrapping_sub(basic_frame + fp_extra);
         let was_padded = aligned_sp != original_sp;
 
         // Stack-limit check (Armv8-M MSPLIM/PSPLIM, §B3.4.1). Compares
@@ -116,20 +122,35 @@ impl CortexM33 {
         // adding the FP region pushes the SP past the limit. If the
         // basic frame alone already underflows, SPLIMVIOL stays clear
         // (the violation is not attributable to FP context).
+        //
+        // SP becomes the limit and no frame is written. The UsageFault that
+        // this raises finds as little room and is entered without one: its
+        // handler has a frame at the limit that holds anything.
         let limit = if use_psp {
             self.regs.psplim
         } else {
             self.regs.msplim
         };
-        if frame_sp < limit {
+        let framed = frame_sp >= limit;
+        if !framed {
             if had_fp && aligned_sp.wrapping_sub(basic_frame) >= limit {
                 // Basic frame alone would fit; the FP region drove the
                 // underflow → SPLIMVIOL attributable to FP.
                 self.ppb.fpccr |= FPCCR_SPLIMVIOL;
             }
             self.ppb.cfsr |= UFSR_STKOF;
-            self.pending_fault = Some(Fault::UsageFault);
-            return 0;
+            frame_sp = limit;
+            if !matches!(exc_num, 3 | 6) {
+                if use_psp {
+                    self.regs.psp = limit;
+                } else {
+                    self.regs.msp = limit;
+                }
+                self.regs.sync_sp_from_banked();
+                self.pend_again(exc_num);
+                self.pending_fault = Some(Fault::StackLimit);
+                return 0;
+            }
         }
 
         // Encode IT state and alignment padding into stacked xPSR.
@@ -142,14 +163,16 @@ impl CortexM33 {
         }
 
         // Push exception frame: R0, R1, R2, R3, R12, LR, ReturnAddress, xPSR
-        self.bus_write32(frame_sp, self.regs.r[0], bus);
-        self.bus_write32(frame_sp.wrapping_add(4), self.regs.r[1], bus);
-        self.bus_write32(frame_sp.wrapping_add(8), self.regs.r[2], bus);
-        self.bus_write32(frame_sp.wrapping_add(12), self.regs.r[3], bus);
-        self.bus_write32(frame_sp.wrapping_add(16), self.regs.r[12], bus);
-        self.bus_write32(frame_sp.wrapping_add(20), self.regs.lr(), bus);
-        self.bus_write32(frame_sp.wrapping_add(24), self.return_address(exc_num), bus);
-        self.bus_write32(frame_sp.wrapping_add(28), stacked_xpsr, bus);
+        if framed {
+            self.bus_write32(frame_sp, self.regs.r[0], bus);
+            self.bus_write32(frame_sp.wrapping_add(4), self.regs.r[1], bus);
+            self.bus_write32(frame_sp.wrapping_add(8), self.regs.r[2], bus);
+            self.bus_write32(frame_sp.wrapping_add(12), self.regs.r[3], bus);
+            self.bus_write32(frame_sp.wrapping_add(16), self.regs.r[12], bus);
+            self.bus_write32(frame_sp.wrapping_add(20), self.regs.lr(), bus);
+            self.bus_write32(frame_sp.wrapping_add(24), self.return_address(exc_num), bus);
+            self.bus_write32(frame_sp.wrapping_add(28), stacked_xpsr, bus);
+        }
 
         // FP context — eager (LSPEN=0) writes S0-S15 + FPSCR now; lazy
         // (LSPEN=1, default) reserves the slots and sets FPCCR.LSPACT
@@ -166,7 +189,7 @@ impl CortexM33 {
                 // leave behind from a prior fault.
                 self.ppb.fpccr |= FPCCR_LSPACT;
                 self.ppb.fpccr &= !(FPCCR_MMRDY | FPCCR_BFRDY);
-            } else {
+            } else if framed {
                 // Eager: write S0-S15 + FPSCR + reserved word. Layout
                 // per DDI0553 §B3.4.3 ExceptionEntry pseudocode.
                 for i in 0..16 {
@@ -213,9 +236,14 @@ impl CortexM33 {
                 0x9 // return to Thread, MSP
             };
 
-        // Fetch vector from table
+        // What the stacking raised is the frame's fault, not a data access's
+        if let Some(Fault::MpuData(_)) = self.pending_fault {
+            self.pending_fault = Some(Fault::MpuFrame(MMFSR_MSTKERR));
+        }
+
+        // Fetch vector from table, whatever the MPU says
         let vtor = self.ppb.vtor;
-        let vector = self.bus_read32(vtor.wrapping_add((exc_num as u32) * 4), bus);
+        let vector = bus.read32(vtor.wrapping_add((exc_num as u32) * 4), self.core_id);
         self.regs.set_pc(vector & !1);
 
         // Enter handler mode: set IPSR, force MSP, clear IT.
@@ -238,6 +266,24 @@ impl CortexM33 {
         12
     }
 
+    /// The entry to an interrupt has failed: it is pending as before.
+    fn pend_again(&mut self, exc_num: u16) {
+        use crate::bus::ppb::{ICSR_NMIPENDSET, ICSR_PENDSTSET, ICSR_PENDSVSET, NVIC_BIT_WORDS};
+        match exc_num {
+            2 => self.ppb.icsr |= ICSR_NMIPENDSET,
+            14 => self.ppb.icsr |= ICSR_PENDSVSET,
+            15 => self.ppb.icsr |= ICSR_PENDSTSET,
+            16.. => {
+                self.ppb.clear_active(exc_num);
+                let irq = exc_num - 16;
+                if let word @ 0..NVIC_BIT_WORDS = (irq / 32) as usize {
+                    self.ppb.nvic_ispr[word].fetch_or(1 << (irq % 32), Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // --- Exception return ---
 
     /// Pop exception frame, restore mode. Returns cycle cost (~12).
@@ -253,6 +299,10 @@ impl CortexM33 {
         // ARMv8-M B1.5.18: exception return clears the local exclusive
         // monitor, matching the entry-side clear.
         self.exclusive_address = None;
+
+        // It sets the event register too: `while (!done) __wfe();` counts on
+        // that when the handler ran just before the WFE.
+        self.atomics.set_event_flag(self.core_id as usize);
 
         let active_exc = self.regs.ipsr(); // capture BEFORE popping
 
@@ -273,6 +323,9 @@ impl CortexM33 {
         //      leave FPCAR pointing at (potentially) stale stack memory, so
         //      the next thread-mode FP op would flush into that region.
         //      The spec-correct response is to catch the mismatch.
+        //      A return to a handler (EXC_RETURN[3]=0) is no such case: the
+        //      reservation is that of the thread below, and neither the
+        //      handler nor what preempted it has used the FPU.
         //
         // Rationale for not silent-clearing: the integrity check catches the
         // handler bug; a silent clear would mask it and allow a stale-FPCAR
@@ -285,14 +338,17 @@ impl CortexM33 {
                 !lspact && self.ppb.fpcar == 0
             } else {
                 // Case 2: FType=1 but a lazy reservation is outstanding.
-                lspact
+                lspact && exc_return & 0x8 != 0
             };
             if bogus {
                 self.ppb.cfsr |= UFSR_INVPC;
-                self.pending_fault = Some(Fault::UsageFault);
+                self.pending_fault = Some(Fault::InvalidReturn);
                 return 0;
             }
         }
+
+        // From here on there is no going back to before the instruction
+        self.undo.valid = false;
 
         // Handler-mode instructions may have modified r[13] (MSP) without
         // syncing to the banked field. Flush now for correct unstack addr.
@@ -528,10 +584,15 @@ impl CortexM33 {
     /// The lowest (most restrictive in architectural terms, numerically
     /// smallest) of these wins.
     pub(crate) fn execution_priority(&self) -> i16 {
+        self.priority_with(self.regs.primask)
+    }
+
+    /// [`Self::execution_priority`] if PRIMASK were `primask`.
+    fn priority_with(&self, primask: u32) -> i16 {
         let mut prio: i16 = 256;
         if self.regs.faultmask & 1 != 0 {
             prio = -1;
-        } else if self.regs.primask & 1 != 0 {
+        } else if primask & 1 != 0 {
             prio = 0;
         }
 
@@ -568,32 +629,26 @@ impl CortexM33 {
         exc_prio < self.execution_priority()
     }
 
-    /// Attempt to take the highest-priority pending exception at this
-    /// instruction boundary, unified across NMI, PendSV, SysTick, and
-    /// external NVIC IRQs. ARMv8-M §B3.7 mandates a single priority
-    /// ordering over all pending exceptions — when both an asynchronous
-    /// system exception and an external IRQ are pending, the numerically-
-    /// lower priority wins (NMI's fixed -2 beats any configurable IRQ;
-    /// an IRQ at priority 0x20 beats a PendSV at 0x80). Ties resolve to
-    /// the lower exception number.
-    ///
-    /// Called at the top of `CortexM33::step`. Returns `Some(cycles)`
-    /// if an exception was entered, `None` otherwise.
-    ///
-    /// NMI bypasses PRIMASK/FAULTMASK and never consults `can_preempt`;
-    /// every other candidate goes through `can_preempt` so PRIMASK /
-    /// BASEPRI / FAULTMASK / active-exception priority all apply.
-    pub(crate) fn try_take_any_pending_exception<B: CoreBus>(
-        &mut self,
-        bus: &mut B,
-    ) -> Option<u32> {
-        let icsr = self.ppb.icsr;
+    /// The pending exception that the core would enter at this instruction
+    /// boundary, if any.
+    pub(crate) fn exception_to_take(&self) -> Option<u16> {
+        // No preempt check for the NMI: it preempts unconditionally.
+        self.first_pending()
+            .filter(|&exc| exc == 2 || self.can_preempt(exc))
+    }
 
-        // NMI (exc 2, priority -2): non-maskable, highest fixed priority.
-        // No preempt check — NMI preempts unconditionally per ARMv8-M.
+    /// Whether there is something to end a WFI: an exception that the core
+    /// would take now, or if PRIMASK were clear (ARMv8-M §B3.14).
+    pub(crate) fn wfi_ends(&self) -> bool {
+        self.first_pending()
+            .is_some_and(|exc| exc == 2 || self.ppb.exception_priority(exc) < self.priority_with(0))
+    }
+
+    /// The first of the pending exceptions by priority, then by number.
+    fn first_pending(&self) -> Option<u16> {
+        let icsr = self.ppb.icsr;
         if icsr & crate::bus::ppb::ICSR_NMIPENDSET != 0 {
-            self.ppb.icsr &= !crate::bus::ppb::ICSR_NMIPENDSET;
-            return Some(self.enter_exception(2, bus));
+            return Some(2);
         }
 
         // Collect the three remaining candidate exceptions and pick the
@@ -624,9 +679,37 @@ impl CortexM33 {
             };
         }
 
-        let (_, candidate) = best?;
-        if !self.can_preempt(candidate) {
-            return None;
+        best.map(|(_, exc)| exc)
+    }
+
+    /// Attempt to take the highest-priority pending exception at this
+    /// instruction boundary, unified across NMI, PendSV, SysTick, and
+    /// external NVIC IRQs. ARMv8-M §B3.7 mandates a single priority
+    /// ordering over all pending exceptions — when both an asynchronous
+    /// system exception and an external IRQ are pending, the numerically-
+    /// lower priority wins (NMI's fixed -2 beats any configurable IRQ;
+    /// an IRQ at priority 0x20 beats a PendSV at 0x80). Ties resolve to
+    /// the lower exception number.
+    ///
+    /// Called at the top of `CortexM33::step`. Returns `Some(cycles)`
+    /// if an exception was entered, `None` otherwise.
+    ///
+    /// NMI bypasses PRIMASK/FAULTMASK and never consults `can_preempt`;
+    /// every other candidate goes through `can_preempt` so PRIMASK /
+    /// BASEPRI / FAULTMASK / active-exception priority all apply.
+    pub(crate) fn try_take_any_pending_exception<B: CoreBus>(
+        &mut self,
+        bus: &mut B,
+    ) -> Option<u32> {
+        let candidate = self.exception_to_take()?;
+        // It is a wake-up event for WFE as well, whether the core sleeps or
+        // is about to.
+        self.atomics.set_event_flag(self.core_id as usize);
+
+        // NMI (exc 2, priority -2): non-maskable, highest fixed priority.
+        if candidate == 2 {
+            self.ppb.icsr &= !crate::bus::ppb::ICSR_NMIPENDSET;
+            return Some(self.enter_exception(2, bus));
         }
 
         // Dispatch-path cleanup differs by exception class: ICSR SET bits
@@ -674,37 +757,28 @@ impl CortexM33 {
 
     /// Deliver a pending fault. Returns cycle cost.
     pub(crate) fn deliver_fault<B: CoreBus>(&mut self, fault: Fault, bus: &mut B) -> u32 {
-        match fault {
-            Fault::UsageFault => {
-                // Set UFSR.UNDEFINSTR (bit 16 of CFSR)
-                self.ppb.cfsr |= 1 << 16;
-                if self.ppb.shcsr & (1 << 18) != 0 {
-                    // USGFAULTENA
-                    self.enter_exception(6, bus)
-                } else {
-                    info!(
-                        pc = format_args!("{:#010x}", self.current_instr_addr),
-                        "HardFault escalation from UsageFault",
-                    );
-                    self.ppb.hfsr |= 1 << 30; // FORCED
-                    self.enter_exception(3, bus) // escalate to HardFault
-                }
+        let cfsr = match fault {
+            Fault::UsageFault => 1 << 16, // UFSR.UNDEFINSTR
+            Fault::StackLimit => UFSR_STKOF,
+            Fault::InvalidReturn => UFSR_INVPC,
+            // Set MMFSR.DACCVIOL (bit 1 of CFSR). Data-side is the honest default:
+            // Phase 7 Stage E's MPU-fault-during-lazy-flush use case is data-side.
+            Fault::MemManage => 1 << 1,
+            Fault::MpuData(address) => {
+                self.ppb.mmfar = address;
+                1 << 7 | 1 << 1 // MMARVALID
             }
-            Fault::MemManage => {
-                // Set MMFSR.DACCVIOL (bit 1 of CFSR). Data-side is the honest default:
-                // Phase 7 Stage E's MPU-fault-during-lazy-flush use case is data-side.
-                self.ppb.cfsr |= 1 << 1;
-                if self.ppb.shcsr & (1 << 16) != 0 {
-                    // MEMFAULTENA
-                    self.enter_exception(4, bus)
-                } else {
-                    info!(
-                        pc = format_args!("{:#010x}", self.current_instr_addr),
-                        "HardFault escalation from MemManage",
-                    );
-                    self.ppb.hfsr |= 1 << 30; // FORCED
-                    self.enter_exception(3, bus) // escalate to HardFault
-                }
+            Fault::MpuFetch => 1 << 0, // IACCVIOL
+            Fault::MpuFrame(bit) => bit,
+            Fault::Nmi => 0,
+        };
+        self.ppb.cfsr |= cfsr;
+        match fault {
+            Fault::UsageFault | Fault::StackLimit | Fault::InvalidReturn => {
+                self.enter_fault(6, bus)
+            }
+            Fault::MemManage | Fault::MpuData(_) | Fault::MpuFetch | Fault::MpuFrame(_) => {
+                self.enter_fault(4, bus)
             }
             // NMI (exception #2) has priority -2. ARMv8-M §B3.4.1 escalation:
             //   * NMI arriving while already in the NMI handler (IPSR==2):
@@ -734,6 +808,43 @@ impl CortexM33 {
                 }
             }
         }
+    }
+
+    /// Exception 4 to 6, or a HardFault if that is not enabled or cannot
+    /// preempt what runs.
+    fn enter_fault<B: CoreBus>(&mut self, exc_num: u16, bus: &mut B) -> u32 {
+        // SHCSR has MEMFAULTENA, BUSFAULTENA and USGFAULTENA from bit 16 on
+        if self.ppb.shcsr & (1 << (exc_num + 12)) != 0 && self.can_preempt(exc_num) {
+            return self.enter_exception(exc_num, bus);
+        }
+        info!(
+            pc = format_args!("{:#010x}", self.current_instr_addr),
+            exception_num = exc_num,
+            "HardFault escalation",
+        );
+        self.ppb.hfsr |= 1 << 30; // FORCED
+        self.enter_exception(3, bus)
+    }
+
+    /// The exception for what the current instruction raised. That leaves the
+    /// registers as if it had not been there, which is what the handler
+    /// returns to.
+    #[cold]
+    pub(crate) fn take_fault<B: CoreBus>(&mut self, bus: &mut B) -> u32 {
+        let fault = self.pending_fault.take();
+        if std::mem::take(&mut self.undo.valid) {
+            self.regs.r = self.undo.r;
+            self.regs.xpsr = self.undo.xpsr;
+            self.it_state = self.undo.it_state;
+        }
+        // Of both only the first counts: taking both would stack twice
+        if bus.bus_fault(self.core_id) {
+            self.ppb.cfsr |= (1 << 9) | (1 << 15); // PRECISERR + BFARVALID
+            self.ppb.bfar = bus.bus_fault_addr(self.core_id);
+            bus.clear_bus_fault(self.core_id);
+            return self.enter_fault(5, bus);
+        }
+        fault.map_or(1, |fault| self.deliver_fault(fault, bus))
     }
 
     // --- TT (Test Target) instruction -----------------------------------------

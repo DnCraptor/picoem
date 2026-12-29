@@ -18,11 +18,12 @@
 //   softfloat_diff --mode dcp        Switch to DCP (CP4/5) differential fuzzing
 //   softfloat_diff --mode all        FPU + DCP, edge-case or fuzz
 
+use picoem_harness::CortexM33;
 use picoem_harness::ieee754_ref;
-use picoem_harness::{Bus, CortexM33};
 use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rp2350_emu::core::dcp_canned::{self, Caller};
 
 // Which six FPSCR bits we care about (cumulative exception flags).
 const FPSCR_FLAG_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7);
@@ -1291,14 +1292,14 @@ impl DcpOp {
             DcpOp::Sqrt => "dsqrt",
         }
     }
-    /// The opc2 field in our DCP CDP encoding for opc1=0 (arithmetic).
-    fn opc2(self) -> u16 {
+    /// The SDK's sequence.
+    fn code(self) -> &'static [u16] {
         match self {
-            DcpOp::Add => 0,
-            DcpOp::Sub => 1,
-            DcpOp::Mul => 2,
-            DcpOp::Div => 3,
-            DcpOp::Sqrt => 4,
+            DcpOp::Add => dcp_canned::DADD,
+            DcpOp::Sub => dcp_canned::DSUB,
+            DcpOp::Mul => dcp_canned::DMUL,
+            DcpOp::Div => dcp_canned::DDIV,
+            DcpOp::Sqrt => dcp_canned::DSQRT,
         }
     }
     fn arity(self) -> usize {
@@ -1309,67 +1310,33 @@ impl DcpOp {
     }
 }
 
-/// Encode a DCP CDP instruction on CP4 (see `coprocessor.rs::dcp_cdp_family`).
-///   hw0 = 0xEE00 | (opc1 << 4) | CRn
-///   hw1 = (CRd << 12) | (coproc << 8) | (opc2 << 5) | CRm     (bit 4 = 0 → CDP)
-fn enc_dcp_cdp(opc1: u16, opc2: u16, crd: u16, crn: u16, crm: u16) -> (u16, u16) {
-    let hw0 = 0xEE00 | ((opc1 & 0xF) << 4) | (crn & 0xF);
-    let hw1 = ((crd & 0xF) << 12) | (4 << 8) | ((opc2 & 0x7) << 5) | (crm & 0xF);
-    (hw0, hw1)
-}
-
-/// Enable a coprocessor in CPACR. Phase 0b.1 Commit B moved the per-core
-/// PPB onto `CortexM33.ppb`; the public API exposes CPACR via the
-/// `enable_coprocessor` helper on CortexM33.
-fn enable_cp(cpu: &mut CortexM33, coproc: u8) {
-    cpu.enable_coprocessor(coproc);
-}
-
 struct DcpDiscrepancy {
     op: DcpOp,
     a: f64,
     b: f64,
     emu_result: f64,
     ref_result: f64,
-    emu_status: u32,
-    ref_status: u32,
 }
 
 impl std::fmt::Display for DcpDiscrepancy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} a=0x{:016X}({}) b=0x{:016X}({}) | \
-             emu=0x{:016X} status=0x{:02X} | ref=0x{:016X} status=0x{:02X}",
+            "{} a=0x{:016X}({}) b=0x{:016X}({}) | emu=0x{:016X} | ref=0x{:016X}",
             self.op.name(),
             self.a.to_bits(),
             self.a,
             self.b.to_bits(),
             self.b,
             self.emu_result.to_bits(),
-            self.emu_status,
             self.ref_result.to_bits(),
-            self.ref_status,
         )
     }
 }
 
-fn run_dcp_single(op: DcpOp, a: f64, b: f64) -> Option<DcpDiscrepancy> {
-    // Emulator side — load a, b into d[0], d[1]; execute into d[2].
-    let mut emu = CortexM33::default();
-    let mut bus = Bus::default();
-    enable_cp(&mut emu, 4);
-    emu.dcp_set_double(0, a);
-    if op.arity() >= 2 {
-        emu.dcp_set_double(1, b);
-    }
-    let (hw0, hw1) = enc_dcp_cdp(0, op.opc2(), 2, 0, 1);
-    emu.execute_one_wide_with_bus(hw0, hw1, &mut bus);
-    let emu_result = emu.dcp_get_double(2);
-    let emu_status = emu.dcp_get_status();
-
-    // Reference side.
-    let (ref_result, ref_status) = match op {
+fn run_dcp_single(core: &mut Caller, op: DcpOp, a: f64, b: f64) -> Option<DcpDiscrepancy> {
+    let emu_result = core.call_d(op.code(), a, b);
+    let ref_result = match op {
         DcpOp::Add => ieee754_ref::ref_dadd(a, b),
         DcpOp::Sub => ieee754_ref::ref_dsub(a, b),
         DcpOp::Mul => ieee754_ref::ref_dmul(a, b),
@@ -1378,34 +1345,16 @@ fn run_dcp_single(op: DcpOp, a: f64, b: f64) -> Option<DcpDiscrepancy> {
     };
 
     // NaN-vs-NaN: we don't contract payload bits (matches FPU handling).
-    let result_match = if emu_result.is_nan() && ref_result.is_nan() {
-        true
-    } else {
-        emu_result.to_bits() == ref_result.to_bits()
-    };
-    // When both sides produce a NaN, the status's N (sign) bit is
-    // implementation-defined per IEEE-754. Compare status with N masked
-    // out on NaN-vs-NaN.
-    let status_mask = if emu_result.is_nan() && ref_result.is_nan() {
-        !ieee754_ref::DCP_N
-    } else {
-        !0u32
-    };
-    let status_match = (emu_status & status_mask) == (ref_status & status_mask);
-
-    if result_match && status_match {
-        None
-    } else {
-        Some(DcpDiscrepancy {
-            op,
-            a,
-            b,
-            emu_result,
-            ref_result,
-            emu_status,
-            ref_status,
-        })
+    if emu_result.to_bits() == ref_result.to_bits() || emu_result.is_nan() && ref_result.is_nan() {
+        return None;
     }
+    Some(DcpDiscrepancy {
+        op,
+        a,
+        b,
+        emu_result,
+        ref_result,
+    })
 }
 
 fn random_f64(rng: &mut StdRng) -> f64 {
@@ -1437,6 +1386,7 @@ fn random_f64(rng: &mut StdRng) -> f64 {
 
 /// DCP mode runner — returns true on all-pass.
 fn run_dcp(fuzz_count: Option<usize>, seed: u64) -> bool {
+    let mut core = Caller::default();
     let ops = [DcpOp::Add, DcpOp::Sub, DcpOp::Mul, DcpOp::Div, DcpOp::Sqrt];
 
     match fuzz_count {
@@ -1446,7 +1396,7 @@ fn run_dcp(fuzz_count: Option<usize>, seed: u64) -> bool {
             for &op in &ops {
                 for (a, b) in dcp_edge_cases(op) {
                     total += 1;
-                    if let Some(d) = run_dcp_single(op, a, b) {
+                    if let Some(d) = run_dcp_single(&mut core, op, a, b) {
                         eprintln!("[DCP FAIL] {d}");
                         fail += 1;
                     }
@@ -1473,7 +1423,7 @@ fn run_dcp(fuzz_count: Option<usize>, seed: u64) -> bool {
                     } else {
                         0.0
                     };
-                    if let Some(d) = run_dcp_single(op, a, b) {
+                    if let Some(d) = run_dcp_single(&mut core, op, a, b) {
                         if fail < 20 {
                             eprintln!("[DCP FAIL] {d}");
                         }

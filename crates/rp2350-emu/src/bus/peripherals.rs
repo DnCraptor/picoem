@@ -122,6 +122,9 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            if self.is_held_in_reset_bit(super::RESET_HSTX) {
+                self.hstx.reset();
+            }
         }
     }
 
@@ -151,7 +154,28 @@ impl Bus {
     // every non-REF/non-SYS `_SELECTED` offset — pico-sdk firmware
     // reprogramming clk_peri / clk_hstx / clk_usb / clk_adc would spin
     // forever.
-    pub(crate) fn clocks_read(&self, offset: u32) -> u32 {
+    /// The frequency of what `FC0_SRC` picks.
+    fn counted_clock_hz(&self) -> u32 {
+        use super::clocks::{
+            CLK_ADC, CLK_HSTX, CLK_USB, ROSC_FREQ_HZ, XOSC_FREQ_HZ, pll_output_hz,
+        };
+        match self.fc0_src {
+            0x01 => pll_output_hz(&self.pll_sys_regs),
+            0x02 | 0x10 => pll_output_hz(&self.pll_usb_regs),
+            0x03 | 0x04 => ROSC_FREQ_HZ,
+            0x05 => XOSC_FREQ_HZ,
+            0x08 => self.clock_tree.ref_clk_hz,
+            0x09 => self.clock_tree.sys_clk_hz,
+            0x0A => self.clock_tree.peri_clk_hz,
+            0x0B => self.aux_clock_hz(CLK_USB).unwrap_or(0),
+            0x0C => self.aux_clock_hz(CLK_ADC).unwrap_or(0),
+            0x0D => self.aux_clock_hz(CLK_HSTX).unwrap_or(0),
+            0x0E => 32_768,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn clocks_read(&mut self, offset: u32) -> u32 {
         match offset {
             // clk_gpout0..3 — non-glitchless, `_SELECTED` reads 1.
             // CTRL/DIV are plain-storage from `peripheral_regs` (see
@@ -172,18 +196,18 @@ impl Bus {
             0x03C => self.clk_sys_ctrl,
             0x040 => self.clk_sys_div,
             0x044 => 1 << (self.clk_sys_ctrl & 0x1), // CLK_SYS_SELECTED
-            // clk_peri — non-glitchless.
-            0x048 | 0x04C => 0, // CTRL / DIV — storage not modelled
-            0x050 => 1,         // CLK_PERI_SELECTED
-            // clk_hstx — non-glitchless (RP2350-only block).
-            0x054 | 0x058 => 0, // CTRL / DIV
-            0x05C => 1,         // CLK_HSTX_SELECTED
-            // clk_usb — non-glitchless.
-            0x060 | 0x064 => 0,
-            0x068 => 1, // CLK_USB_SELECTED
-            // clk_adc — non-glitchless.
-            0x06C | 0x070 => 0,
-            0x074 => 1, // CLK_ADC_SELECTED
+            // clk_peri, clk_hstx, clk_usb, clk_adc — non-glitchless.
+            0x050 | 0x05C | 0x068 | 0x074 => 1, // _SELECTED
+            0x048..0x078 => self.aux_clocks.register(offset).map_or(0, |r| *r),
+            0x0A0 => self.fc0_src,
+            // The count is over as soon as FC0_SRC is written: DONE, and
+            // PASS or, of a clock that stands still, DIED
+            0x0A4 if self.fc0_src != 0 => {
+                let hz = self.counted_clock_hz();
+                (1 << 4) | if hz != 0 { 1 } else { 1 << 28 }
+            }
+            // FC0_RESULT: kHz and 5 bits of a fraction
+            0x0A8 => ((self.counted_clock_hz() as u64 * 32 / 1000) & 0x3FFF_FFFF) as u32,
             _ => 0,
         }
     }
@@ -251,6 +275,12 @@ impl Bus {
             0x030 => self.clk_ref_ctrl = apply(self.clk_ref_ctrl),
             0x03C => self.clk_sys_ctrl = apply(self.clk_sys_ctrl),
             0x040 => self.clk_sys_div = apply(self.clk_sys_div),
+            0x048..0x078 => {
+                if let Some(register) = self.aux_clocks.register(offset) {
+                    *register = apply(*register);
+                }
+            }
+            0x0A0 => self.fc0_src = apply(self.fc0_src) & 0xFF,
             _ => {}
         }
         self.recompute_clock_tree();
@@ -434,24 +464,22 @@ impl Bus {
     }
 
     // --- QMI (0x400D0000) --- QSPI memory interface
-    pub(crate) fn qmi_read(&self, offset: u32) -> u32 {
-        match offset {
-            // DIRECT_CSR: force TXEMPTY (bit 16) + RXEMPTY (bit 17) always set
-            0x000 => self.qmi_regs.first().copied().unwrap_or(0) | (1 << 16) | (1 << 17),
-            _ => {
-                let idx = (offset >> 2) as usize;
-                self.qmi_regs.get(idx).copied().unwrap_or(0)
-            }
+    pub(crate) fn qmi_write(&mut self, offset: u32, val: u32, alias: u32) {
+        let hz = self.clock_tree.sys_clk_hz;
+        let now = self.master_cycle;
+        let flash: &mut [u8] = if self.flash_chip {
+            self.memory.flash_mut()
+        } else {
+            &mut []
+        };
+        let effects = self
+            .qmi
+            .write32(offset, val, alias, now, hz, flash, &mut self.psram);
+        if effects.contents {
+            self.pending_invalidation_regions |= super::invalidation_regions::XIP;
         }
-    }
-
-    pub(crate) fn qmi_write(&mut self, offset: u32, val: u32) {
-        let idx = (offset >> 2) as usize;
-        if idx < self.qmi_regs.len() {
-            self.qmi_regs[idx] = val;
-            if self.xip_cache.timing.auto_qmi_timing && (offset == 0x00C || offset == 0x020) {
-                self.sync_xip_timing_from_qmi();
-            }
+        if effects.timing && self.xip_cache.timing.auto_qmi_timing {
+            self.sync_xip_timing_from_qmi();
         }
     }
 }

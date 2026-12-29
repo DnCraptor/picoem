@@ -166,6 +166,21 @@ impl Memory {
         }
     }
 
+    /// An erased flash chip of `size` bytes.
+    pub fn attach_flash(&mut self, size: usize) {
+        self.xip = vec![0xFF; size];
+    }
+
+    /// The flash's contents.
+    pub fn flash(&self) -> &[u8] {
+        &self.xip
+    }
+
+    /// The flash's contents, for whoever erases and programs it.
+    pub fn flash_mut(&mut self) -> &mut [u8] {
+        &mut self.xip
+    }
+
     pub fn xip_read8(&self, offset: u32) -> u8 {
         self.xip.get(offset as usize).copied().unwrap_or(0)
     }

@@ -7,7 +7,7 @@
 [![Docs.rs](https://docs.rs/picoem-devices/badge.svg)](https://docs.rs/picoem-devices)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/0x4D44/picoem)
 
-Off-chip device models — PSRAM, LCD, I2S — for the
+Off-chip device models — PSRAM, LCD, I2S, a monitor, PS/2, an NES pad — for the
 [picoem](https://github.com/0x4D44/picoem) RP2350 / RP2040 emulator
 workspace.
 
@@ -25,6 +25,8 @@ uses the HyperRAM-style PSRAM model for `test_psram` compatibility).
   RP2350 TUI app's LCD demo.
 - **I2S capture model** — sampling sink that decodes BCLK/LRCLK/DOUT
   from the RP2040 emulator's PIO pad output and produces stereo PCM.
+- **Monitor** — makes pictures of a DVI, HDMI or VGA signal on eight GPIOs.
+- **PS/2 keyboard and mouse**, **NES pad** — the devices' end of the wires.
 
 See the [workspace README](https://github.com/0x4D44/picoem) for the
 broader context.

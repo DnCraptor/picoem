@@ -4,9 +4,8 @@
 //! Phase 2 plain-storage per HLD V5 §5.8: one u32 per pad plus
 //! `VOLTAGE_SELECT` at offset 0. 48 pads after the VSEL word.
 //!
-//! V5 scope: writes land, reads return stored; pad behaviour is not
-//! modelled — firmware that programs pull-ups simply sees the
-//! round-trip. Scenarios observe UART/SPI/I2C via peripheral register
+//! V5 scope: writes land, reads return stored; of the pads' behaviour
+//! only the pull-ups are modelled ([`PadsBank0Regs::pulled_up`]). Scenarios observe UART/SPI/I2C via peripheral register
 //! state, not pin state (§4 constraint), so pad modelling is
 //! unnecessary for corpus coverage.
 
@@ -30,10 +29,13 @@ const GPIO_PAD_END: u32 = GPIO_PAD_START + (PAD_COUNT as u32) * 4;
 /// Per-pad register mask. Bits: bit 0=slewfast, bit 1=schmitt,
 /// bit 2=pde, bit 3=pue, bits 4:5=drive, bit 6=ie, bit 7=od, bit 8=iso.
 const PAD_MASK: u32 = 0x1FF;
+const PAD_PDE: u32 = 1 << 2;
+const PAD_PUE: u32 = 1 << 3;
 
 pub struct PadsBank0Regs {
     voltage_select: u32,
     pads: [u32; PAD_COUNT],
+    pulled_up: u64,
 }
 
 impl PadsBank0Regs {
@@ -41,7 +43,14 @@ impl PadsBank0Regs {
         Self {
             voltage_select: 0,
             pads: [0; PAD_COUNT],
+            pulled_up: 0,
         }
+    }
+
+    /// The pads with the pull-up on, bit `n` GPIO `n`. With both pulls on a pad
+    /// keeps its last level, which is not modelled: it counts as pulled down.
+    pub fn pulled_up(&self) -> u64 {
+        self.pulled_up
     }
 
     pub fn reset(&mut self) {
@@ -77,6 +86,8 @@ impl PadsBank0Regs {
             let mut stored = self.pads[idx];
             apply_alias_rmw(&mut stored, value, alias);
             self.pads[idx] = stored & PAD_MASK;
+            let up = stored & (PAD_PUE | PAD_PDE) == PAD_PUE;
+            self.pulled_up = self.pulled_up & !(1 << idx) | u64::from(up) << idx;
         }
     }
 }

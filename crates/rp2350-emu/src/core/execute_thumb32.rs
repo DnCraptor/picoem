@@ -625,6 +625,15 @@ impl CortexM33 {
             let base = self.regs.r[rn];
             let addr = if p { base.wrapping_add(offset) } else { base };
 
+            // A load of PC may be an exception return, which unstacks from
+            // SP and then sets it: the writeback has to come first.
+            if load && rt == 15 {
+                if w || !p {
+                    self.regs.r[rn] = base.wrapping_add(offset);
+                }
+                return self.thumb32_ls_single_access(size, sign, load, rt, addr, bus);
+            }
+
             // Perform the memory access before writeback
             let cycles = self.thumb32_ls_single_access(size, sign, load, rt, addr, bus);
 
@@ -730,6 +739,13 @@ impl CortexM33 {
                     if i == 15 {
                         if Self::is_exc_return(val) {
                             bus.set_burst_mode(false);
+                            // The exception return unstacks from SP
+                            if w {
+                                self.regs.r[rn] = match op {
+                                    0b01 => self.regs.r[rn].wrapping_add(count * 4),
+                                    _ => self.regs.r[rn].wrapping_sub(count * 4),
+                                };
+                            }
                             return self.exit_exception(val, bus);
                         }
                         self.regs.set_pc(val & !1);
@@ -899,6 +915,47 @@ impl CortexM33 {
             self.exclusive_address = None;
             return 2;
         }
+        // Load-acquire / store-release and their exclusive forms (ARMv8-M
+        // DDI0553 C2.4.61..69, C2.4.212..221): hw0 as LDREXB / STREXB above,
+        // hw1 = Rt 1111 1exx (Rd or 1111), e = exclusive, xx = 00 byte,
+        // 01 halfword, 10 word. The emulator's memory is sequentially
+        // consistent within a quantum, so acquire and release add nothing.
+        // The SDK's software spin locks are LDAEXB / STREXB / STLB.
+        if hw0 & 0xFFE0 == 0xE8C0 && (hw1 >> 7) & 0x1F == 0x1F && (hw1 >> 4) & 0x3 != 0x3 {
+            let load = hw0 & 0x10 != 0;
+            let exclusive = hw1 & 0x40 != 0;
+            let size = (hw1 >> 4) & 0x3;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let rd = (hw1 & 0xF) as usize;
+            let addr = self.regs.r[(hw0 & 0xF) as usize];
+            // The word forms of LDREX / STREX track the address as it is
+            let block = if size == 2 { addr } else { addr & !3 };
+            if load {
+                self.regs.r[rt] = match size {
+                    0 => self.bus_read8(addr, bus) as u32,
+                    1 => self.bus_read16(addr, bus) as u32,
+                    _ => self.bus_read32(addr, bus),
+                };
+                if exclusive {
+                    self.exclusive_address = Some(block);
+                }
+                return 2;
+            }
+            let store = !exclusive || self.exclusive_address == Some(block);
+            if store {
+                let val = self.regs.r[rt];
+                match size {
+                    0 => self.bus_write8(addr, val as u8, bus),
+                    1 => self.bus_write16(addr, val as u16, bus),
+                    _ => self.bus_write32(addr, val, bus),
+                }
+            }
+            if exclusive {
+                self.regs.r[rd] = !store as u32;
+                self.exclusive_address = None;
+            }
+            return 2;
+        }
         // (Falls through to LDRD/STRD for any other unrecognized pattern)
 
         // LDRD/STRD (immediate): default path
@@ -1026,17 +1083,7 @@ impl CortexM33 {
                 // FPU × sleep (HLD §B.7): WFI/WFE retain S0-S31 + FPSCR
                 // and do NOT clear FPCCR.LSPACT. Resume continues with
                 // pre-sleep FP state intact.
-                0x03 => {
-                    // WFI.W: sleep unless there's an enabled pending IRQ
-                    let core = self.core_id as usize;
-                    let pending = self.atomics.irq_pending_load(core);
-                    if self.ppb.any_pending_enabled(pending) {
-                        1
-                    } else {
-                        self.atomics.set_halted(core);
-                        1
-                    }
-                }
+                0x03 => self.wfi(), // WFI.W
                 0x04 => {
                     self.atomics.sev_both();
                     1

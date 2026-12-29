@@ -8,8 +8,8 @@ const ROM_BASE: u32 = 0x0000_0000;
 const ROM_SIZE: u32 = 32 * 1024;
 const XIP_BASE: u32 = 0x1000_0000;
 
-// XIP SRAM: 16 KB scratchpad at 0x1C00_0000..0x1C00_4000.
-const XIP_SRAM_BASE: u32 = 0x1C00_0000;
+// XIP SRAM: 16 KB scratchpad at 0x13FF_C000..0x1400_0000.
+const XIP_SRAM_BASE: u32 = 0x13FF_C000;
 const XIP_SRAM_SIZE: u32 = 16 * 1024;
 const XIP_SRAM_WORDS: usize = (16 * 1024) / 4; // 4096 words
 
@@ -22,7 +22,7 @@ pub struct SharedMemory {
     sram: Box<[AtomicU32]>,
     rom: Box<[u8]>,
     xip: Box<[u8]>,
-    /// 16 KB XIP SRAM scratchpad (0x1C00_0000). Packed little-endian
+    /// 16 KB XIP SRAM scratchpad (0x13FF_C000). Packed little-endian
     /// into `AtomicU32` words so narrow writes use a CAS loop and
     /// cross-thread reads stay atomic.
     xip_sram: Box<[AtomicU32]>,
@@ -72,7 +72,7 @@ impl SharedMemory {
     /// data loss.
     ///
     /// `boot_ram` and `xip_sram` are the two on-Bus scratchpad regions
-    /// (4 KB @ 0xEFFF_F000 and 16 KB @ 0x1C00_0000 respectively). They
+    /// (4 KB @ 0xEFFF_F000 and 16 KB @ 0x13FF_C000 respectively). They
     /// are packed little-endian into `AtomicU32` words on entry so the
     /// threaded worker can reach them through the same atomic path the
     /// main SRAM uses.
@@ -192,7 +192,7 @@ impl SharedMemory {
     }
 
     /// True when `addr` lies inside the 16 KB XIP SRAM scratchpad
-    /// (0x1C00_0000..0x1C00_4000).
+    /// (0x13FF_C000..0x1400_0000).
     #[inline]
     fn is_xip_sram(addr: u32) -> bool {
         (XIP_SRAM_BASE..XIP_SRAM_BASE + XIP_SRAM_SIZE).contains(&addr)
@@ -465,7 +465,7 @@ impl SharedMemory {
     }
 
     // ---------------------------------------------------------------
-    // XIP SRAM (0x1C00_0000..0x1C00_4000, 16 KB)
+    // XIP SRAM (0x13FF_C000..0x1400_0000, 16 KB)
     // ---------------------------------------------------------------
 
     /// Read 32 bits from XIP SRAM. Returns 0 when out of range.

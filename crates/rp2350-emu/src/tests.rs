@@ -7600,24 +7600,14 @@ fn bootrom_diagnostic_run() {
 // ============================================================================
 
 #[test]
-fn test_qmi_register_roundtrip() {
+fn test_qmi_registers_on_the_bus() {
     let (_, mut bus) = core_and_bus();
-    // M0_TIMING is at QMI offset 0x004
-    bus.write32(0x400D_0004, 0xDEAD_BEEF, 0);
-    assert_eq!(bus.read32(0x400D_0004, 0), 0xDEAD_BEEF);
-}
-
-#[test]
-fn test_qmi_direct_csr_always_ready() {
-    let (_, mut bus) = core_and_bus();
-    // Write something to DIRECT_CSR (offset 0x000)
-    bus.write32(0x400D_0000, 0x0000_0042, 0);
-    let csr = bus.read32(0x400D_0000, 0);
-    // TXEMPTY (bit 16) and RXEMPTY (bit 17) must always be set
-    assert_ne!(csr & (1 << 16), 0, "TXEMPTY must be set");
-    assert_ne!(csr & (1 << 17), 0, "RXEMPTY must be set");
-    // Our written value should also be present
-    assert_ne!(csr & 0x42, 0, "written bits should persist");
+    // M0_RFMT and the atomic aliases
+    bus.write32(0x400D_0014, 0x0001_02A0, 0);
+    bus.write32(0x400D_2014, 0x0000_0003, 0);
+    assert_eq!(bus.read32(0x400D_0014, 0), 0x0001_02A3);
+    // DIRECT_CSR: nothing in the FIFOs (TXEMPTY, RXEMPTY), not busy
+    assert_eq!(bus.read32(0x400D_0000, 0) & 0x0003_0C02, 0x0001_0800);
 }
 
 // ============================================================================
@@ -9150,20 +9140,20 @@ fn decode_cache_invalidation_on_load_flash() {
     );
 
     for core in emu.cores.expect_arm_mut().iter_mut() {
-        core.decode_cache[cache_slot(xip_pc)] = crate::bus::DecodedOp {
+        core.decode_cache_set(cache_slot(xip_pc), crate::bus::DecodedOp {
             tag: xip_pc,
             hw0: 0xDEAD,
             hw1: 0,
             fetch_wait: 0,
             flags: crate::bus::DecodedOp::FLAG_PURE,
-        };
-        core.decode_cache[cache_slot(sram_pc)] = crate::bus::DecodedOp {
+        });
+        core.decode_cache_set(cache_slot(sram_pc), crate::bus::DecodedOp {
             tag: sram_pc,
             hw0: 0xBEEF,
             hw1: 0,
             fetch_wait: 0,
             flags: 0,
-        };
+        });
     }
 
     emu.load_flash(&[0x00; 256]);
@@ -11500,14 +11490,14 @@ mod stage1_execute_coverage {
 
     // ---- CPS / PRIMASK / FAULTMASK ----
 
-    // line 662: CPS affect_i branch (bit 0 set). CPSIE I (im=0, affect I).
+    // line 662: CPS affect_i branch (bit 1 set). CPSIE I (im=0, affect I).
     #[test]
     fn cpsie_i_clears_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 1;
-        // CPSIE I: bit 4 = 0 (enable → im=0), bit 0 = 1.
-        // Base 0xB660 | 0x01 = 0xB661
-        c.execute_one(0xB661);
+        // CPSIE I: bit 4 = 0 (enable → im=0), bit 1 = 1.
+        // Base 0xB660 | 0x02 = 0xB662
+        c.execute_one(0xB662);
         assert_eq!(c.regs.primask, 0, "CPSIE clears PRIMASK");
     }
 
@@ -11515,19 +11505,19 @@ mod stage1_execute_coverage {
     fn cpsid_i_sets_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 0;
-        // CPSID I: bit 4 = 1 (im=1), bit 0 = 1.
-        // Base 0xB660 | 0x10 | 0x01 = 0xB671
-        c.execute_one(0xB671);
+        // CPSID I: bit 4 = 1 (im=1), bit 1 = 1.
+        // Base 0xB660 | 0x10 | 0x02 = 0xB672
+        c.execute_one(0xB672);
         assert_eq!(c.regs.primask, 1);
     }
 
-    // line 665: CPS affect_f branch (bit 1 set). CPSIE F / CPSID F.
+    // line 665: CPS affect_f branch (bit 0 set). CPSIE F / CPSID F.
     #[test]
     fn cpsie_f_clears_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 1;
-        // CPSIE F: bit 4 = 0, bit 1 = 1. 0xB660 | 0x02 = 0xB662
-        c.execute_one(0xB662);
+        // CPSIE F: bit 4 = 0, bit 0 = 1. 0xB660 | 0x01 = 0xB661
+        c.execute_one(0xB661);
         assert_eq!(c.regs.faultmask, 0);
     }
 
@@ -11535,8 +11525,8 @@ mod stage1_execute_coverage {
     fn cpsid_f_sets_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 0;
-        // CPSID F: bit 4 = 1, bit 1 = 1. 0xB660 | 0x10 | 0x02 = 0xB672
-        c.execute_one(0xB672);
+        // CPSID F: bit 4 = 1, bit 0 = 1. 0xB660 | 0x10 | 0x01 = 0xB671
+        c.execute_one(0xB671);
         assert_eq!(c.regs.faultmask, 1);
     }
 
@@ -13348,13 +13338,13 @@ mod stage2_bus_coverage {
     #[test]
     fn xip_sram_byte_halfword_word_roundtrip() {
         let mut bus = Bus::new();
-        // XIP SRAM (0x1C00_0000): flash NOT loaded → xip_sram storage path.
-        bus.write32(0x1C00_0010, 0xAABB_CCDD, 0);
-        assert_eq!(bus.read32(0x1C00_0010, 0), 0xAABB_CCDD);
-        bus.write16(0x1C00_0014, 0x1234, 0);
-        assert_eq!(bus.read16(0x1C00_0014, 0), 0x1234);
-        bus.write8(0x1C00_0018, 0x5A, 0);
-        assert_eq!(bus.read8(0x1C00_0018, 0), 0x5A);
+        // XIP SRAM (0x13FF_C000).
+        bus.write32(0x13FF_C010, 0xAABB_CCDD, 0);
+        assert_eq!(bus.read32(0x13FF_C010, 0), 0xAABB_CCDD);
+        bus.write16(0x13FF_C014, 0x1234, 0);
+        assert_eq!(bus.read16(0x13FF_C014, 0), 0x1234);
+        bus.write8(0x13FF_C018, 0x5A, 0);
+        assert_eq!(bus.read8(0x13FF_C018, 0), 0x5A);
     }
 
     #[test]
@@ -13443,7 +13433,7 @@ mod stage2_bus_coverage {
         let _ = bus.read32(0x1000_0000, 0);
         let _ = bus.read16(0x1000_0004, 0);
         let _ = bus.read8(0x1000_0008, 0);
-        // XIP SRAM aperture with flash_loaded → xip_read* path.
+        // The untranslated, uncached window onto the same flash.
         let _ = bus.read32(0x1C00_0000, 0);
         let _ = bus.read16(0x1C00_0004, 0);
         let _ = bus.read8(0x1C00_0008, 0);
@@ -14241,6 +14231,67 @@ mod stage2_bus_coverage {
         assert_ne!(bits & (1u64 << DREQ_SPI1_TX), 0);
         assert_ne!(bits & (1u64 << DREQ_I2C0_TX), 0);
         assert_ne!(bits & (1u64 << DREQ_I2C1_TX), 0);
+    }
+
+    // ----- Pins that nothing drives: pull-ups, wires -----
+
+    #[test]
+    fn a_pin_that_nothing_drives_has_the_level_of_its_pull_or_wire() {
+        use crate::peripherals::pads_bank0::PADS_BANK0_BASE;
+        let mut emu = crate::Emulator::new(crate::Config::default());
+        emu.bus.write32(RESETS_CLR, u32::MAX, 0);
+        let pad = |pin: u32| PADS_BANK0_BASE + 4 + pin * 4;
+        let pin = |emu: &mut crate::Emulator, n: u32| {
+            emu.update_gpio();
+            let base = if n < 32 { 0xD000_0004 } else { 0xD000_0008 };
+            emu.bus.read32(base, 0) >> (n % 32) & 1
+        };
+        for n in [5, 40] {
+            assert_eq!(pin(&mut emu, n), 0, "GPIO {n} is pulled down after a reset");
+            emu.bus.write32(pad(n), 0x5A, 0); // IE, PUE
+            assert_eq!(pin(&mut emu, n), 1, "pull-up of GPIO {n}");
+            emu.gpio_wire(1 << n, 0);
+            assert_eq!(pin(&mut emu, n), 0, "a wire is stronger");
+            emu.gpio_wire(1 << n, 1 << n);
+            emu.bus.write32(pad(n), 0x56, 0); // IE, PDE
+            assert_eq!(pin(&mut emu, n), 1, "a wire is stronger");
+            emu.gpio_wire(0, 0);
+            assert_eq!(pin(&mut emu, n), 0, "pull-down of GPIO {n}");
+        }
+        // An output is stronger than all
+        emu.bus.write32(pad(5), 0x5A, 0);
+        emu.gpio_wire(1 << 5, 1 << 5);
+        emu.bus.write32(0xD000_0038, 1 << 5, 0); // GPIO_OE_SET
+        assert_eq!(pin(&mut emu, 5), 0);
+        emu.bus.write32(0xD000_0018, 1 << 5, 0); // GPIO_OUT_SET
+        emu.gpio_wire(1 << 5, 0);
+        assert_eq!(pin(&mut emu, 5), 1);
+    }
+
+    // ----- HSTX: narrow stores, the block's reset -----
+
+    #[test]
+    fn hstx_fifo_takes_narrow_stores_repeated() {
+        use crate::bus::RESET_HSTX;
+        use crate::peripherals::hstx::{HSTX_CTRL_BASE, HSTX_FIFO_BASE};
+        let mut bus = Bus::new();
+        bus.write32(RESETS_CLR, 1 << RESET_HSTX, 0);
+        bus.hstx.listen();
+        bus.write32(HSTX_CTRL_BASE, 1, 0);
+        bus.write16(HSTX_FIFO_BASE + 4, 0x1234, 0);
+        bus.write8(HSTX_FIFO_BASE + 4, 0x56, 0);
+        bus.write32(HSTX_FIFO_BASE + 4, 0x789A_BCDE, 0);
+        assert_eq!(bus.read32(HSTX_FIFO_BASE, 0), 3);
+        bus.hstx.tick(1000, 1, 1);
+        let sent = bus.hstx.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].words, [0x1234_1234, 0x5656_5656, 0x789A_BCDE]);
+        // The reset empties the FIFO and puts the registers back
+        bus.write32(HSTX_FIFO_BASE + 4, 1, 0);
+        bus.write32(RESETS_SET, 1 << RESET_HSTX, 0);
+        bus.write32(RESETS_CLR, 1 << RESET_HSTX, 0);
+        assert_eq!(bus.read32(HSTX_FIFO_BASE, 0), 1 << 9);
+        assert_eq!(bus.read32(HSTX_CTRL_BASE, 0), 0x1005_0600);
     }
 
     // ----- SIO fifo event flag pending (write32 SIO arm) -----
@@ -15790,16 +15841,6 @@ mod stage2_pwm_coverage {
         }
     }
 
-    // note_dma_enable branches: no-op when bits clear or slice out of range.
-    #[test]
-    fn note_dma_enable_out_of_range_and_not_set() {
-        let mut p = new_pwm();
-        p.note_dma_enable(0, false); // dreq_bits_set == false branch
-        p.note_dma_enable(99, true); // slice out-of-range branch
-        p.note_dma_enable(0, true); // true path
-        p.note_dma_enable(0, true); // already warned branch (second call)
-    }
-
     // decode_slice_offset returns None when offset beyond slice block.
     #[test]
     fn decode_slice_offset_returns_none_for_global_registers() {
@@ -15940,12 +15981,12 @@ mod stage2_pwm_coverage {
         let mut p = new_pwm();
         let mut irqs = 0u64;
         // Slice offsets: CSR=0x00 stride=0x14. TOP=0x10.
-        p.write32(0x00, CSR_EN, 0, &mut irqs); // slice 0 local-enabled
         p.write32(0x10, 100, 0, &mut irqs); // slice 0 TOP = 100
-        p.write32(EN, 1, 0, &mut irqs); // slice 0 globally enabled
-        p.write32(SLICE_STRIDE, CSR_EN, 0, &mut irqs); // slice 1 local
+        p.write32(SLICE_STRIDE, CSR_EN, 0, &mut irqs);
         p.write32(SLICE_STRIDE + 0x10, 100, 0, &mut irqs);
-        // slice 1 NOT globally enabled — `continue` arm.
+        // EN has all the CSR.EN: this stops slice 1
+        p.write32(EN, 1, 0, &mut irqs);
+        assert_eq!(p.read32(SLICE_STRIDE) & CSR_EN, 0);
         p.tick(1_000, &tree(), &mut irqs);
         assert!(p.read32(INTR) & (1 << 0) != 0);
         assert!(p.read32(INTR) & (1 << 1) == 0);
@@ -19233,324 +19274,6 @@ mod stage7_coprocessor_coverage {
         assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
     }
 
-    // CP0 CDP form (not MRC/MCR) — silent NOP.
-    #[test]
-    fn cp0_cdp_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        // CDP: bit 4 of hw1 must be 0 (not MCR/MRC).
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = 0u16 << 8; // coproc=0, bit4=0
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 1);
-        assert!(cpu.pending_fault.is_none());
-    }
-
-    // CP0 LO_OUT bulk MRC with op2 != 0 (returns 0).
-    #[test]
-    fn cp0_lo_out_bulk_mrc_unknown_op2_returns_zero() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0x1234;
-        // MRC CP0, opc1=0, CRn=0, Rt=3, op2=2 (unknown), CRm=0.
-        let hw0: u16 = 0xEE10; // L=1
-        let hw1: u16 = (3u16 << 12) | (2u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[3], 0);
-    }
-
-    // CP0 LO_OUT bulk MCR with op2 = 0..3 (put/set/clr/xor), then op2>=4 (ignored).
-    #[test]
-    fn cp0_lo_out_bulk_mcr_unknown_op2_ignored() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0x0F0F;
-        cpu.regs.r[1] = 0xAAAA;
-        // MCR CP0, opc1=0, CRn=0, Rt=1, op2=5 (unknown), CRm=0.
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = (1u16 << 12) | (5u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // gpio_out unchanged.
-        assert_eq!(bus.sio.gpio_out, 0x0F0F);
-    }
-
-    // CP0 LO_OE bulk MRC unknown op2 returns 0.
-    #[test]
-    fn cp0_lo_oe_bulk_mrc_unknown_op2() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_oe = 0x1234;
-        // MRC CP0, opc1=1, CRn=0, Rt=4, op2=1 (unknown), CRm=0.
-        let hw0: u16 = 0xEE30; // opc1=1, L=1
-        let hw1: u16 = (4u16 << 12) | (1u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[4], 0);
-    }
-
-    // CP0 LO_OE bulk MCR unknown op2 (ignored).
-    #[test]
-    fn cp0_lo_oe_bulk_mcr_unknown_op2() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_oe = 0x0F0F;
-        cpu.regs.r[1] = 0xAAAA;
-        let hw0: u16 = 0xEE20; // opc1=1, L=0
-        let hw1: u16 = (1u16 << 12) | (5u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0x0F0F);
-    }
-
-    // CP0 LO_IN with MCR (silent NOP).
-    #[test]
-    fn cp0_lo_in_mcr_is_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[1] = 0x1234;
-        // MCR CP0, opc1=2, CRn=0, CRm=0 — MCR to IN bank, silent NOP.
-        let hw0: u16 = 0xEE40; // opc1=2, L=0
-        let hw1: u16 = (1u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // Nothing changes.
-        assert!(cpu.pending_fault.is_none());
-    }
-
-    // HI banks (opc1 = 4, 5, 6): MRC returns 0, MCR is a no-op.
-    #[test]
-    fn cp0_hi_bank_mrc_returns_zero() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[2] = 0xFFFF_FFFF;
-        // opc1=4 (HI OUT) MRC
-        let hw0: u16 = 0xEE90;
-        let hw1: u16 = (2u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[2], 0);
-    }
-
-    #[test]
-    fn cp0_hi_bank_mcr_is_noop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[2] = 0xFFFF_FFFF;
-        // opc1=5 (HI OE) MCR
-        let hw0: u16 = 0xEEA0;
-        let hw1: u16 = (2u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0);
-    }
-
-    // CP0 unknown opc1 (3, 7): silent NOP.
-    #[test]
-    fn cp0_unknown_opc1_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        // opc1=3 (unknown)
-        let hw0: u16 = 0xEE60;
-        let hw1: u16 = 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert!(cpu.pending_fault.is_none());
-    }
-
-    // CP4/5 DCP CDP: all arithmetic, compare, convert, status ops.
-    fn encode_cdp_dcp(opc1: u8, crn: u8, crd: u8, op2: u8, crm: u8) -> (u16, u16) {
-        // CDP: bit 4 of hw1 must be 0.
-        let hw0: u16 = 0xEE00 | ((opc1 as u16 & 0xF) << 4) | (crn as u16 & 0xF);
-        let hw1: u16 =
-            ((crd as u16) << 12) | (4u16 << 8) | ((op2 as u16 & 0x7) << 5) | (crm as u16 & 0xF);
-        (hw0, hw1)
-    }
-
-    #[test]
-    fn dcp_arith_dadd_sub_mul_div_sqrt() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, 3.0);
-        cpu.dcp_set_double(1, 4.0);
-        // dadd d2 = d0 + d1 = 7.0
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 0, 1);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 4);
-        assert_eq!(cpu.dcp_get_double(2), 7.0);
-        // dsub d2 = d0 - d1 = -1.0
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 1, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(2), -1.0);
-        // dmul d2 = d0 * d1 = 12.0
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 2, 1);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 5);
-        assert_eq!(cpu.dcp_get_double(2), 12.0);
-        // ddiv d2 = d0 / d1 = 0.75
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 3, 1);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 18);
-        assert_eq!(cpu.dcp_get_double(2), 0.75);
-        // dsqrt d2 = sqrt(d1) = 2.0
-        let (hw0, hw1) = encode_cdp_dcp(0, 1, 2, 4, 0);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 28);
-        assert_eq!(cpu.dcp_get_double(2), 2.0);
-    }
-
-    #[test]
-    fn dcp_arith_reserved_opc2_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // opc1=0, opc2=5 (reserved) — silent NOP, 1 cycle, no status mutation.
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 0, 5, 0);
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 1);
-    }
-
-    #[test]
-    fn dcp_compare_all_predicates() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, 2.0);
-        cpu.dcp_set_double(1, 3.0);
-        // eq (2 vs 3 → false)
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 0, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_status(), 0);
-        // lt (2 < 3 → true)
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 1, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_status(), 1);
-        // le
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 2, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_status(), 1);
-        // gt (2 > 3 → false)
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 3, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_status(), 0);
-        // ge
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 4, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_status(), 0);
-    }
-
-    #[test]
-    fn dcp_compare_unknown_predicate_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // opc1=1, opc2=5 (unknown compare).
-        let (hw0, hw1) = encode_cdp_dcp(1, 0, 0, 5, 1);
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 1);
-    }
-
-    #[test]
-    fn dcp_convert_i2d_u2d_d2i_d2u_d2f_f2d() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // Seed i32 in half A of double 0.
-        cpu.dcp_set_half(0, (-5i32) as u32);
-        // i2d d1 = (f64) i32 = -5.0
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 1, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(1), -5.0);
-        // u2d (reinterprets as u32)
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 1, 1, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(1), 4294967291.0);
-        // d2i d1 = (i32) (-5.0) = -5
-        cpu.dcp_set_double(0, -5.0);
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 1, 2, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_half(2) as i32, -5);
-        // d2u d1 = (u32) 42.0
-        cpu.dcp_set_double(0, 42.0);
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 1, 3, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_half(2), 42);
-        // d2f
-        cpu.dcp_set_double(0, 3.5);
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 1, 4, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(f32::from_bits(cpu.dcp_get_half(2)), 3.5);
-        // f2d: place f32 in half A of double 3, then convert.
-        cpu.dcp_set_half(6, (2.5f32).to_bits());
-        let (hw0, hw1) = encode_cdp_dcp(2, 3, 1, 5, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(1), 2.5);
-    }
-
-    #[test]
-    fn dcp_convert_reserved_opc2_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        let (hw0, hw1) = encode_cdp_dcp(2, 0, 0, 6, 0);
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 1);
-    }
-
-    #[test]
-    fn dcp_status_get_and_clr() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // Seed status via arithmetic first: (0.0) → zero bit.
-        cpu.dcp_set_double(0, 0.0);
-        cpu.dcp_set_double(1, 0.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 3, 0, 1); // dadd d3 = d0+d1
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_ne!(cpu.dcp_get_status() & 0x1, 0);
-        // dcpstat_get d4 = status
-        let (hw0, hw1) = encode_cdp_dcp(3, 0, 4, 0, 0);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 1);
-        assert_ne!(cpu.dcp_get_half(8), 0);
-        // dcpstat_clr
-        let (hw0, hw1) = encode_cdp_dcp(3, 0, 0, 1, 0);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 1);
-        assert_eq!(cpu.dcp_get_status(), 0);
-    }
-
-    #[test]
-    fn dcp_status_reserved_opc2_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        let (hw0, hw1) = encode_cdp_dcp(3, 0, 0, 5, 0);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 1);
-    }
-
-    #[test]
-    fn dcp_unrecognized_opc1_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // opc1=7 (unrecognized)
-        let (hw0, hw1) = encode_cdp_dcp(7, 0, 0, 0, 0);
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 1);
-    }
-
-    #[test]
-    fn dcp_transfer_reserved_opc1_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // MCR CP4, opc1=1 (reserved for transfer family) — silent NOP.
-        let hw0: u16 = 0xEE00 | (1u16 << 5);
-        let hw1: u16 = (4u16 << 8) | 0x10;
-        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, &mut bus), 1);
-    }
-
-    #[test]
-    fn dcp_arith_sets_status_negative_nan_inf() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // NaN: sqrt(-1.0) = NaN
-        cpu.dcp_set_double(0, -1.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 1, 4, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_ne!(cpu.dcp_get_status() & 0x8, 0); // NaN bit
-        // Infinity: 1.0 / 0.0
-        cpu.dcp_set_double(0, 1.0);
-        cpu.dcp_set_double(1, 0.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 3, 1); // ddiv
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_ne!(cpu.dcp_get_status() & 0x4, 0); // Inf bit
-        // Negative: 3.0 - 5.0 = -2.0
-        cpu.dcp_set_double(0, 3.0);
-        cpu.dcp_set_double(1, 5.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 1, 1); // dsub
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_ne!(cpu.dcp_get_status() & 0x2, 0); // Negative bit
-    }
-
     // CP7 RCP canary_status with Rt=15 (salt valid / invalid paths).
     #[test]
     fn cp7_canary_status_salt_valid_sets_n() {
@@ -19626,9 +19349,9 @@ mod stage7_coprocessor_coverage {
     fn cp7_mcrr_unknown_opc1_silent_nop() {
         let (mut cpu, mut bus) = make_env();
         enable_cp(&mut cpu, 7);
-        // MCRR2 cp7 opc1=3 (unknown) — silent NOP.
+        // MCRR2 cp7 opc1=9 (unknown) — silent NOP.
         let hw0: u16 = 0xFC40;
-        let hw1: u16 = (7u16 << 8) | (3u16 << 4);
+        let hw1: u16 = (7u16 << 8) | (9u16 << 4);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
     }
@@ -19730,8 +19453,34 @@ mod stage7_exceptions_coverage {
         cpu.regs.msplim = cpu.regs.msp.wrapping_sub(16);
         let cycles = cpu.enter_exception(2, &mut bus);
         assert_eq!(cycles, 0);
-        assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
+        assert!(matches!(cpu.pending_fault, Some(Fault::StackLimit)));
         assert_ne!(cpu.ppb.cfsr & (1 << 20), 0, "STKOF must latch");
+    }
+
+    /// No room for a frame: the SysTick stays pending and SP is the limit.
+    /// The UsageFault for that is entered without a frame, once.
+    #[test]
+    fn stack_overflow_ends_in_the_usagefault_handler() {
+        let (mut cpu, mut bus) = core_bus();
+        cpu.ppb.shcsr |= 1 << 18; // USGFAULTENA
+        cpu.regs.psplim = 0x2000_4000;
+        cpu.regs.psp = 0x2000_4010;
+        cpu.regs.control |= 2;
+        cpu.regs.sync_sp_from_banked();
+        for at in (0x2000_3F80..0x2000_4020).step_by(4) {
+            bus.write32(at, 0xAAAA_0000 + (at & 0xFFFF), 0);
+        }
+        cpu.ppb.icsr |= crate::bus::ppb::ICSR_PENDSTSET;
+        assert_eq!(cpu.try_take_any_pending_exception(&mut bus), Some(0));
+        assert_eq!((cpu.regs.ipsr(), cpu.regs.psp, cpu.regs.sp()), (0, 0x2000_4000, 0x2000_4000));
+        assert_ne!(cpu.ppb.icsr & crate::bus::ppb::ICSR_PENDSTSET, 0);
+        cpu.take_fault(&mut bus);
+        assert!(cpu.pending_fault.is_none());
+        assert_eq!((cpu.regs.ipsr(), cpu.regs.psp, cpu.regs.r[14]), (6, 0x2000_4000, 0xFFFF_FFFD));
+        assert_ne!(cpu.ppb.cfsr & (1 << 20), 0);
+        for at in (0x2000_3F80..0x2000_4020).step_by(4) {
+            assert_eq!(bus.read32(at, 0), 0xAAAA_0000 + (at & 0xFFFF), "nothing is written at {at:x}");
+        }
     }
 
     // Stack-limit violation with FP region → SPLIMVIOL.
@@ -19801,8 +19550,8 @@ mod stage7_exceptions_coverage {
         let exc_return = 0xFFFF_FFE9u32;
         let cycles = cpu.exit_exception(exc_return, &mut bus);
         assert_eq!(cycles, 0);
-        assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
-        assert_ne!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC");
+        assert!(matches!(cpu.pending_fault, Some(Fault::InvalidReturn)));
+        assert_ne!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC");
     }
 
     #[test]
@@ -19813,7 +19562,31 @@ mod stage7_exceptions_coverage {
         // EXC_RETURN says no FP frame but LSPACT is outstanding.
         let exc_return = 0xFFFF_FFF9u32;
         let _ = cpu.exit_exception(exc_return, &mut bus);
-        assert_ne!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC");
+        assert_ne!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC");
+    }
+
+    /// An interrupt in an interrupt, neither of which uses the FPU, while the
+    /// thread's FP registers wait to be saved.
+    #[test]
+    fn nested_return_leaves_the_threads_fp_reservation() {
+        let (mut cpu, mut bus) = core_bus();
+        cpu.regs.control |= 1 << 2; // FPCA
+        cpu.regs.s[3] = 1.5;
+        let msp = cpu.regs.msp;
+        cpu.enter_exception(15, &mut bus);
+        let outer = cpu.regs.r[14];
+        assert_eq!(outer & 0x10, 0, "with an FP frame");
+        cpu.enter_exception(16, &mut bus);
+        let inner = cpu.regs.r[14];
+        assert_eq!(inner & 0x18, 0x10, "to a handler, no FP frame");
+        cpu.exit_exception(inner, &mut bus);
+        assert!(cpu.pending_fault.is_none());
+        assert_eq!(cpu.regs.ipsr(), 15);
+        assert_ne!(cpu.ppb.fpccr & FPCCR_LSPACT, 0, "still waiting");
+        cpu.exit_exception(outer, &mut bus);
+        assert!(cpu.pending_fault.is_none());
+        assert_eq!((cpu.regs.ipsr(), cpu.regs.msp, cpu.regs.s[3]), (0, msp, 1.5));
+        assert_eq!(cpu.ppb.fpccr & FPCCR_LSPACT, 0);
     }
 
     // Normal exit with FP frame + LSPACT=1 (skip pop path).
@@ -20053,31 +19826,28 @@ mod stage7_exceptions_coverage {
     #[test]
     fn it_state_encode_decode_roundtrip() {
         // Exercise the public static decoder directly.
-        let encoded = ((0xABu32 & 0xC0) << 19) | ((0xABu32 & 0x3F) << 10);
-        let decoded = CortexM33::decode_it_from_xpsr(encoded);
-        assert_eq!(decoded, 0xAB);
+        assert_eq!(CortexM33::decode_it_from_xpsr(0x0600_A800), 0xAB);
+        // The rest of the xPSR is not of its concern
+        assert_eq!(CortexM33::decode_it_from_xpsr(!0x0600_FC00), 0);
     }
 
     /// Direct test of `encode_it_to_xpsr` across IT state values that
-    /// independently exercise the two output bit groups: bits[26:25]
-    /// (from `it & 0xC0`) and bits[15:10] (from `it & 0x3F`). Catches
-    /// the `| → ^/&`, `<< → >>`, and `& → |/^` mutations on the two
-    /// shift-and-or expressions in the encoder.
+    /// independently exercise the two output bit groups: bits[15:10]
+    /// (IT[7:2]) and bits[26:25] (IT[1:0]). The expected words are the
+    /// architecture's layout written out, not the encoder's formula.
     #[test]
     fn it_state_encode_to_xpsr_bit_groups() {
         let mut cpu = CortexM33::for_test(0);
-        // Each test case exercises a different bit pattern across both
-        // groups. The expected encoding mirrors the source formula:
-        //   ((it & 0xC0) << 19) | ((it & 0x3F) << 10)
-        let cases: [(u8, u32); 8] = [
+        let cases: [(u8, u32); 9] = [
             (0x00, 0x0000_0000),
-            (0xFF, ((0xFFu32 & 0xC0) << 19) | ((0xFFu32 & 0x3F) << 10)),
-            (0xC0, (0xC0u32 & 0xC0) << 19), // top bits only
-            (0x3F, (0x3Fu32 & 0x3F) << 10), // bottom bits only
-            (0x80, (0x80u32 & 0xC0) << 19), // bit 7 only
-            (0x40, (0x40u32 & 0xC0) << 19), // bit 6 only
-            (0x01, (0x01u32 & 0x3F) << 10), // bit 0 only
-            (0xAB, ((0xABu32 & 0xC0) << 19) | ((0xABu32 & 0x3F) << 10)),
+            (0xFF, 0x0600_FC00),
+            (0xFC, 0x0000_FC00), // bits 15:10 only
+            (0x03, 0x0600_0000), // bits 26:25 only
+            (0x80, 0x0000_8000),
+            (0x04, 0x0000_0400),
+            (0x02, 0x0400_0000),
+            (0x01, 0x0200_0000),
+            (0xAB, 0x0600_A800),
         ];
         for (it, expected) in cases {
             cpu.it_state = it;
@@ -20350,21 +20120,6 @@ mod stage7_core_mod_coverage {
         let c1 = cpu.test_enter_exception(14, &mut bus);
         assert_eq!(c1, 12);
         assert_eq!(cpu.regs.ipsr(), 14);
-    }
-
-    #[test]
-    fn dcp_accessors_roundtrip() {
-        let mut cpu = CortexM33::for_test(0);
-        cpu.dcp_set_half(0, 0xDEAD_BEEF);
-        assert_eq!(cpu.dcp_get_half(0), 0xDEAD_BEEF);
-        cpu.dcp_set_double(2, 3.5);
-        assert!((cpu.dcp_get_double(2) - 3.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn dcp_status_default_zero() {
-        let cpu = CortexM33::for_test(0);
-        assert_eq!(cpu.dcp_get_status(), 0);
     }
 
     #[test]
@@ -22561,20 +22316,16 @@ mod stage8_workerbus_smoke {
 
     #[test]
     fn wide_misc_cpsie_cpsid() {
-        // Note: the emulator's CPS dispatch treats bit 0 of the opcode as
-        // the "I" (PRIMASK) select (see `execute.rs:660`). The ARMv7-M
-        // architectural encoding uses bit 1 for I; we follow the emulator
-        // convention here so the test exercises the dispatch path.
         let (mut c, mut bus) = core_and_worker_bus();
-        // CPSID with bit 0 set (emulator's "I" bit) and im=1:
-        // 0xB671 = 1011_0110_0111_0001
-        narrow_at(&mut bus, 0x2000_3400, 0xB671);
+        // CPSID with bit 1 (I) set and im=1:
+        // 0xB672 = 1011_0110_0111_0010
+        narrow_at(&mut bus, 0x2000_3400, 0xB672);
         c.regs.set_pc(0x2000_3400);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 1);
 
-        // CPSIE: im=0, bit 0 set → clear PRIMASK. 0xB661.
-        narrow_at(&mut bus, 0x2000_3410, 0xB661);
+        // CPSIE: im=0, bit 1 set → clear PRIMASK. 0xB662.
+        narrow_at(&mut bus, 0x2000_3410, 0xB662);
         c.regs.set_pc(0x2000_3410);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 0);
@@ -24822,8 +24573,8 @@ mod stage2_exceptions_corecasecoverage {
         assert!(cycles > 0, "exit must succeed");
         assert!(cpu.pending_fault.is_none(), "no INVPC raised");
         // Confirm the integrity check went through to the eager-pop path
-        // (CFSR.UFSR.INVPC bit 17 must NOT be set).
-        assert_eq!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC bit clear");
+        // (CFSR.UFSR.INVPC bit 18 must NOT be set).
+        assert_eq!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC bit clear");
     }
 }
 
@@ -26007,89 +25758,6 @@ mod stage6_coprocessor_residue {
         let hw1: u16 = (15u16 << 8) | 0x10;
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
-    }
-
-    // -----------------------------------------------------------------------
-    // CP4/5 DCP — CDP2 prefix (0xFE..) is dispatched the same as CDP (0xEE..)
-    // through cp4_5_dcp; the `is_mrc_mcr` discriminator's "(hw0>>12)&0xF==0xE"
-    // gate is *false* for the 0xFE prefix, so CDP2 always reaches
-    // dcp_cdp_family regardless of hw1 bit 4.
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn dcp_cdp2_prefix_dispatches_to_cdp_family() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        // Seed d[0] = 1.0, d[1] = 2.0; encode `dadd d[2] = d[0] + d[1]` with
-        // the CDP2 prefix (0xFE.. instead of 0xEE..). Same arithmetic
-        // semantics — locks in the prefix-agnostic dispatch.
-        cpu.dcp_set_double(0, 1.0);
-        cpu.dcp_set_double(1, 2.0);
-        // hw0 = 0xFE | opc1=0 | CRn=0 = 0xFE00
-        // hw1 = CRd=2 << 12 | coproc=4 << 8 | opc2=0 << 5 | bit4=0 | CRm=1 = 0x2401
-        let hw0: u16 = 0xFE00;
-        let hw1: u16 = (2u16 << 12) | (4u16 << 8) | 1;
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 4, "dadd cycle cost");
-        assert_eq!(cpu.dcp_get_double(2), 3.0);
-    }
-
-    // -----------------------------------------------------------------------
-    // CP4/5 DCP transfer family — opc1=0, opc2=0/1 select half A/B; opc1!=0
-    // is reserved → silent NOP. Cover both the half-B write/read paths
-    // (wxmb/rfmb) by exercising opc2=1 explicitly with non-zero halves.
-    // -----------------------------------------------------------------------
-
-    /// `wxmb` (MCR opc2=1) writes ARM Rt into half B of the target double.
-    #[test]
-    fn dcp_wxmb_writes_half_b() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.regs.r[5] = 0xAAAA_BBBB;
-        // MCR cp4: hw0 = 0xEE00 (opc1=0, L=0), hw1 = Rt=5<<12 | coproc=4<<8
-        // | opc2=1<<5 | bit4=1 | CRm=2.
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = (5u16 << 12) | (4u16 << 8) | (1u16 << 5) | 0x10 | 2;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // Half B of double 2 → register file index 2*2 + 1 = 5.
-        assert_eq!(cpu.dcp_get_half(5), 0xAAAA_BBBB);
-        assert_eq!(cpu.dcp_get_half(4), 0, "half A untouched");
-    }
-
-    /// `rfmb` (MRC opc2=1) reads half B of the source double into ARM Rt.
-    #[test]
-    fn dcp_rfmb_reads_half_b() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_half(7, 0xCAFE_F00D); // double 3, half B
-        // MRC cp4: hw0 = 0xEE10 (opc1=0, L=1), hw1 = Rt=6<<12 | coproc=4<<8
-        // | opc2=1<<5 | bit4=1 | CRm=3.
-        let hw0: u16 = 0xEE10;
-        let hw1: u16 = (6u16 << 12) | (4u16 << 8) | (1u16 << 5) | 0x10 | 3;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[6], 0xCAFE_F00D);
-    }
-
-    // -----------------------------------------------------------------------
-    // DCP arithmetic sets the *zero* status bit when result is +0. Covers
-    // the dcp_set_arith_status `r == 0.0` true arm.
-    // -----------------------------------------------------------------------
-
-    /// `dadd 0.0 + 0.0 = +0.0` sets the Z status bit (bit 0).
-    #[test]
-    fn dcp_dadd_zero_result_sets_z_bit() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, 0.0);
-        cpu.dcp_set_double(1, 0.0);
-        // dadd d[2] = d[0] + d[1]
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = (2u16 << 12) | (4u16 << 8) | 1;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(2), 0.0);
-        assert_ne!(cpu.dcp_get_status() & 0x1, 0, "Z bit must be set");
-        assert_eq!(cpu.dcp_get_status() & 0x4, 0, "Inf bit must be clear");
-        assert_eq!(cpu.dcp_get_status() & 0x8, 0, "NaN bit must be clear");
     }
 
     // -----------------------------------------------------------------------
@@ -28305,32 +27973,25 @@ mod stage3_timer_misc_residue {
     // SHA256 — WDATA write x16 → SUM read; WDATA_RDY toggle; reset clears
     // =====================================================================
 
-    /// Full block of 16 zero words drives `compress256` once and SUM_VALID
-    /// goes high. `WDATA_READY` toggles from 1 → 0 across the 16th write.
+    /// SUM_VLD is low while a block is only partly written; block follows
+    /// block without a new START.
     #[test]
-    fn sha256_wdata_ready_toggles_across_16_writes() {
+    fn sha256_sum_valid_toggles_with_each_block() {
         let mut sha = sha_p::Sha256Regs::new();
-        // CSR.START = bit 0; WDATA_READY = bit 1; SUM_VALID = bit 2.
+        // CSR.START = bit 0; WDATA_RDY = bit 1; SUM_VLD = bit 2.
         sha.write32(0x00, 0x1, 0); // START
-        // After START, WDATA_READY = 1, SUM_VALID = 0.
-        let csr0 = sha.read32(0x00);
-        assert_ne!(csr0 & (1 << 1), 0, "WDATA_READY high after START");
-        assert_eq!(csr0 & (1 << 2), 0, "SUM_VALID low after START");
-        // Feed 15 words — still ready.
-        for _ in 0..15 {
+        assert_eq!(sha.read32(0x00) & 6, 6, "ready and valid after START");
+        let mut sums = vec![sha.read32(0x08)];
+        for _ in 0..2 {
+            for _ in 0..15 {
+                sha.write32(0x04, 0, 0);
+                assert_eq!(sha.read32(0x00) & 6, 2, "ready, not valid");
+            }
             sha.write32(0x04, 0, 0);
+            assert_eq!(sha.read32(0x00) & 6, 6, "ready and valid");
+            sums.push(sha.read32(0x08));
         }
-        let csr15 = sha.read32(0x00);
-        assert_ne!(
-            csr15 & (1 << 1),
-            0,
-            "WDATA_READY still high after 15 writes"
-        );
-        // 16th write fills the block → SUM_VALID becomes 1, WDATA_READY 0.
-        sha.write32(0x04, 0, 0);
-        let csr16 = sha.read32(0x00);
-        assert_eq!(csr16 & (1 << 1), 0, "WDATA_READY low after 16 writes");
-        assert_ne!(csr16 & (1 << 2), 0, "SUM_VALID high after 16 writes");
+        assert!(sums[0] != sums[1] && sums[1] != sums[2]);
     }
 
     /// `WDATA_OFFSET` reads return 0 (write-only).
@@ -28374,20 +28035,13 @@ mod stage3_timer_misc_residue {
     fn sha256_reset_clears_state() {
         let mut sha = sha_p::Sha256Regs::new();
         sha.write32(0x00, 0x1, 0); // START
-        // Feed 16 words to drive sum_valid high.
         for _ in 0..16 {
             sha.write32(0x04, 0xAAAA_AAAA, 0);
         }
-        assert_ne!(sha.read32(0x00) & (1 << 2), 0, "sum_valid high");
+        assert_ne!(sha.read32(0x08), 0x6a09_e667);
         sha.reset();
-        // After reset: SUM = IV, WDATA_READY = 1, SUM_VALID = 0.
         assert_eq!(sha.read32(0x08), 0x6a09_e667, "SUM0 = IV[0]");
-        assert_ne!(
-            sha.read32(0x00) & (1 << 1),
-            0,
-            "WDATA_READY high after reset"
-        );
-        assert_eq!(sha.read32(0x00) & (1 << 2), 0, "SUM_VALID low after reset");
+        assert_eq!(sha.read32(0x00), 0x1206, "CSR's reset value");
     }
 
     // =====================================================================
@@ -29840,10 +29494,9 @@ mod core_mod_branches {
 // core/coprocessor.rs branch-coverage targeted tests
 // ============================================================================
 //
-// Adds focused tests for the few DCP / RCP arithmetic + dispatch arms not
+// Adds focused tests for the few RCP dispatch arms not
 // directly hit by the existing Phase 7 Stage D/E suites or
-// `stage7_coprocessor_coverage`. Pin status-bit semantics for boundary
-// inputs (max/min, signed-edge, NaN) and additional RCP canary mismatch
+// `stage7_coprocessor_coverage`: additional RCP canary mismatch
 // scenarios.
 
 mod coprocessor_branches {
@@ -29863,109 +29516,12 @@ mod coprocessor_branches {
         (cpu, bus)
     }
 
-    /// CDP (CP4/5) encoder mirroring `coprocessor::tests::encode_cdp_dcp`,
-    /// kept private here so this module is self-contained.
-    fn encode_cdp_dcp(opc1: u8, opc2: u8, crd: u8, crn: u8, crm: u8) -> (u16, u16) {
-        let hw0: u16 = 0xEE00 | ((opc1 as u16 & 0xF) << 4) | (crn as u16 & 0xF);
-        let hw1: u16 = ((crd as u16) << 12)
-            | (4u16 << 8)
-            | ((opc2 as u16 & 0x7) << 5)
-            | (crm as u16 & 0xF);
-        (hw0, hw1)
-    }
-
     /// MCR2 encoder for CP7 RCP tests.
     fn encode_mcr2(opc1: u8, opc2: u8, rt: u8, crn: u8, crm: u8) -> (u16, u16) {
         let hw0: u16 = 0xFE00 | ((opc1 as u16 & 0x7) << 5) | (crn as u16 & 0xF);
         let hw1: u16 =
             ((rt as u16) << 12) | (7u16 << 8) | ((opc2 as u16 & 0x7) << 5) | 0x10 | (crm as u16 & 0xF);
         (hw0, hw1)
-    }
-
-    // -------------------------------------------------------------------
-    // DCP arithmetic — boundary inputs that pin status-bit edges
-    // -------------------------------------------------------------------
-
-    /// dadd of f64::MAX + f64::MAX overflows to +Infinity. Status bits
-    /// must show INF=1, NEG=0, NaN=0, ZERO=0. Exercises the
-    /// dcp_set_arith_status path with `r.is_infinite() = true` and
-    /// `r.is_sign_negative() = false`.
-    #[test]
-    fn dcp_dadd_overflow_to_positive_infinity() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, f64::MAX);
-        cpu.dcp_set_double(1, f64::MAX);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 0, 1);
-        let cy = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cy, 4);
-        assert_eq!(cpu.dcp_get_double(2), f64::INFINITY);
-        // INF bit set, no others.
-        assert_eq!(cpu.dcp_get_status() & 0xF, 0b0100);
-    }
-
-    /// dsub of -f64::MAX - f64::MAX underflows to -Infinity. INF=1, NEG=1.
-    #[test]
-    fn dcp_dsub_underflow_to_negative_infinity() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, -f64::MAX);
-        cpu.dcp_set_double(1, f64::MAX);
-        let (hw0, hw1) = encode_cdp_dcp(0, 1, 2, 0, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(2), f64::NEG_INFINITY);
-        assert_eq!(cpu.dcp_get_status() & 0xF, 0b0110, "INF=1 + NEG=1");
-    }
-
-    /// dmul of NaN × finite is NaN. NaN bit must set; ZERO and INF
-    /// must not. Locks the NaN status arm without going through ddiv.
-    #[test]
-    fn dcp_dmul_nan_times_finite_yields_nan_status() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, f64::NAN);
-        cpu.dcp_set_double(1, 3.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 2, 2, 0, 1);
-        let cy = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cy, 5, "dmul cycle cost");
-        assert!(cpu.dcp_get_double(2).is_nan());
-        let s = cpu.dcp_get_status();
-        assert_ne!(s & (1 << 3), 0, "NaN bit set");
-        assert_eq!(s & (1 << 0), 0, "ZERO bit clear");
-        assert_eq!(s & (1 << 2), 0, "INF bit clear");
-    }
-
-    /// dadd of (-3.0, 3.0) yields +0.0 — ZERO=1, NEG=0. Pairs with the
-    /// existing `test_dcp_status_negative_zero_bit` which covers ZERO+NEG.
-    #[test]
-    fn dcp_dadd_to_positive_zero_sets_zero_only() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, -3.0);
-        cpu.dcp_set_double(1, 3.0);
-        let (hw0, hw1) = encode_cdp_dcp(0, 0, 2, 0, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        let r = cpu.dcp_get_double(2);
-        assert_eq!(r, 0.0);
-        assert!(!r.is_sign_negative(), "result must be +0.0");
-        assert_eq!(cpu.dcp_get_status() & 0xF, 0b0001, "ZERO only");
-    }
-
-    /// dmul of (-1.0, f64::MAX) overflows to -Infinity (INF + NEG bits).
-    #[test]
-    fn dcp_dmul_overflow_negative_infinity() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_double(0, -1.0);
-        cpu.dcp_set_double(1, f64::MAX);
-        // (-1) * MAX = -MAX (still finite). Use MIN_POSITIVE/MAX combo
-        // for guaranteed overflow:
-        cpu.dcp_set_double(0, -2.0);
-        cpu.dcp_set_double(1, f64::MAX);
-        let (hw0, hw1) = encode_cdp_dcp(0, 2, 2, 0, 1);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.dcp_get_double(2), f64::NEG_INFINITY);
-        assert_eq!(cpu.dcp_get_status() & 0xF, 0b0110, "INF + NEG");
     }
 
     // -------------------------------------------------------------------
@@ -30044,34 +29600,6 @@ mod coprocessor_branches {
         let cy = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert_eq!(cy, 1);
         assert!(cpu.pending_fault.is_none());
-    }
-
-    // -------------------------------------------------------------------
-    // DCP transfer family — opc1 != 0 silent NOP without changing state
-    // -------------------------------------------------------------------
-
-    /// Reserved opc1 (e.g. 2) for DCP transfer family must silent-NOP
-    /// without touching the half register file. Locks the early-return
-    /// at line 295 with a stronger postcondition than
-    /// `dcp_transfer_reserved_opc1_silent_nop`.
-    #[test]
-    fn dcp_transfer_reserved_opc1_does_not_touch_halves() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 4);
-        cpu.dcp_set_half(0, 0xCAFE_BABE);
-        cpu.dcp_set_half(1, 0xDEAD_BEEF);
-        let halves_before = (0..16).map(|i| cpu.dcp_get_half(i)).collect::<Vec<_>>();
-        cpu.regs.r[0] = 0x1111_2222;
-        // MCR opc1=2 (reserved) — must NOT write half A of d[0].
-        let hw0: u16 = 0xEE00 | (2u16 << 5);
-        let hw1: u16 = (4u16 << 8) | 0x10; // bit4=1 (MCR), op2=0, CRm=0
-        let cy = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cy, 1);
-        let halves_after = (0..16).map(|i| cpu.dcp_get_half(i)).collect::<Vec<_>>();
-        assert_eq!(
-            halves_before, halves_after,
-            "reserved opc1 must not touch DCP halves"
-        );
     }
 }
 
@@ -30604,11 +30132,11 @@ mod stage4_lib_residue_v2 {
         // so it doesn't perform any work that affects the assertion.
         emu.bus.atomics.set_wfe_waiting(0);
         emu.bus.atomics.set_halted(1);
-        let pre_cycles_core0 = emu.cores.expect_arm()[0].cycles;
+        let before = emu.core(0).counters.decode_execute_cycles;
         let _ = emu.step().unwrap();
-        // Core 0 is parked → its cycle counter must be unchanged.
-        let post_cycles_core0 = emu.cores.expect_arm()[0].cycles;
-        assert_eq!(pre_cycles_core0, post_cycles_core0);
+        // Core 0 is parked: it executes nothing, and the time goes by.
+        assert_eq!(emu.core(0).counters.decode_execute_cycles, before);
+        assert_eq!(emu.core(0).cycles(), emu.clock.cycles);
     }
 
     // ------------------- run_pair_arm: exclusive-monitor snoop (line 1477) -------------------
@@ -32780,9 +32308,9 @@ mod stage6_periph_long_tail {
             assert_eq!(s.read32(SSPRIS) & SSP_INT_RX, 0);
         }
 
-        // Loopback false branch in tick (line 389 if-false branch).
+        // A frame out is a frame in: with nobody there, of ones.
         #[test]
-        fn tick_without_loopback_does_not_populate_rx() {
+        fn tick_without_loopback_receives_the_idle_line() {
             let mut s = s0();
             let mut irqs = 0u64;
             s.write32(SSPCR0, 7, 0, &mut irqs);
@@ -32791,8 +32319,8 @@ mod stage6_periph_long_tail {
             s.write32(SSPCPSR, 2, 0, &mut irqs);
             s.write32(SSPDR, 0xAA, 0, &mut irqs);
             s.tick(1_000, &tree(), &mut irqs);
-            // RX FIFO must remain empty.
-            assert!(!s.rx_dreq());
+            assert!(s.rx_dreq());
+            assert_eq!(s.read32(SSPDR), 0xFF);
         }
     }
 
@@ -32813,24 +32341,6 @@ mod stage6_periph_long_tail {
             }
         }
 
-        // note_dma_enable: dreq_bits_set false → returns early (line 193 first OR branch).
-        #[test]
-        fn note_dma_enable_with_dreq_false_returns_early() {
-            let mut p = new_pwm();
-            p.note_dma_enable(2, false);
-            // No panic, no warn.
-        }
-
-        // note_dma_enable: slice >= PWM_SLICE_COUNT → returns early
-        // (line 193 second OR branch).
-        #[test]
-        fn note_dma_enable_with_invalid_slice_returns_early() {
-            let mut p = new_pwm();
-            p.note_dma_enable(12, true);
-            p.note_dma_enable(20, true);
-            // No panic.
-        }
-
         // tick(0): cycles=0 → route IRQ + return (line 354 if-true branch).
         #[test]
         fn tick_zero_cycles_routes_irq_and_returns() {
@@ -32839,17 +32349,18 @@ mod stage6_periph_long_tail {
             p.tick(0, &tree(), &mut irqs);
         }
 
-        // Slice locally disabled (CSR_EN clear) skips advance (line 362 false branch).
+        // EN and CSR.EN are the same bits: the last write to either counts.
         #[test]
-        fn slice_locally_disabled_does_not_advance() {
+        fn a_slice_starts_and_stops_by_either_register() {
             let mut p = new_pwm();
             let mut irqs = 0u64;
-            // Globally enable but locally disable (CSR_EN=0 but EN bit set).
             p.write32(EN, 1, 0, &mut irqs);
             p.tick(100, &tree(), &mut irqs);
-            // CTR stays 0 because CSR_EN is clear.
-            let ctr = p.read32(SLICE_CTR_OFFSET());
-            assert_eq!(ctr, 0);
+            assert_eq!(p.read32(SLICE_CTR_OFFSET()), 100);
+            p.write32(SLICE_CSR_OFFSET(), 0, 0, &mut irqs);
+            assert_eq!(p.read32(EN), 0);
+            p.tick(100, &tree(), &mut irqs);
+            assert_eq!(p.read32(SLICE_CTR_OFFSET()), 100);
         }
 
         // Slice with divisor=0 → continue (line 371 branch).
@@ -33201,12 +32712,12 @@ mod stage6_periph_long_tail {
         fn cycles_write_unchanged_does_not_reset_accumulator() {
             let mut t = TicksRegs::post_bootrom();
             t.domains[DOMAIN_TIMER0].enable = true;
-            t.domains[DOMAIN_TIMER0].sys_clks = 5; // partial accumulator
+            t.domains[DOMAIN_TIMER0].ref_clks = 5; // partial accumulator
             // Write CYCLES=12 (same as post_bootrom value) — no rate change.
             let off = (DOMAIN_TIMER0 as u32) * DOMAIN_STRIDE + CYCLES_OFFSET;
             let _ = t.write32(off, 12, 0);
             // sys_clks is preserved (no rate change → no reset).
-            assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 5);
+            assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 5);
         }
 
         // CTRL write: same enable state — no transition (line 272 if-false).
@@ -33214,11 +32725,11 @@ mod stage6_periph_long_tail {
         fn ctrl_write_same_enable_does_not_reset_accumulator() {
             let mut t = TicksRegs::post_bootrom();
             t.domains[DOMAIN_TIMER0].enable = true;
-            t.domains[DOMAIN_TIMER0].sys_clks = 5;
+            t.domains[DOMAIN_TIMER0].ref_clks = 5;
             // Write CTRL with ENABLE=1 (same as current enable=true).
             let off = (DOMAIN_TIMER0 as u32) * DOMAIN_STRIDE + CTRL_OFFSET;
             let _ = t.write32(off, CTRL_ENABLE, 0);
-            assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 5);
+            assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 5);
         }
     }
 }
@@ -35518,4 +35029,120 @@ fn resets_narrow_writes_widen_to_32_bit() {
     bus.write32(0x4002_0000, 0x0000_0000, 0);
     bus.write16(0x4002_2002, 0xABCD, 0);
     assert_eq!(bus.read32(0x4002_0000, 0), 0xABCD_0000);
+}
+
+/// A core that sleeps, and what wakes it.
+mod sleep {
+    use crate::{Config, Emulator};
+
+    const CODE: u32 = 0x2000_0000;
+    const VECTORS: u32 = 0x2000_1000;
+    const COUNT: u32 = 0x2000_2000;
+
+    /// Core 0 at `CODE`, the SysTick handler counting at `COUNT`.
+    fn emulator(code: &[u16], reload: u32) -> Emulator {
+        let mut emu = Emulator::new(Config::default());
+        emu.core_mut(1).halt();
+        let mut put = |at: u32, code: &[u16]| {
+            for (i, &hw) in code.iter().enumerate() {
+                emu.bus.write16(at + 2 * i as u32, hw, 0);
+            }
+        };
+        put(CODE, code);
+        // ldr r1, [pc, #8]; ldr r0, [r1]; adds r0, #1; str r0, [r1]; bx lr; nop; .word COUNT
+        put(CODE + 0x100, &[0x4902, 0x6808, 0x3001, 0x6008, 0x4770, 0xBF00, 0x2000, 0x2000]);
+        emu.bus.write32(VECTORS + 4 * 15, CODE + 0x101, 0);
+        emu.bus.write32(COUNT, 0, 0);
+        let core = emu.core_mut(0);
+        core.regs.set_pc(CODE);
+        core.regs.msp = 0x2000_8000;
+        core.regs.sync_sp_from_banked();
+        core.ppb.vtor = VECTORS;
+        core.ppb.syst_rvr = reload;
+        core.ppb.syst_csr = 7;
+        emu
+    }
+
+    /// `wfi; b .-2`, with a period of the SysTick that is so many quanta: it
+    /// gets to 0 at the end of one, each time.
+    #[test]
+    fn systick_ends_every_wfi() {
+        for reload in [64 * 100 - 1, 64 * 100, 6421] {
+            let mut emu = emulator(&[0xBF30, 0xE7FD], reload);
+            emu.run(100 * 6400 + 640).unwrap();
+            let count = emu.peek(COUNT);
+            assert!((99..=100).contains(&count), "{count} with a reload of {reload}");
+        }
+    }
+
+    /// What it did not do asleep it does not do afterwards: `wfi`, then
+    /// `adds r2, #1; b .-2`.
+    #[test]
+    fn nothing_to_catch_up_with() {
+        let mut emu = emulator(&[0xBF30, 0x3201, 0xE7FD], 63_999);
+        emu.core_mut(0).regs.r[2] = 0;
+        emu.run(64_000 + 6_400).unwrap();
+        assert_eq!(emu.peek(COUNT), 1);
+        let turns = emu.core(0).reg(2);
+        assert!((1500..3300).contains(&turns), "{turns} turns in 6400 cycles");
+    }
+
+    /// `cpsid i; wfi; adds r2, #1; b .`: it wakes and goes on, the handler
+    /// waits for PRIMASK.
+    #[test]
+    fn primask_does_not_keep_it_asleep() {
+        let mut emu = emulator(&[0xB672, 0xBF30, 0x3201, 0xE7FE], 6_399);
+        emu.core_mut(0).regs.r[2] = 0;
+        emu.run(6_000).unwrap();
+        assert_eq!(emu.core(0).reg(2), 0);
+        emu.run(1_000).unwrap();
+        assert_eq!((emu.core(0).reg(2), emu.peek(COUNT)), (1, 0));
+    }
+
+    /// With BASEPRI above its priority a SysTick is nothing to wake for.
+    #[test]
+    fn basepri_does() {
+        let mut emu = emulator(&[0xBF30, 0x3201, 0xE7FE], 6_399);
+        let core = emu.core_mut(0);
+        core.regs.r[2] = 0;
+        core.regs.basepri = 0x40;
+        core.ppb.shpr[11] = 0xE0; // SysTick
+        emu.run(20_000).unwrap();
+        assert_eq!((emu.core(0).reg(2), emu.peek(COUNT)), (0, 0));
+    }
+}
+
+/// How murr plays sound with PWM: two DMA channels in turn write the levels
+/// of a slice, one for each time that it wraps.
+#[test]
+fn dma_paced_by_a_pwm_slice() {
+    const PWM: u32 = 0x400A_8000;
+    const DMA: u32 = 0x5000_0000;
+    let mut bus = Bus::new();
+    bus.resets_state = 0;
+    let slice = PWM + 5 * 0x14;
+    bus.write32(slice + 0x10, 99, 0); // TOP
+    bus.write32(PWM + 0xF0, 1 << 5, 0); // EN, the slice's CSR.EN
+    // What it asked for before there was a channel to hear it is gone
+    bus.tick_peripherals(1000);
+    for i in 0..16 {
+        bus.write32(0x2000_0000 + 4 * i, 0x100 + i, 0);
+    }
+    // EN, 32 bits, INCR_READ, CHAIN_TO the other, TREQ_SEL slice 5
+    let ctrl = |chain: u32| 1 | 2 << 2 | 1 << 4 | chain << 13 | (32 + 5) << 17;
+    for (ch, from, to) in [(1, 0x2000_0020, 0), (0, 0x2000_0000, 1)] {
+        let base = DMA + ch * 0x40;
+        bus.write32(base, from, 0);
+        bus.write32(base + 4, slice + 0x0C, 0); // CC
+        bus.write32(base + 8, 8, 0);
+        // The first one starts at once
+        bus.write32(base + if ch == 0 { 0x0C } else { 0x10 }, ctrl(to), 0);
+    }
+    for wraps in 1..=16u32 {
+        bus.tick_peripherals(60);
+        bus.tick_peripherals(40);
+        assert_eq!(bus.read32(slice + 0x0C, 0), 0x100 + wraps - 1, "after {wraps} wraps");
+    }
+    let done = bus.read32(DMA + 0x400, 0);
+    assert_eq!(done & 3, 3, "INTR of both");
 }

@@ -48,8 +48,71 @@ public release simply ships those current versions.
   emulator repeats that loop in 160,286,718 cycles. Alternating
   PSRAM-to-PSRAM transfers and flash (CS0) DMA are not measured on silicon.
 
+- **`rp2350-run`**, a new crate: a firmware image from the boot ROM on, its
+  UART on the console. Flash, PSRAM, an SD card, a monitor, a listener, a
+  PS/2 keyboard, a PS/2 mouse and an NES pad are off unless switched on by
+  keys (`FLASH=4 PSRAM=8 SD=card SCREEN=HDMI SOUND=I2S KEYBOARD=1 MOUSE=1
+  PAD=1`). A script types, moves the mouse and takes pictures; the sound goes
+  to a WAV.
+- **`rp2350-emu` HSTX**: its registers, the FIFO, the command expander with
+  TMDS, the pins' crossbar. A host hears the words with the wiring they are
+  sent with (`hstx_listen`, `hstx_take_sent`). Not there: the coupled mode.
+- **`rp2350-emu` pins**: the pads' pull-ups, and `gpio_wire` for what is
+  wired to a pin on the board. `pwm_listen`, `pwm_take_heard`, `pwm_period`
+  for a host that listens to a PWM slice.
+- **`picoem-devices`**: a DVI, HDMI and VGA monitor that makes pictures, a
+  PS/2 keyboard, a PS/2 mouse with a wheel, an NES pad.
+- **`rp2350-emu` MPU**: the regions count for fetches, reads, writes,
+  stacking and the lazy flush of the FPU. A stopped instruction leaves the
+  registers and the IT state as they were.
+- **`rp2350-emu` QMI**: direct mode, the `ATRANS` windows, a flash chip that
+  can be erased and programmed (`Emulator::attach_flash`, `program_flash`),
+  the untranslated windows at `0x1C00_0000` and `0x1D00_0000`.
+- **`rp2350-emu` SPI devices**: `SpiDevice`, and an SD card
+  (`Emulator::attach_sd`).
+- **`rp2350-emu` UART host**: `uart_listen`, `uart_take_heard`,
+  `uart_receive`.
+- **`rp2350-emu`**: BOOTRAM with its boot locks, `LDA*`, `STL*`, `LDAEX*`,
+  `STLEX*`, the frequency counter, `CLK_PERI` and the other auxiliary clocks,
+  the SIO's registers for GPIO 32 to 47, the DMA requests of the PWM slices.
+
+### Changed
+
+- **`rp2350-emu` DCP (CP4)**: rewritten. Its instructions were ones of the
+  emulator's own; now they are those of the pico-sdk's
+  `hardware/dcp_instr.inc.S`, checked with the SDK's sequences against the
+  host's arithmetic. Denormals as zeros, and 0 for a NaN made an integer,
+  are assumed, not measured. `dcp_get_*` and `dcp_set_*` of `CortexM33` are
+  gone, and CP5 raises a `UsageFault`.
+- **`rp2350-emu` GPIOC (CP0) and RCP (CP7)**: the pico-sdk's encodings in the
+  place of the emulator's own.
+- **DMA and PIO** pass clocks in which nothing happens at once.
+
 ### Fixed
 
+- **`rp2350-emu` sleep**: WFI ends with SysTick and PendSV as well, and with
+  what only PRIMASK holds back; WFE with an interrupt. The time of a core
+  that sleeps goes on.
+- **`rp2350-emu` SysTick**: one that reached 0 at the end of a quantum was
+  lost.
+- **`rp2350-emu` xPSR**: the IT state on the stack had its bits in the wrong
+  places: IT[7:2] are bits 15:10, IT[1:0] are bits 26:25. A handler that
+  steps over an instruction in an IT block came back to another condition.
+- **`rp2350-emu` DMA**: a channel that is started by the end of another one
+  used the same request for its first word, in the same clock, so that a FIFO
+  of one free place got two words.
+- **`rp2350-emu` exceptions**: a return from a nested interrupt faulted while
+  the thread's FPU state was still to be saved. `INVPC` is bit 18 of the
+  CFSR. `LDM.W` and `LDR.W` with an `EXC_RETURN` write their base back first.
+  A fault takes the place of a pending one by its priority. With no room for
+  a frame the stack pointer is the limit and the `UsageFault` is entered.
+- **`rp2350-emu` stack limits**: instructions that move SP below the limit
+  raise `STKOF`.
+- **`rp2350-emu`**: `CPSID`/`CPSIE` had I and F the wrong way round. CP10's
+  field in the CPACR is for the whole FPU. The XIP SRAM is at `0x13FF_C000`.
+  Narrow writes to the BOOTRAM. `TICKS` counts `clk_ref`. SPI frames that go
+  out bring one in. `PWM.EN` is another way to the slices' `CSR.EN`. A
+  PSRAM's contents repeat past its size.
 - **`rp2350-emu` SIO `INTERP0`/`INTERP1`** (RP2350 datasheet §3.1.9):
   Fixed `PEEK_FULL`/`POP_FULL` (`BASE2 + lane0_sm + lane1_sm` and single
   accumulator commit on `POP_FULL`), right-rotate before masking,

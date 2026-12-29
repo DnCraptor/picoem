@@ -151,6 +151,8 @@ pub use self::core::CoreCounters;
 pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
+pub use self::peripherals::hstx::{HstxSent, HstxWiring};
+pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard};
 pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
@@ -510,6 +512,7 @@ impl Emulator {
         // — OTP is physical silicon state, and a persistent counter still
         // yields a unique sequence post-reset.
         self.bus.sha256.reset();
+        self.bus.hstx.reset();
         // GLITCH_DETECTOR quiesces on warm reset (pico-sdk
         // `glitch_detector.h`): ARM returns to `ARM_RESET = 0x5bad` and
         // other registers return to 0. Re-seeds the backing HashMap via
@@ -543,6 +546,8 @@ impl Emulator {
         self.bus.gpio_external_mask = 0;
         self.bus.gpio_external_in_hi.store(0, Ordering::Relaxed);
         self.bus.gpio_external_mask_hi = 0;
+        self.bus.gpio_wired = 0;
+        self.bus.gpio_wired_level = 0;
 
         // Drop PLL lock-arm state so a post-reset power-up re-arms the
         // counter against the freshly-zeroed master cycle. Mirrors the
@@ -650,6 +655,87 @@ impl Emulator {
     pub fn load_flash(&mut self, data: &[u8]) {
         self.bus.load_flash(data);
         self.drain_region_invalidations();
+    }
+
+    /// A flash chip on CS0, erased. See [`Bus::attach_flash`].
+    pub fn attach_flash(&mut self, size_bytes: usize) {
+        self.bus.attach_flash(size_bytes);
+        self.drain_region_invalidations();
+    }
+
+    /// Put `data` into the attached flash at `offset`, as a programmer does.
+    pub fn program_flash(&mut self, offset: u32, data: &[u8]) {
+        self.bus.program_flash(offset, data);
+        self.drain_region_invalidations();
+    }
+
+    /// What the flash holds.
+    pub fn flash(&self) -> &[u8] {
+        self.bus.memory.flash()
+    }
+
+    /// Puts an SD card on SPI `n`, its chip select at GPIO `cs_pin`. Not
+    /// modelled by the threaded runtime: there the slot is empty.
+    pub fn attach_sd(&mut self, n: usize, cs_pin: u8, store: Box<dyn SdBlockStore>) {
+        self.bus.spi[n].attach(Box::new(SdCard::new(store)), cs_pin);
+    }
+
+    /// A host at UART `n`'s TX pin, from now on.
+    pub fn uart_listen(&mut self, n: usize) {
+        self.bus.uart[n].listen();
+    }
+
+    /// What UART `n` has sent since the last call.
+    pub fn uart_take_heard(&mut self, n: usize) -> Vec<u8> {
+        self.bus.uart[n].take_heard()
+    }
+
+    /// A byte for UART `n`; `false` if it has no room, or is off.
+    pub fn uart_receive(&mut self, n: usize, byte: u8) -> bool {
+        self.bus.uart[n].receive(byte)
+    }
+
+    /// A host at the HSTX's pins, GPIO 12 to 19, from now on. Not modelled by
+    /// the threaded runtime: there the HSTX does nothing.
+    pub fn hstx_listen(&mut self) {
+        self.bus.hstx.listen();
+    }
+
+    /// What has gone through the HSTX's output shift register since the last
+    /// call.
+    pub fn hstx_take_sent(&mut self) -> Vec<HstxSent> {
+        self.bus.hstx.take_sent()
+    }
+
+    /// A host at the outputs of PWM slice `n`, from now on.
+    pub fn pwm_listen(&mut self, n: usize) {
+        self.bus.pwm.listen(n);
+    }
+
+    /// The levels of outputs A and B in the periods of PWM slice `n` since the
+    /// last call: how many of the slice's [`Self::pwm_period`] counts each is
+    /// high.
+    pub fn pwm_take_heard(&mut self, n: usize) -> Vec<[u16; 2]> {
+        self.bus.pwm.take_heard(n)
+    }
+
+    /// The period of PWM slice `n`: its counts, and how many periods there are
+    /// in a second.
+    pub fn pwm_period(&self, n: usize) -> (u32, f64) {
+        self.bus.pwm.period(n, self.sys_clk_hz())
+    }
+
+    /// Something outside holds the pins in `mask` at `level` while the chip
+    /// does not drive them, stronger than the pads' own pulls; bit `n` is GPIO
+    /// `n`. A reset takes it off. Not modelled by the threaded runtime.
+    pub fn gpio_wire(&mut self, mask: u64, level: u64) {
+        self.bus.gpio_wired = mask;
+        self.bus.gpio_wired_level = level;
+    }
+
+    /// `clk_sys` as the firmware has set it.
+    pub fn sys_clk_hz(&self) -> u32 {
+        self.bus.clock_tree.sys_clk_hz
     }
 
     /// Attach a QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
@@ -789,9 +875,10 @@ impl Emulator {
         // S4: peripherals tick the full quantum, not `consumed` (bytes
         // the cores actually executed). V5 §5.5 prescribes an
         // unconditional per-cycle tick; batching by `step_quantum`
-        // preserves the contract while saving dispatch cost. A halted
-        // core skews `core.cycles` against `clock.cycles` by at most one
-        // quantum, so the drift never exceeds `step_quantum` cycles — a
+        // preserves the contract while saving dispatch cost. A sleeping
+        // core's `cycles` go on with `clock.cycles`
+        // (`CortexM33::sleep_until`), so the drift never exceeds
+        // `step_quantum` cycles — a
         // tolerance the HLD accepts (see V5 §5.5). rp2040_emu's tick loop
         // uses `consumed` instead; rp2350_emu explicitly diverges because
         // the ARMv8-M dual-core contention model is disabled here
@@ -1163,8 +1250,9 @@ impl Emulator {
     }
 
     /// WFE/SEV and WFI wake checks.
-    /// - WFE: if event_flag is set, consume it and wake the core.
-    /// - WFI: if an enabled pending IRQ exists, wake the core.
+    /// - WFE: if event_flag is set, consume it and wake the core; an
+    ///   exception that the core can take wakes it as well.
+    /// - WFI: an exception that the core would take if PRIMASK were clear.
     pub(crate) fn wake_checks(&mut self) {
         match &mut self.cores {
             Cores::Arm(arm) => {
@@ -1172,18 +1260,23 @@ impl Emulator {
                     // WFE wake: event flag clears WFE sleep. Consume
                     // (AcqRel swap to false) pairs with `sev_both`'s
                     // Release.
-                    if self.bus.atomics.is_wfe_waiting(i) && self.bus.atomics.event_flag_consume(i)
-                    {
-                        self.bus.atomics.clear_wfe_waiting(i);
+                    let pending = self.bus.atomics.irq_pending_load(i);
+                    // SCR.SEVONPEND: an interrupt that becomes pending is an
+                    // event, enabled or not.
+                    if pending != 0 && arm[i].ppb.scr & crate::bus::ppb::SCR_SEVONPEND != 0 {
+                        self.bus.atomics.set_event_flag(i);
                     }
-                    // WFI wake: enabled pending IRQ clears WFI sleep.
-                    // The peek is non-consuming; the next step() will
-                    // merge via `take_irq_pending`.
-                    if self.bus.atomics.is_halted(i) {
-                        let pending = self.bus.atomics.irq_pending_load(i);
-                        if pending != 0 && arm[i].ppb.any_pending_enabled(pending) {
-                            self.bus.atomics.clear_halted(i);
+                    if self.bus.atomics.is_wfe_waiting(i) {
+                        // The next step() consumes the mask.
+                        arm[i].ppb.merge_irq_pending(pending);
+                        if self.bus.atomics.event_flag_consume(i)
+                            || arm[i].exception_to_take().is_some()
+                        {
+                            self.bus.atomics.clear_wfe_waiting(i);
                         }
+                    }
+                    if self.bus.atomics.is_halted(i) && arm[i].wfi_ends_with_irqs() {
+                        self.bus.atomics.clear_halted(i);
                     }
                 }
             }
@@ -1211,13 +1304,22 @@ impl Emulator {
     /// SIO/PIO produced; mask-set bits reflect `gpio_external_in`.
     pub(crate) fn update_gpio(&mut self) {
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
-        let mut out_hi = 0u32;
+        let mut out_hi = self.bus.sio.gpio_hi_out & self.bus.sio.gpio_hi_oe;
+        let mut oe_lo = self.bus.sio.gpio_oe;
+        let mut oe_hi = self.bus.sio.gpio_hi_oe;
         for pio in &self.bus.pio {
             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
             let (pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
             out_lo = (out_lo & !pio_oe_lo) | (pio_out_lo & pio_oe_lo);
             out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
+            oe_lo |= pio_oe_lo;
+            oe_hi |= pio_oe_hi;
         }
+        // Where the chip drives nothing: what is outside, or the pad's pull-up
+        let wired = self.bus.gpio_wired;
+        let idle = self.bus.gpio_wired_level & wired | self.bus.pads_bank0.pulled_up() & !wired;
+        out_lo |= idle as u32 & !oe_lo;
+        out_hi |= (idle >> 32) as u32 & !oe_hi;
         let ext_mask = self.bus.gpio_external_mask;
         let ext_val = self.bus.gpio_external_in.load(Ordering::Relaxed);
         self.bus.gpio_in.store(
@@ -1485,6 +1587,7 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
                 bus.pending_invalidation_regions = 0;
             }
         }
+        cs[core_id].sleep_until(target);
         // Final refresh so any post-quantum inspection (e.g. tests
         // reading DWT_CYCCNT between steps) sees a current base.
         let cyc = cs[core_id].cycles;
@@ -1684,6 +1787,8 @@ impl EmulatorBuilder {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tests_firmware;
 #[cfg(test)]
 mod tests_stage3_thumb32;
 
@@ -2314,6 +2419,29 @@ mod stage5_lib_residue {
 
     // ------------------- wake_checks (lines 1146, 1153, 1155) -------------------
 
+    /// An interrupt wakes a core from WFE if the core can take it, and only
+    /// then, unless SCR.SEVONPEND says that a pending one is enough.
+    #[test]
+    fn wake_checks_arm_interrupt_wakes_wfe() {
+        let asleep = |iser: u32, primask: bool, scr: u32| {
+            let mut emu = Emulator::new(Config::default());
+            let Cores::Arm(arm) = &mut emu.cores else {
+                unreachable!()
+            };
+            arm[0].ppb.nvic_iser[0].store(iser, Ordering::Relaxed);
+            arm[0].ppb.scr = scr;
+            arm[0].regs.primask = primask as u32;
+            emu.bus.atomics.set_wfe_waiting(0);
+            emu.bus.assert_irq_shared(3);
+            emu.wake_checks();
+            emu.bus.atomics.is_wfe_waiting(0)
+        };
+        assert!(!asleep(1 << 3, false, 0));
+        assert!(asleep(0, false, 0), "not enabled");
+        assert!(asleep(1 << 3, true, 0), "masked");
+        assert!(!asleep(0, true, crate::bus::ppb::SCR_SEVONPEND));
+    }
+
     /// Drives the true branch of the WFE wake check at line 1146:
     /// core is parked on WFE AND event_flag is set → consume + clear.
     #[test]
@@ -2746,9 +2874,10 @@ mod stage8_lib_residue {
         let mut emu = Emulator::new(Config::default());
         emu.bus.atomics.set_wfe_waiting(1);
         emu.bus.atomics.set_halted(0);
-        let pre = emu.cores.expect_arm()[1].cycles;
+        let before = emu.core(1).counters.decode_execute_cycles;
         let _ = emu.step().unwrap();
-        assert_eq!(emu.cores.expect_arm()[1].cycles, pre);
+        assert_eq!(emu.core(1).counters.decode_execute_cycles, before);
+        assert_eq!(emu.core(1).cycles(), emu.clock.cycles, "the time goes by");
     }
 
     // ------------------- core_riscv accessor on RiscV emulator -------------------

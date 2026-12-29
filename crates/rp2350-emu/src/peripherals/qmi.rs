@@ -1,0 +1,557 @@
+//! RP2350 QMI (datasheet §12.14): the registers, direct serial mode, address
+//! translation, and the command side of the chips on the two chip selects.
+//!
+//! The chips' contents live on the bus (`Bus::memory` for CS0, `Bus::psram`
+//! for CS1), where memory-mapped reads take them from. Here is what a chip
+//! does with a command: its ID, its status, erasing and programming, which
+//! take the time that a W25Q's data sheet gives as typical.
+//!
+//! # Simplifications
+//!
+//! - A direct transfer is over at once: BUSY reads 0. An erase or a page
+//!   program does take its time, seen in the chip's status register.
+//! - Which read command the memory-mapped side uses is not checked against
+//!   the chip's mode.
+//! - No SFDP: a chip that has none answers with FFh.
+
+use std::collections::VecDeque;
+
+const DIRECT_CSR: u32 = 0x00;
+const DIRECT_TX: u32 = 0x04;
+const DIRECT_RX: u32 = 0x08;
+pub const M0_TIMING: u32 = 0x0C;
+pub const M1_TIMING: u32 = 0x20;
+const ATRANS0: u32 = 0x34;
+const ATRANS7: u32 = 0x50;
+const WORDS: usize = 28;
+
+const CSR_EN: u32 = 1 << 0;
+const CSR_ASSERT_CS0N: u32 = 1 << 2;
+const CSR_AUTO_CS0N: u32 = 1 << 6;
+const CSR_TXFULL: u32 = 1 << 10;
+const CSR_TXEMPTY: u32 = 1 << 11;
+const CSR_TXLEVEL_LSB: u32 = 12;
+const CSR_RXEMPTY: u32 = 1 << 16;
+const CSR_RXFULL: u32 = 1 << 17;
+const CSR_RXLEVEL_LSB: u32 = 18;
+/// EN, ASSERT_CSxN, AUTO_CSxN, CLKDIV, RXDELAY
+const CSR_WRITABLE: u32 = 0xFFC0_00CD;
+
+const TX_DWIDTH: u32 = 1 << 18;
+const TX_OE: u32 = 1 << 19;
+const TX_NOPUSH: u32 = 1 << 20;
+const FIFO_DEPTH: usize = 4;
+
+/// What a write to QMI leaves for the bus to do.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Effects {
+    /// The memory behind 0x10000000..0x1FFFFFFF is another: decoded
+    /// instructions from there are stale.
+    pub contents: bool,
+    /// M0_TIMING or M1_TIMING is new.
+    pub timing: bool,
+}
+
+pub struct Qmi {
+    regs: [u32; WORDS],
+    /// What waits for direct mode: the boot ROM writes a command first and
+    /// then sets EN and the chip select.
+    tx: VecDeque<u32>,
+    rx: VecDeque<u16>,
+    flash: Flash,
+    psram: Psram,
+    /// The chip selects that are low, of direct mode.
+    selected: [bool; 2],
+}
+
+impl Default for Qmi {
+    fn default() -> Self {
+        let mut regs = [0; WORDS];
+        regs[0] = 0x0180_0000;
+        for m in [M0_TIMING, M1_TIMING] {
+            let m = m as usize / 4;
+            regs[m..m + 5].copy_from_slice(&[0x4000_0004, 0x1000, 0xA003, 0x1000, 0xA002]);
+        }
+        // Each window of 4 MB at its own place
+        for (i, r) in regs[ATRANS0 as usize / 4..=ATRANS7 as usize / 4]
+            .iter_mut()
+            .enumerate()
+        {
+            *r = 0x0400_0000 | (i as u32 % 4) << 10;
+        }
+        Self {
+            regs,
+            tx: VecDeque::new(),
+            rx: VecDeque::new(),
+            flash: Flash::default(),
+            psram: Psram::default(),
+            selected: [false; 2],
+        }
+    }
+}
+
+impl Qmi {
+    /// The registers as they are, for the threaded runtime.
+    pub fn regs(&self) -> [u32; WORDS] {
+        self.regs
+    }
+
+    /// Direct mode: a memory-mapped access is a bus error. (On silicon the
+    /// cache may still serve it, which no program can count on.)
+    #[inline]
+    pub fn is_direct(&self) -> bool {
+        self.regs[0] & CSR_EN != 0
+    }
+
+    /// The flash is erasing or programming: it does not answer a read.
+    pub fn flash_busy(&self, now: u64) -> bool {
+        self.flash.busy(now)
+    }
+
+    /// The offset in the chip of `offset` in its 16 MB window, or `None`
+    /// outside of ATRANS's SIZE: a bus error.
+    #[inline]
+    pub fn translate(&self, offset: u32, is_cs1: bool) -> Option<u32> {
+        let r = self.regs[ATRANS0 as usize / 4 + (offset as usize >> 22 & 3) + 4 * is_cs1 as usize];
+        let at = offset & 0x3F_FFFF;
+        (at >> 12 < (r >> 16 & 0x7FF)).then(|| ((r & 0xFFF) << 12).wrapping_add(at) & 0xFF_FFFF)
+    }
+
+    pub fn read32(&mut self, offset: u32) -> u32 {
+        match offset {
+            DIRECT_CSR => {
+                let csr = self.regs[0];
+                // Nothing on the way, so an automatic chip select is high
+                for cs in 0..2 {
+                    if csr & CSR_AUTO_CS0N << cs != 0 && csr & CSR_ASSERT_CS0N << cs == 0 {
+                        self.selected[cs] = false;
+                    }
+                }
+                let n = self.rx.len();
+                let waiting = self.tx.len();
+                csr | (waiting as u32) << CSR_TXLEVEL_LSB
+                    | if waiting == 0 { CSR_TXEMPTY } else { 0 }
+                    | if waiting >= FIFO_DEPTH { CSR_TXFULL } else { 0 }
+                    | (n.min(FIFO_DEPTH) as u32) << CSR_RXLEVEL_LSB
+                    | if n == 0 { CSR_RXEMPTY } else { 0 }
+                    | if n >= FIFO_DEPTH { CSR_RXFULL } else { 0 }
+                    // Who does not read what comes back stops the clock
+                    | if n >= 2 * FIFO_DEPTH { CSR_TXFULL } else { 0 }
+            }
+            DIRECT_TX => 0,
+            DIRECT_RX => self.rx.pop_front().unwrap_or(0) as u32,
+            _ => self.regs.get(offset as usize / 4).copied().unwrap_or(0),
+        }
+    }
+
+    /// `now` in cycles of `hz`; `flash` and `psram` are the chips' contents,
+    /// empty if there is no such chip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write32(
+        &mut self,
+        offset: u32,
+        value: u32,
+        alias: u32,
+        now: u64,
+        hz: u32,
+        flash: &mut [u8],
+        psram: &mut [u8],
+    ) -> Effects {
+        let mut effects = Effects::default();
+        match offset {
+            DIRECT_CSR => {
+                let old = self.regs[0];
+                let mut csr = old;
+                super::apply_alias_rmw(&mut csr, value, alias);
+                self.regs[0] = csr & CSR_WRITABLE;
+                effects.contents = csr & !old & CSR_EN != 0;
+                if csr & CSR_EN == 0 {
+                    self.rx.clear();
+                }
+                for cs in 0..2 {
+                    let low = csr & CSR_EN != 0
+                        && (csr & CSR_ASSERT_CS0N << cs != 0
+                            || csr & CSR_AUTO_CS0N << cs != 0 && self.selected[cs]);
+                    self.selected[cs] = low;
+                    if !low {
+                        effects.contents |= self.deselect(cs, now, hz, flash);
+                    }
+                }
+                while self.is_direct()
+                    && let Some(value) = self.tx.pop_front()
+                {
+                    effects.contents |= self.transfer(value, now, hz, flash, psram);
+                }
+            }
+            DIRECT_TX if self.is_direct() && self.rx.len() < 2 * FIFO_DEPTH => {
+                effects.contents = self.transfer(value, now, hz, flash, psram);
+            }
+            DIRECT_TX if !self.is_direct() && self.tx.len() < FIFO_DEPTH => {
+                self.tx.push_back(value)
+            }
+            DIRECT_TX | DIRECT_RX => {}
+            _ => {
+                if let Some(r) = self.regs.get_mut(offset as usize / 4) {
+                    super::apply_alias_rmw(r, value, alias);
+                    effects.timing = matches!(offset, M0_TIMING | M1_TIMING);
+                    effects.contents = (ATRANS0..=ATRANS7).contains(&offset);
+                }
+            }
+        }
+        effects
+    }
+
+    /// An entry of the TX FIFO goes out. True if the flash's contents are
+    /// others now.
+    fn transfer(
+        &mut self,
+        value: u32,
+        now: u64,
+        hz: u32,
+        flash: &mut [u8],
+        psram: &mut [u8],
+    ) -> bool {
+        let mut contents = false;
+        for cs in 0..2 {
+            if self.regs[0] & CSR_AUTO_CS0N << cs != 0 && !self.selected[cs] {
+                contents |= self.deselect(cs, now, hz, flash);
+                self.selected[cs] = true;
+            }
+        }
+        let quad = value >> 16 & 3 == 2;
+        let drives = !quad || value & TX_OE != 0;
+        let mut back = 0;
+        for i in 0..if value & TX_DWIDTH != 0 { 2 } else { 1 } {
+            let out = drives.then_some((value >> (8 * i)) as u8);
+            let mut r = 0xFF;
+            if self.selected[0] && !flash.is_empty() {
+                r &= self.flash.transfer(out, quad, now, flash);
+            }
+            if self.selected[1] && !psram.is_empty() {
+                r &= self.psram.transfer(out, quad, psram.len());
+            }
+            back |= (r as u16) << (8 * i);
+        }
+        if value & TX_NOPUSH == 0 {
+            self.rx.push_back(back);
+        }
+        contents
+    }
+
+    /// The chip select goes high: the command is given.
+    fn deselect(&mut self, cs: usize, now: u64, hz: u32, flash: &mut [u8]) -> bool {
+        if cs == 0 {
+            self.flash.end(now, hz, flash)
+        } else {
+            self.psram.end();
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn command(&mut self, now: u64, bytes: &[u8], back: usize, flash: &mut [u8]) -> Vec<u8> {
+        const HZ: u32 = 1_000_000;
+        self.write32(
+            DIRECT_CSR,
+            CSR_EN | CSR_ASSERT_CS0N,
+            0,
+            now,
+            HZ,
+            flash,
+            &mut [],
+        );
+        for b in bytes {
+            self.write32(DIRECT_TX, *b as u32 | TX_NOPUSH, 0, now, HZ, flash, &mut []);
+        }
+        let r = (0..back)
+            .map(|_| {
+                self.write32(DIRECT_TX, 0, 0, now, HZ, flash, &mut []);
+                self.read32(DIRECT_RX) as u8
+            })
+            .collect();
+        self.write32(DIRECT_CSR, 0, 0, now, HZ, flash, &mut []);
+        r
+    }
+}
+
+const WIP: u8 = 1;
+const WEL: u8 = 2;
+
+/// A NOR flash as Winbond's W25Q: 256-byte pages, 4 KB sectors.
+#[derive(Default)]
+struct Flash {
+    /// The command and its bytes so far
+    bytes: Vec<u8>,
+    /// How many bytes were clocked
+    count: usize,
+    write_enabled: bool,
+    status2: u8,
+    busy_until: u64,
+}
+
+/// Typical times, in us: W25Q128JV, table 9.6
+const PAGE_US: u64 = 400;
+const SECTOR_US: u64 = 45_000;
+const BLOCK32_US: u64 = 120_000;
+const BLOCK64_US: u64 = 150_000;
+const CHIP_US_PER_MB: u64 = 2_500_000;
+const STATUS_US: u64 = 10_000;
+
+impl Flash {
+    fn busy(&self, now: u64) -> bool {
+        now < self.busy_until
+    }
+
+    fn transfer(&mut self, out: Option<u8>, quad: bool, now: u64, flash: &[u8]) -> u8 {
+        let n = self.count;
+        self.count += 1;
+        if n < 4 || matches!(self.bytes[0], 0x01 | 0x02 | 0x31 | 0x32) {
+            self.bytes.push(out.unwrap_or(0xFF));
+        }
+        let command = self.bytes[0];
+        if n == 0
+            || self.busy(now) && !matches!(command, 0x05 | 0x35 | 0x15)
+            || quad && command != 0x32
+        {
+            return 0xFF;
+        }
+        let id = [0xEF, 0x40, flash.len().ilog2() as u8];
+        match command {
+            0x05 => {
+                (if self.busy(now) { WIP } else { 0 }) | (if self.write_enabled { WEL } else { 0 })
+            }
+            0x35 => self.status2,
+            0x15 => 0,
+            0x9F => id[(n - 1) % 3],
+            0x90 if n >= 4 => [id[0], id[2] - 1][n % 2],
+            0xAB if n >= 4 => id[2] - 1,
+            0x4B if n >= 5 => 0xD0 | (n - 5) as u8 & 7,
+            0x03 if n >= 4 => flash[(address(&self.bytes) + n - 4) % flash.len()],
+            0x0B if n >= 5 => flash[(address(&self.bytes) + n - 5) % flash.len()],
+            _ => 0xFF,
+        }
+    }
+
+    /// True if the contents are others now.
+    fn end(&mut self, now: u64, hz: u32, flash: &mut [u8]) -> bool {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.count = 0;
+        let Some(&command) = bytes.first() else {
+            return false;
+        };
+        if flash.is_empty() || self.busy(now) {
+            return false;
+        }
+        match command {
+            0x06 | 0x50 => {
+                self.write_enabled = true;
+                return false;
+            }
+            0x04 | 0x99 => {
+                self.write_enabled = false;
+                return false;
+            }
+            _ => {}
+        }
+        let erase = match command {
+            0x20 => (4 << 10, SECTOR_US),
+            0x52 => (32 << 10, BLOCK32_US),
+            0xD8 => (64 << 10, BLOCK64_US),
+            0x60 | 0xC7 => (
+                flash.len(),
+                CHIP_US_PER_MB * (flash.len() as u64 >> 20).max(1),
+            ),
+            _ => (0, 0),
+        };
+        let whole_chip = erase.0 == flash.len();
+        let us = match command {
+            0x01 | 0x31 if self.write_enabled && bytes.len() >= 2 => {
+                if command == 0x31 || bytes.len() > 2 {
+                    self.status2 = bytes[bytes.len().min(3) - 1];
+                }
+                STATUS_US
+            }
+            0x02 | 0x32 if self.write_enabled && bytes.len() > 4 => {
+                // Past the page's end it goes on at its start; of more than
+                // 256 bytes the last count
+                let at = address(&bytes) % flash.len();
+                let data = &bytes[4..];
+                let first = data.len().saturating_sub(256);
+                for (i, b) in data.iter().enumerate().skip(first) {
+                    flash[(at & !255) + ((at + i) & 255)] &= b;
+                }
+                PAGE_US
+            }
+            _ if erase.0 != 0 && self.write_enabled && (whole_chip || bytes.len() == 4) => {
+                let at = if whole_chip {
+                    0
+                } else {
+                    address(&bytes) % flash.len() & !(erase.0 - 1)
+                };
+                flash[at..at + erase.0].fill(0xFF);
+                erase.1
+            }
+            _ => return false,
+        };
+        self.write_enabled = false;
+        self.busy_until = now + us * hz as u64 / 1_000_000;
+        !matches!(command, 0x01 | 0x31)
+    }
+}
+
+fn address(bytes: &[u8]) -> usize {
+    (bytes[1] as usize) << 16 | (bytes[2] as usize) << 8 | bytes[3] as usize
+}
+
+/// A PSRAM as AP Memory's APS6404L.
+#[derive(Default)]
+struct Psram {
+    command: Option<u8>,
+    count: usize,
+    /// All four lines, commands too: after 35h
+    quad: bool,
+    reset_enabled: bool,
+}
+
+impl Psram {
+    fn transfer(&mut self, out: Option<u8>, quad: bool, size: usize) -> u8 {
+        let n = self.count;
+        self.count += 1;
+        if n == 0 {
+            // On the wrong lines a command is not understood
+            self.command = out.filter(|_| quad == self.quad);
+        }
+        // MF ID, "known good die", and an EID whose upper bits are the size
+        let id = [
+            0x0D,
+            0x5D,
+            if size >= 8 << 20 {
+                0x46
+            } else if size >= 4 << 20 {
+                0x26
+            } else {
+                0x06
+            },
+        ];
+        match self.command {
+            Some(0x9F) if n >= 4 && !self.quad => id.get(n - 4).copied().unwrap_or(0x51),
+            _ => 0xFF,
+        }
+    }
+
+    fn end(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let command = self.command.take();
+        self.count = 0;
+        match command {
+            Some(0x35) => self.quad = true,
+            Some(0xF5) => self.quad = false,
+            Some(0x99) if self.reset_enabled => self.quad = false,
+            _ => {}
+        }
+        self.reset_enabled = command == Some(0x66);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_window_is_at_its_own_place_until_told_otherwise() {
+        let mut q = Qmi::default();
+        assert_eq!(q.translate(0x12_3456, false), Some(0x12_3456));
+        assert_eq!(q.translate(0xC1_2345, true), Some(0xC1_2345));
+        // window 1 at 8 MB, 64 KB of it
+        let e = q.write32(ATRANS0 + 4, 16 << 16 | 0x800, 0, 0, 1, &mut [], &mut []);
+        assert!(e.contents);
+        assert_eq!(q.translate(0x40_1234, false), Some(0x80_1234));
+        assert_eq!(q.translate(0x41_0000, false), None);
+        assert_eq!(q.translate(0x40_1234, true), Some(0x40_1234));
+    }
+
+    #[test]
+    fn the_flash_says_what_it_is() {
+        let mut q = Qmi::default();
+        let mut f = vec![0xFF; 4 << 20];
+        assert_eq!(q.command(0, &[0x9F], 3, &mut f), [0xEF, 0x40, 22]);
+    }
+
+    #[test]
+    fn erased_and_programmed_with_leave_and_in_its_time() {
+        let mut q = Qmi::default();
+        let mut f = vec![0x00; 1 << 20];
+        q.command(0, &[0x20, 0, 0x10, 0], 0, &mut f);
+        assert_eq!(f[0x1000], 0, "not without 06h");
+        q.command(0, &[0x06], 0, &mut f);
+        assert_eq!(q.command(0, &[0x05], 1, &mut f), [WEL]);
+        q.command(0, &[0x20, 0, 0x10, 0], 0, &mut f);
+        assert!(f[0x1000..0x2000].iter().all(|b| *b == 0xFF));
+        assert_eq!((f[0xFFF], f[0x2000]), (0, 0));
+        assert_eq!(q.command(44_999, &[0x05], 1, &mut f), [WIP]);
+        assert_eq!(q.command(45_000, &[0x05], 1, &mut f), [0]);
+        // a page goes round at its end, and only clears bits
+        q.command(45_000, &[0x06], 0, &mut f);
+        q.command(45_000, &[0x02, 0, 0x10, 0xFE, 1, 2, 3], 0, &mut f);
+        assert_eq!(
+            (f[0x10FE], f[0x10FF], f[0x1000], f[0x1100]),
+            (1, 2, 3, 0xFF)
+        );
+        assert_eq!(q.command(50_000, &[0x03, 0, 0x10, 0xFE], 2, &mut f), [1, 2]);
+    }
+
+    /// As the boot ROM's flash_put_get() does it: the command is in the FIFO
+    /// before EN and the chip select are set, with one write.
+    #[test]
+    fn a_command_waits_for_direct_mode() {
+        let mut q = Qmi::default();
+        let mut f = vec![0xFF; 1 << 20];
+        q.write32(DIRECT_TX, 0x9F | TX_NOPUSH, 0, 0, 1, &mut f, &mut []);
+        assert_eq!(
+            q.read32(DIRECT_CSR) & (CSR_TXEMPTY | 7 << CSR_TXLEVEL_LSB),
+            1 << CSR_TXLEVEL_LSB
+        );
+        let on = CSR_EN | CSR_ASSERT_CS0N;
+        q.write32(DIRECT_CSR, on, 1, 0, 1, &mut f, &mut []);
+        assert_eq!(q.read32(DIRECT_CSR) & CSR_TXEMPTY, CSR_TXEMPTY);
+        q.write32(DIRECT_TX, 0, 0, 0, 1, &mut f, &mut []);
+        assert_eq!(q.read32(DIRECT_RX), 0xEF);
+        q.write32(DIRECT_CSR, on, 1, 0, 1, &mut f, &mut []);
+        assert!(!q.is_direct());
+    }
+
+    #[test]
+    fn a_psram_on_four_lines_does_not_know_the_id_command() {
+        let mut q = Qmi::default();
+        let mut p = vec![0; 8 << 20];
+        let mut go = |q: &mut Qmi, bytes: &[u32], back: usize| -> Vec<u8> {
+            q.write32(
+                DIRECT_CSR,
+                CSR_EN | CSR_ASSERT_CS0N << 1,
+                0,
+                0,
+                1,
+                &mut [],
+                &mut p,
+            );
+            for b in bytes {
+                q.write32(DIRECT_TX, *b | TX_NOPUSH, 0, 0, 1, &mut [], &mut p);
+            }
+            let r = (0..back)
+                .map(|_| {
+                    q.write32(DIRECT_TX, 0, 0, 0, 1, &mut [], &mut p);
+                    q.read32(DIRECT_RX) as u8
+                })
+                .collect();
+            q.write32(DIRECT_CSR, 0, 0, 0, 1, &mut [], &mut p);
+            r
+        };
+        assert_eq!(go(&mut q, &[0x9F, 0, 0, 0], 3), [0x0D, 0x5D, 0x46]);
+        go(&mut q, &[0x35], 0);
+        assert_eq!(go(&mut q, &[0x9F, 0, 0, 0], 2), [0xFF, 0xFF]);
+        go(&mut q, &[0xF5 | 2 << 16 | TX_OE], 0);
+        assert_eq!(go(&mut q, &[0x9F, 0, 0, 0], 2), [0x0D, 0x5D]);
+    }
+}

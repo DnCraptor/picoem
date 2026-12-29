@@ -10,6 +10,7 @@ Cycle-accurate emulators for the Raspberry Pi RP2354 / RP2350 family (dual Corte
 - `picoem-devices` — off-chip device models used by harnesses and apps: `psram.rs`, `lcd.rs`, `i2s_capture.rs`. Depended on by `rp2040-emu` (PSRAM compat).
 - `rp2350-emu` — the RP2350/RP2354 emulator library (dual Cortex-M33 + RISC-V Hazard3 cores, bus, memory, SIO, PIO, DMA, full peripheral suite, clocks, pacer, threaded runtime).
 - `rp2350-emu-tui` — the TUI demo app driving `rp2350-emu`.
+- `rp2350-run` — a command line that runs firmware on `rp2350-emu`.
 - `rp2040-emu` — the RP2040 emulator library (dual Cortex-M0+ cores, bus, memory, SIO, PIO, clocks, threaded runtime).
 - `rp2040-emu-tui` — the TUI demo app driving `rp2040-emu`.
 - `picoem-harness` — differential test binaries (QEMU diff + probe-rs diff variants per chip, softfloat diff, paced benchmark, silicon oracles, PicoGUS replay, OneROM oracles, test_silicon orchestrator).
@@ -97,6 +98,7 @@ The overnight drivers under `fuzz-runs/` (`run-m33.sh`, `run-m0plus.sh`, `run-pr
 - **`crates/picoem-devices`** — off-chip device emulation shared by harnesses and apps: `psram.rs` (HyperRAM-style external PSRAM, consumed by `rp2040-emu` for `test_psram` compat), `lcd.rs`, `i2s_capture.rs`.
 - **`crates/rp2350-emu`** — the RP2350/RP2354 emulator core (dual Cortex-M33 / ARMv8-M Mainline, bus, 520 KB SRAM, 32 KB bootrom, XIP flash, clocks, SIO, PIO, FPU, coprocessors, 16-channel DMA, and the peripheral suite: TIMER0/1, TICKS, POWMAN, UART0/1, SPI0/1, I2C0/1, PWM, ADC, WATCHDOG, OTP, TRNG, SHA256, PSM, IO_BANK0, PADS_BANK0, CoreSight). A parallel RISC-V Hazard3 core (`core_riscv/`) shares the same bus. The `threaded/` subtree (feature `threading`, `x86_64` Windows/Linux only) provides a 6-thread worker runtime selected by `ExecutionModel::Threaded`. All the RP2350 hot path lives here.
 - **`crates/rp2350-emu-tui`** — interactive TUI (ratatui/crossterm) for the RP2350 emulator: register/memory/trace inspection and firmware loading.
+- **`crates/rp2350-run`** — runs a firmware image on `rp2350-emu` from the boot ROM on, UART0 on the console. What is outside the chip (flash, PSRAM, SD card) is off unless its `KEY=VALUE` says otherwise.
 - **`crates/rp2040-emu`** — the RP2040 emulator core (dual Cortex-M0+ / ARMv6-M, bus, 264 KB SRAM across 4 striped + 2 scratch banks, 16 KB bootrom, **no onboard flash**, clocks, SIO, PIO). No FPU/coprocessors/secure world. The `threaded/` subtree (same platform/feature gating as rp2350-emu) provides a 3-thread runtime selected by `ExecutionModel::Threaded`. Depends on `picoem-devices` for PSRAM.
 - **`crates/rp2040-emu-tui`** — interactive TUI for the RP2040 emulator. Same shape as `rp2350-emu-tui` minus the FPU/DCP/RCP/NS panels; its ISA panel carries M0+-specific cycle numbers.
 - **`crates/picoem-debug`** — GDB RSP server + trace scaffolding (currently a stub).
@@ -114,13 +116,15 @@ The overnight drivers under `fuzz-runs/` (`run-m33.sh`, `run-m0plus.sh`, `run-pr
   - `execute.rs` + `execute_thumb32.rs` — instruction semantics (hot path; `execute_thumb32.rs` is large, search by instruction mnemonic).
   - `execute_fpu.rs` — VFPv5 single-precision subset with lazy FP context save (FPCCR/FPCAR).
   - `exceptions.rs` — vector table, stacking, `EXC_RETURN`, NVIC integration, fault handlers.
-  - `coprocessor.rs` — CP dispatch (GPIO/CP0 → SIO; DCP on CP4/5; RCP on CP7).
+  - `coprocessor.rs` — CP dispatch (GPIO/CP0 → SIO; RCP on CP7), with the encodings of the pico-sdk.
+  - `dcp.rs` — the double-precision coprocessor, CP4. Its instructions are steps of an operation; `dcp_canned.rs` has the SDK's sequences to check it with.
+  - `mpu.rs` — the MPU's regions, on every fetch, read and write while it is enabled.
 - **`bus/`** — AHB5 address decode, cycle accounting, APB bridge latency, peripheral dispatch. No bank-contention accounting in the production path (see "Bank contention model" below).
 - **`bus/clocks.rs`** — ROSC / XOSC / PLL_SYS / PLL_USB / divider model. Recomputes the cached `ClockTree` on register writes.
 - **`memory/`** — untimed ROM (32 KB) / SRAM (520 KB across 10 banks) / XIP flash backing storage.
 - **`sio/`** — single-cycle IO: GPIO, spinlocks, FIFOs, interpolators, coprocessor interface.
 - **`dma.rs`** (+ **`dreq.rs`**) — 16-channel DMA bus master with `CTRL_TRIG`/`AL1`/`AL2`/`AL3` register aliases, `RING_SIZE`+`RING_SEL` circular buffers, `CHAIN_TO` chained triggering, `CH_ABORT`, fixed-priority (lowest-index-wins) arbitration, and the full DREQ matrix. `DMA_IRQ_0`/`DMA_IRQ_1` on NVIC lines 10/11. Silicon-verified via `dma_chain_trigger` + `dma_timer_paced` scenarios in `silicon_periph_diff_rp2350`. Not in V1: CRC sniff, byte-swap, `HIGH_PRIORITY`, `DMA_IRQ_2`/`DMA_IRQ_3`, read/write-error IRQs.
-- **`peripherals/`** — per-peripheral modules with inherent methods invoked from `Bus` (per `wrk_docs/2026.04.15 - HLD - RP2040 Peripheral Coverage V7.md` §5.1; the earlier `Peripheral` trait was removed): `timer.rs` (TIMER0/1 + alarms), `ticks.rs` (per-source tick generators), `powman.rs` (always-on timer, password-gated writes + BADPASSWD), `uart.rs` (PL011-derived, byte-lane narrow-access on UARTDR), `spi.rs` (PL022 with LBM loopback timing), `i2c.rs` (DW_apb_i2c), `pwm.rs`, `adc.rs` (clk_adc/clk_sys fixed-point accumulator), `watchdog.rs`, `otp.rs`, `trng.rs`, `sha256.rs`, `psm.rs`, `io_bank0.rs`, `pads_bank0.rs`, `coresight_trace.rs`. `inert.rs` stubs the unmodelled APB holes. Phase 1/2 tests live alongside (`phase1_tests.rs` / `phase2_tests.rs`).
+- **`peripherals/`** — per-peripheral modules with inherent methods invoked from `Bus` (per `wrk_docs/2026.04.15 - HLD - RP2040 Peripheral Coverage V7.md` §5.1; the earlier `Peripheral` trait was removed): `timer.rs` (TIMER0/1 + alarms), `ticks.rs` (per-source tick generators), `powman.rs` (always-on timer, password-gated writes + BADPASSWD), `uart.rs` (PL011-derived, byte-lane narrow-access on UARTDR), `spi.rs` (PL022 with LBM loopback timing and a `SpiDevice`), `sdcard.rs` (an SD card in SPI mode), `qmi.rs` (direct mode, `ATRANS`, the flash chip), `bootram.rs`, `i2c.rs` (DW_apb_i2c), `pwm.rs`, `adc.rs` (clk_adc/clk_sys fixed-point accumulator), `watchdog.rs`, `otp.rs`, `trng.rs`, `sha256.rs`, `psm.rs`, `io_bank0.rs`, `pads_bank0.rs`, `coresight_trace.rs`. `inert.rs` stubs the unmodelled APB holes. Phase 1/2 tests live alongside (`phase1_tests.rs` / `phase2_tests.rs`).
 - **`pacer.rs`** — atomic cycle/nanosecond accounting for wall-clock pacing. Uses `rdtsc` on `x86_64` and an `Instant` spin-wait backend elsewhere.
 - **`tests.rs`** — massive in-crate unit test file for instruction semantics, decode edge cases, exception mechanics, clock tree config.
 

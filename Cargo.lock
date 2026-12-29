@@ -2251,6 +2251,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp2350-run"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "picoem-devices",
+ "rp2350-emu",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

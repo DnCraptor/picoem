@@ -1555,6 +1555,10 @@ sweep report for context.
 
 ### B3 — MPU registers stored but not enforced (RP2350)
 
+**Resolved for the Arm cores of the Serial and the Threaded runtime:**
+`core/mpu.rs` checks fetches, reads, writes, stacking and the FPU's lazy
+flush. What follows is how it was.
+
 PPB at `crates/mdrp2350/src/bus/ppb.rs:99,340,552` round-trips
 firmware writes to `MPU_CTRL`/`MPU_RNR`/`MPU_RBAR`/`MPU_RLAR`
 cleanly. There is no MPU-region predicate on data reads/writes;
@@ -1711,7 +1715,7 @@ to active work as their use cases land.
 
 | State machine | Stored | Enforced | Differential-validated | Tracker rows |
 |---|---|---|---|---|
-| MPU regions (RP2350) | ✅ | ❌ | ❌ | B3 above |
+| MPU regions (RP2350) | ✅ | ✅ | ❌ | B3 above |
 | TrustZone S-bit at exception entry | partial | partial | ❌ | "Phase 7 Stage 6 — TrustZone V8M secure exception entry" section |
 | FPSCR.AHP (half-precision FP) | ✅ | ❌ | ❌ | `crates/mdrp2350/src/core/execute_fpu.rs:1414` TODO |
 | RP2040 NVIC dispatch | partial | partial | ❌ (silicon_isr_diff_rp2040 FAILs by design) | "RP2040 Phase 1 IRQ plumbing" section |

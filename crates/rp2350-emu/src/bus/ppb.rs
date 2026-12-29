@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::core::mpu::Window;
+
 // FPCCR bit positions (DDI0553 §D1.2.32). Public so other crate modules
 // (exceptions.rs, execute_fpu.rs) can reference them by name.
 pub const FPCCR_LSPACT: u32 = 1 << 0;
@@ -29,6 +31,8 @@ const SYST_24BIT_MASK: u32 = 0x00FF_FFFF;
 // (write 1 clears the SET bit, write 0 ignored). Other ICSR bits are
 // read-only status; writes are preserved only in storage for round-trip.
 pub(crate) const ICSR_NMIPENDSET: u32 = 1 << 31;
+/// SCR.SEVONPEND: an interrupt that becomes pending wakes WFE.
+pub(crate) const SCR_SEVONPEND: u32 = 1 << 4;
 pub(crate) const ICSR_PENDSVSET: u32 = 1 << 28;
 const ICSR_PENDSVCLR: u32 = 1 << 27;
 pub(crate) const ICSR_PENDSTSET: u32 = 1 << 26;
@@ -99,6 +103,8 @@ pub struct Ppb {
     pub mpu_ctrl: u32,                 // MPU Control (0xE000ED94)
     pub mpu_rnr: u32,                  // MPU Region Number (0xE000ED98)
     pub mpu_regions: [(u32, u32); 16], // 16 regions: (RBAR, RLAR) pairs
+    /// What the regions say about the last data access and the last fetch
+    pub(crate) mpu_windows: [Window; 2],
 
     // SAU (0xE000EDD0-0xE000EDE0)
     pub sau_ctrl: u32,                // SAU Control (bit 0 = enable, bit 1 = ALLNS)
@@ -192,6 +198,7 @@ impl Default for Ppb {
             mpu_ctrl: 0,
             mpu_rnr: 0,
             mpu_regions: [(0, 0); 16],
+            mpu_windows: [Window::EMPTY; 2],
             sau_ctrl: 0,
             sau_rnr: 0,
             sau_regions: [(0, 0); 8],
@@ -391,6 +398,9 @@ impl Ppb {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
+        if let 0xED94..=0xEDB8 = addr & 0xFFFF {
+            self.mpu_windows = [Window::EMPTY; 2];
+        }
         match addr & 0xFFFF {
             // SYST_CSR — preserve COUNTFLAG (read-clears only), accept the
             // other configuration bits. TODO: CLKSOURCE=0 ref-clock scaling.
@@ -803,15 +813,11 @@ impl Ppb {
         loop {
             if rem <= self.syst_cvr {
                 self.syst_cvr -= rem;
-                // Known gap (tech_debt.md): the decrement that transitions
-                // CVR exactly to 0 in this branch should fire per ARMv8-M
-                // §B11.2.1 but doesn't. Adding the fire here is
-                // silicon-accurate in isolation, but interacts with the
-                // cold-ISR cycle-model residual (HLD §9 Future Work, main
-                // instruction costs over-count by ~3 cycles) to split the
-                // ISR oracle's unified +3 residual into +3/-3, reducing
-                // signal clarity. Deferred until the cold-ISR residual
-                // lands.
+                // The decrement that reaches 0 fires; the next clock only
+                // reloads (above).
+                if self.syst_cvr == 0 && rem > 0 {
+                    self.systick_fires();
+                }
                 break;
             }
             // Underflow with full reload in this advance: consume `cvr`
@@ -819,10 +825,7 @@ impl Ppb {
             // cycle (no fire). `cvr + 1` consumed, cvr restored from RVR.
             rem -= self.syst_cvr + 1;
             self.syst_cvr = self.syst_rvr & SYST_24BIT_MASK;
-            self.syst_csr |= SYST_CSR_COUNTFLAG;
-            if self.syst_csr & SYST_CSR_TICKINT != 0 {
-                self.pend_systick();
-            }
+            self.systick_fires();
             // When RVR=0 we fire the single underflow for this advance but do
             // NOT latch a stopped state. Firmware that leaves RVR=0 with
             // ENABLE=1 will see one COUNTFLAG+PENDSTSET per quantum. Real
@@ -833,6 +836,13 @@ impl Ppb {
             if (self.syst_rvr & SYST_24BIT_MASK) == 0 {
                 break;
             }
+        }
+    }
+
+    fn systick_fires(&mut self) {
+        self.syst_csr |= SYST_CSR_COUNTFLAG;
+        if self.syst_csr & SYST_CSR_TICKINT != 0 {
+            self.pend_systick();
         }
     }
 

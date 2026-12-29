@@ -7,7 +7,8 @@
 //   Register transfer: hw0[15:8]=0xEE, hw1[11:8]=0xA, hw1[4]=1
 //   Load/store:        hw0[15:12]=0xE, hw0[11:9]=0b110, hw1[11:8]=0xA or 0xB
 
-use super::{CoreBus, CortexM33};
+use super::exceptions::MMFSR_MLSPERR;
+use super::{CoreBus, CortexM33, Fault};
 
 // ============================================================================
 // VFP register extraction
@@ -575,8 +576,8 @@ impl CortexM33 {
         // S0-S15 + FPSCR to the reserved frame *before* the first in-
         // handler FP op. On flush failure, LSPACT is left set so a retry
         // or exception-return sees the unflushed state; the fault itself
-        // is signalled via `bus.bus_fault` (for BusFault) or, in future,
-        // `self.pending_fault = Fault::MemManage` set inside
+        // is signalled via `bus.bus_fault` (for BusFault) or
+        // `self.pending_fault` (MemManage), set inside
         // flush_lazy_fp_context. Either way, we return zero cycles and
         // let step() deliver the fault. After a successful flush (or if
         // no flush was needed), set CONTROL.FPCA=1 — this is the only
@@ -1219,40 +1220,35 @@ impl CortexM33 {
     ///     (picked up by `step()` in the main loop) and this function
     ///     records the abort in `FPCCR.BFRDY`. `step()` then delivers the
     ///     BusFault via `enter_exception(5)`.
-    ///   * **MemManage** — *not yet wired*. When Stage E enforces the MPU
-    ///     on data writes, this function will also set `FPCCR.MMRDY` and
-    ///     assign `self.pending_fault = Some(Fault::MemManage)` directly.
+    ///   * **MemManage** — the MPU stops a write: `FPCCR.MMRDY`, and
+    ///     `self.pending_fault` with CFSR.MLSPERR for `step()`.
     ///
     /// The `Err(())` return is purely a signal that the flush aborted;
     /// the caller just reports zero cycles and lets `step()` pick up the
-    /// side-channel bus-fault flag (or, in future, the pending MemManage).
+    /// side-channel bus-fault flag or the pending MemManage.
     /// Using a unit error avoids fabricating a `Fault::UsageFault` that
     /// is never actually delivered (step() catches the bus flag first).
     pub(crate) fn flush_lazy_fp_context<B: CoreBus>(&mut self, bus: &mut B) -> Result<(), ()> {
         let base = self.ppb.fpcar;
 
-        // S0..S15 → +0..+60.
-        for i in 0..16 {
-            self.bus_write32(
-                base.wrapping_add((i as u32) * 4),
-                self.regs.s[i].to_bits(),
-                bus,
-            );
+        // S0..S15 → +0..+60, FPSCR → +64, reserved → +68 (write zero per
+        // architecture).
+        for i in 0..18u32 {
+            let value = match i {
+                0..16 => self.regs.s[i as usize].to_bits(),
+                16 => self.regs.fpscr,
+                _ => 0,
+            };
+            self.bus_write32(base.wrapping_add(i * 4), value, bus);
+            if let Some(Fault::MpuData(_)) = self.pending_fault {
+                self.pending_fault = Some(Fault::MpuFrame(MMFSR_MLSPERR));
+                self.ppb.fpccr |= crate::bus::ppb::FPCCR_MMRDY;
+                return Err(());
+            }
             if bus.bus_fault(self.core_id) {
                 self.ppb.fpccr |= crate::bus::ppb::FPCCR_BFRDY;
                 return Err(());
             }
-        }
-        // FPSCR → +64; reserved → +68 (write zero per architecture).
-        self.bus_write32(base.wrapping_add(64), self.regs.fpscr, bus);
-        if bus.bus_fault(self.core_id) {
-            self.ppb.fpccr |= crate::bus::ppb::FPCCR_BFRDY;
-            return Err(());
-        }
-        self.bus_write32(base.wrapping_add(68), 0, bus);
-        if bus.bus_fault(self.core_id) {
-            self.ppb.fpccr |= crate::bus::ppb::FPCCR_BFRDY;
-            return Err(());
         }
         Ok(())
     }

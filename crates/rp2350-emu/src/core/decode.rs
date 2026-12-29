@@ -1,4 +1,5 @@
-use super::{CoreBus, CortexM33};
+use super::mpu::Access;
+use super::{CoreBus, CortexM33, Undo};
 use crate::bus::{DECODE_CACHE_SIZE, DecodedOp, is_cacheable_pc};
 
 // Direct-mapped index mask — kept local to avoid crossing `pub(crate)`
@@ -259,6 +260,11 @@ impl CortexM33 {
         // The M33 prefetch buffer absorbs bank 2/6 penalty on sequential
         // fetches. Read BEFORE the cache lookup (which may call
         // populate_decode_cache).
+        if !self.mpu_allows(pc, 2, Access::Fetch) {
+            self.undo.valid = false;
+            return 1;
+        }
+
         let last = bus.last_fetch_addr();
         let is_sequential = pc == last.wrapping_add(2) || pc == last.wrapping_add(4);
 
@@ -282,13 +288,24 @@ impl CortexM33 {
                 };
                 (e, w)
             }
-            None => self.populate_decode_cache(bus, pc),
+            None => {
+                let fetched = self.populate_decode_cache(bus, pc);
+                if bus.bus_fault(self.core_id) {
+                    self.undo.valid = false;
+                    return 1;
+                }
+                fetched
+            }
         };
 
         let hw0 = entry.hw0;
         let hw1 = entry.hw1;
         let is_wide = entry.is_wide();
         let is_pure = entry.is_pure();
+        if is_wide && !self.mpu_allows(pc.wrapping_add(2), 2, Access::Fetch) {
+            self.undo.valid = false;
+            return 1;
+        }
         let flag_only = entry.is_flag_only();
 
         // Update last_fetch_addr for the NEXT instruction's sequential
@@ -307,6 +324,7 @@ impl CortexM33 {
         let cond_passed = self.regs.condition_passed(cond);
 
         if is_pure {
+            self.undo.valid = false;
             // Fast path: neither the fetch (handled by the cache) nor
             // the handler touches `bus.extra_wait_states`. The
             // debug-assert below catches any misclassification.
@@ -369,6 +387,7 @@ impl CortexM33 {
             cycles + bank_penalty + xip_fetch_wait
         } else {
             // Slow path — preserves existing semantics verbatim.
+            self.undo = Undo { valid: true, it_state: self.it_state, xpsr: self.regs.xpsr, r: self.regs.r };
             bus.reset_extra_wait_states();
             // Fetch contribution: apply only on non-sequential fetches.
             if !is_sequential {

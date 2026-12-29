@@ -180,6 +180,11 @@ pub enum XipRegion {
     Cs1Uncached(u32),
     /// `0x1800_0000..0x1BFF_FFFF` — Cache maintenance aperture.
     Maintenance(u32),
+    /// `0x1C00_0000..0x1CFF_FFFF` — CS0 flash, uncached, past the QMI's
+    /// address translation: the bootrom looks for images here.
+    Cs0Untranslated(u32),
+    /// `0x1D00_0000..0x1DFF_FFFF` — CS1 PSRAM, the same.
+    Cs1Untranslated(u32),
 }
 
 impl XipRegion {
@@ -191,8 +196,16 @@ impl XipRegion {
             Self::Cs1Cached(off) => Some((off, true, true)),
             Self::Cs0Uncached(off) => Some((off, false, false)),
             Self::Cs1Uncached(off) => Some((off, true, false)),
+            Self::Cs0Untranslated(off) => Some((off, false, false)),
+            Self::Cs1Untranslated(off) => Some((off, true, false)),
             Self::Maintenance(_) => None,
         }
+    }
+
+    /// The QMI's `ATRANS` registers have a say in where the access goes.
+    #[inline]
+    pub fn is_translated(self) -> bool {
+        !matches!(self, Self::Cs0Untranslated(_) | Self::Cs1Untranslated(_))
     }
 }
 
@@ -207,6 +220,8 @@ pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
         0x4 => Some(XipRegion::Cs0Uncached(offset)),
         0x5 => Some(XipRegion::Cs1Uncached(offset)),
         0x8..=0xB => Some(XipRegion::Maintenance(addr & 0x03FF_FFFF)),
+        0xC => Some(XipRegion::Cs0Untranslated(offset)),
+        0xD => Some(XipRegion::Cs1Untranslated(offset)),
         _ => None,
     }
 }

@@ -1230,70 +1230,37 @@ mod tests {
 // DCP (CP4/5 double-precision coprocessor) reference oracle — Phase 7 Stage D
 // ============================================================================
 //
-// Unlike the single-precision FPU, the DCP doesn't have an FPSCR. Its status
-// register tracks four bits of the result only:
-//
-//   bit 0 — zero
-//   bit 1 — negative (sign bit set on result)
-//   bit 2 — infinity
-//   bit 3 — NaN
-//
-// No stickiness; each arithmetic op overwrites the register. No FZ/DN control;
-// we use native host f64 (IEEE-754 bit-exact).
-//
-// The reference is "host f64 op + derive the four status bits from the
-// result." Emulator and reference run the identical host op with identical
-// inputs, so bit equality is the only interesting test — but locking in the
-// status-bit derivation in *one* place is still worth it: if we ever move
-// the emulator to a non-trivial f64 implementation, this stays the oracle.
+// What the SDK's sequences for the DCP must give: the host's f64, except that
+// the DCP takes denormals for zeros and gives zeros instead of them. It has
+// no FPSCR and leaves no flags.
 
-/// DCP status bit masks.
-pub const DCP_Z: u32 = 1 << 0;
-pub const DCP_N: u32 = 1 << 1;
-pub const DCP_INF: u32 = 1 << 2;
-pub const DCP_NAN: u32 = 1 << 3;
-
-#[inline]
-fn dcp_status_from(r: f64) -> u32 {
-    let mut s = 0u32;
-    if r == 0.0 {
-        s |= DCP_Z;
+/// A denormal is a zero with its sign.
+fn flushed(d: f64) -> f64 {
+    if d.is_subnormal() {
+        0.0f64.copysign(d)
+    } else {
+        d
     }
-    if r.is_sign_negative() {
-        s |= DCP_N;
-    }
-    if r.is_infinite() {
-        s |= DCP_INF;
-    }
-    if r.is_nan() {
-        s |= DCP_NAN;
-    }
-    s
 }
 
-pub fn ref_dadd(a: f64, b: f64) -> (f64, u32) {
-    let r = a + b;
-    (r, dcp_status_from(r))
+pub fn ref_dadd(a: f64, b: f64) -> f64 {
+    flushed(flushed(a) + flushed(b))
 }
 
-pub fn ref_dsub(a: f64, b: f64) -> (f64, u32) {
-    let r = a - b;
-    (r, dcp_status_from(r))
+pub fn ref_dsub(a: f64, b: f64) -> f64 {
+    flushed(flushed(a) - flushed(b))
 }
 
-pub fn ref_dmul(a: f64, b: f64) -> (f64, u32) {
-    let r = a * b;
-    (r, dcp_status_from(r))
+pub fn ref_dmul(a: f64, b: f64) -> f64 {
+    flushed(flushed(a) * flushed(b))
 }
 
-pub fn ref_ddiv(a: f64, b: f64) -> (f64, u32) {
-    let r = a / b;
-    (r, dcp_status_from(r))
+pub fn ref_ddiv(a: f64, b: f64) -> f64 {
+    flushed(flushed(a) / flushed(b))
 }
 
-pub fn ref_dsqrt(a: f64) -> (f64, u32) {
-    let r = a.sqrt();
-    (r, dcp_status_from(r))
+pub fn ref_dsqrt(a: f64) -> f64 {
+    flushed(a).sqrt()
 }
 
 pub fn ref_dcmp_eq(a: f64, b: f64) -> bool {
@@ -1342,70 +1309,23 @@ mod dcp_tests {
     use super::*;
 
     #[test]
-    fn ref_dadd_exact_integers_status_clear() {
-        let (r, s) = ref_dadd(1.0, 2.0);
-        assert_eq!(r, 3.0);
-        assert_eq!(s, 0);
+    fn ref_arithmetic() {
+        assert_eq!(ref_dadd(1.0, 2.0), 3.0);
+        assert_eq!(ref_dsub(1.0, 2.0), -1.0);
+        assert_eq!(ref_dmul(1e200, 1e200), f64::INFINITY);
+        assert_eq!(ref_ddiv(-1.0, 0.0), f64::NEG_INFINITY);
+        assert!(ref_ddiv(0.0, 0.0).is_nan());
+        assert_eq!(ref_dsqrt(4.0), 2.0);
+        assert!(ref_dsqrt(-1.0).is_nan());
     }
 
     #[test]
-    fn ref_dsub_produces_zero() {
-        let (r, s) = ref_dsub(3.0, 3.0);
-        assert_eq!(r, 0.0);
-        assert_eq!(s & DCP_Z, DCP_Z);
-    }
-
-    #[test]
-    fn ref_dsub_produces_negative() {
-        let (r, s) = ref_dsub(1.0, 2.0);
-        assert_eq!(r, -1.0);
-        assert_eq!(s & DCP_N, DCP_N);
-        assert_eq!(s & DCP_Z, 0);
-    }
-
-    #[test]
-    fn ref_ddiv_one_by_zero_plus_inf() {
-        let (r, s) = ref_ddiv(1.0, 0.0);
-        assert!(r.is_infinite() && r.is_sign_positive());
-        assert_eq!(s & DCP_INF, DCP_INF);
-        assert_eq!(s & DCP_Z, 0);
-        assert_eq!(s & DCP_N, 0);
-    }
-
-    #[test]
-    fn ref_ddiv_neg_one_by_zero_minus_inf() {
-        let (r, s) = ref_ddiv(-1.0, 0.0);
-        assert!(r.is_infinite() && r.is_sign_negative());
-        assert_eq!(s & DCP_INF, DCP_INF);
-        assert_eq!(s & DCP_N, DCP_N);
-    }
-
-    #[test]
-    fn ref_ddiv_zero_by_zero_nan() {
-        let (r, s) = ref_ddiv(0.0, 0.0);
-        assert!(r.is_nan());
-        assert_eq!(s & DCP_NAN, DCP_NAN);
-    }
-
-    #[test]
-    fn ref_dsqrt_four() {
-        let (r, s) = ref_dsqrt(4.0);
-        assert_eq!(r, 2.0);
-        assert_eq!(s, 0);
-    }
-
-    #[test]
-    fn ref_dsqrt_neg_produces_nan() {
-        let (r, s) = ref_dsqrt(-1.0);
-        assert!(r.is_nan());
-        assert_eq!(s & DCP_NAN, DCP_NAN);
-    }
-
-    #[test]
-    fn ref_dmul_large_overflow_to_inf() {
-        let (r, s) = ref_dmul(1e200, 1e200);
-        assert!(r.is_infinite());
-        assert_eq!(s & DCP_INF, DCP_INF);
+    fn ref_denormals_are_zeros() {
+        let small = f64::MIN_POSITIVE / 2.0;
+        assert_eq!(ref_dadd(small, small), 0.0);
+        assert_eq!(ref_dmul(1e-200, -1e-200).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(ref_ddiv(1.0, small), f64::INFINITY);
+        assert_eq!(ref_dsqrt(-small).to_bits(), (-0.0f64).to_bits());
     }
 
     #[test]

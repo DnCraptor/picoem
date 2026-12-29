@@ -461,7 +461,7 @@ fn sc_w_fails_when_reservation_cleared_by_other_core() {
 fn lr_w_outside_reservable_silent_noop() {
     let (mut c, mut bus) = fresh();
     // XIP SRAM region — outside reservable per HLD §4.7.
-    c.x[1] = 0x1C00_0000;
+    c.x[1] = 0x13FF_C000;
     c.execute(
         Op::Amo {
             kind: AmoKind::Lr,
@@ -485,7 +485,7 @@ fn lr_w_outside_reservable_silent_noop() {
 #[test]
 fn sc_w_outside_reservable_silent_fail() {
     let (mut c, mut bus) = fresh();
-    c.x[1] = 0x1C00_0000;
+    c.x[1] = 0x13FF_C000;
     c.x[3] = 0xBEEF_BEEF;
     c.execute(
         Op::Amo {
@@ -507,7 +507,7 @@ fn sc_w_outside_reservable_silent_fail() {
 fn amo_outside_reservable_traps_cause7() {
     let (mut c, mut bus) = fresh();
     c.csrs.mtvec = 0x2000_2000;
-    c.x[1] = 0x1C00_0000; // XIP SRAM — outside reservable
+    c.x[1] = 0x13FF_C000; // XIP SRAM — outside reservable
     c.x[2] = 1;
     c.execute(
         Op::Amo {
@@ -741,7 +741,7 @@ fn lrsc_property_invariants_two_harts() {
 
     // --- Invariant: amo*.w outside reservable -> mcause=7, memory
     // unchanged.
-    let xip_addr = 0x1C00_0010u32;
+    let xip_addr = 0x13FF_C010u32;
     let before = bus.memory.sram_read32(0x1000);
     harts[0].csrs.mtvec = 0x2000_2000;
     harts[0].csrs.mcause = 0;
