@@ -273,8 +273,15 @@ impl CortexM33 {
             None
         };
 
-        let entry = match entry {
-            Some(e) => e,
+        let (entry, xip_fetch_wait) = match entry {
+            Some(e) => {
+                let w = if (pc >> 28) == 0x1 {
+                    bus.xip_fetch_wait(pc, e.is_wide())
+                } else {
+                    0
+                };
+                (e, w)
+            }
             None => self.populate_decode_cache(bus, pc),
         };
 
@@ -359,13 +366,16 @@ impl CortexM33 {
             } else {
                 entry.fetch_wait as u32
             };
-            cycles + bank_penalty
+            cycles + bank_penalty + xip_fetch_wait
         } else {
             // Slow path — preserves existing semantics verbatim.
             bus.reset_extra_wait_states();
             // Fetch contribution: apply only on non-sequential fetches.
             if !is_sequential {
                 bus.add_extra_wait_states(entry.fetch_wait as u32);
+            }
+            if xip_fetch_wait != 0 {
+                bus.add_extra_wait_states(xip_fetch_wait);
             }
 
             if is_wide {
@@ -414,7 +424,7 @@ impl CortexM33 {
     /// `decode_execute` call returns).
     #[cold]
     #[inline(never)]
-    fn populate_decode_cache<B: CoreBus>(&mut self, bus: &mut B, pc: u32) -> DecodedOp {
+    fn populate_decode_cache<B: CoreBus>(&mut self, bus: &mut B, pc: u32) -> (DecodedOp, u32) {
         // Reset the accumulator so the fetch's wait-state contribution
         // can be captured cleanly. bus.read16(pc) no longer accumulates
         // sram_bank_wait (removed from data paths), so extra_wait_states
@@ -427,13 +437,16 @@ impl CortexM33 {
             // caller's dispatch path can proceed and the post-step fault
             // delivery will fire. `is_pure = false` keeps us on the slow
             // path, which preserves today's `+extra_wait_states` behaviour.
-            return DecodedOp {
-                tag: u32::MAX,
-                hw0,
-                hw1: 0,
-                fetch_wait: 0,
-                flags: 0,
-            };
+            return (
+                DecodedOp {
+                    tag: u32::MAX,
+                    hw0,
+                    hw1: 0,
+                    fetch_wait: 0,
+                    flags: 0,
+                },
+                0,
+            );
         }
 
         let wide = is_wide(hw0);
@@ -443,13 +456,16 @@ impl CortexM33 {
             0
         };
         if wide && bus.bus_fault(self.core_id) {
-            return DecodedOp {
-                tag: u32::MAX,
-                hw0,
-                hw1,
-                fetch_wait: 0,
-                flags: DecodedOp::FLAG_WIDE,
-            };
+            return (
+                DecodedOp {
+                    tag: u32::MAX,
+                    hw0,
+                    hw1,
+                    fetch_wait: 0,
+                    flags: DecodedOp::FLAG_WIDE,
+                },
+                0,
+            );
         }
 
         // Compute raw SRAM bank penalty from the PC address. This is the
@@ -458,7 +474,7 @@ impl CortexM33 {
         // time. bus.read16(pc) no longer accumulates sram_bank_wait.
         let sram_fetch_penalty: u8 = {
             let off = pc & 0x000F_FFFF;
-            if off < 0x8_0000 {
+            if (pc >> 28) == 0x2 && off < 0x8_0000 {
                 let bank = (off >> 2) & 7;
                 if bank == 2 || bank == 6 { 1 } else { 0 }
             } else {
@@ -466,10 +482,15 @@ impl CortexM33 {
             }
         };
         // Capture any NON-SRAM fetch penalty (APB/XIP) that the bus read
-        // may have accumulated.
-        let extra_from_bus = bus.extra_wait_states().min(u8::MAX as u32) as u8;
+        // may have accumulated. When live XIP timing is active for region 0x1,
+        // return it dynamically instead of caching the first miss in DecodedOp.
+        let raw_extra = bus.extra_wait_states();
         bus.reset_extra_wait_states();
-        let fetch_wait = sram_fetch_penalty + extra_from_bus;
+        let (fetch_wait, live_xip_wait) = if (pc >> 28) == 0x1 && bus.xip_timing_enabled() {
+            (0u8, raw_extra)
+        } else {
+            (sram_fetch_penalty + raw_extra.min(u8::MAX as u32) as u8, 0u32)
+        };
 
         let flag_only = !wide && is_thumb16_flag_only(hw0);
         let pure = classify_is_pure(hw0, hw1, wide);
@@ -498,7 +519,7 @@ impl CortexM33 {
             self.decode_cache_set(slot, entry);
         }
 
-        entry
+        (entry, live_xip_wait)
     }
 
     /// Top-level Thumb-16 dispatch. Routes to instruction group handlers

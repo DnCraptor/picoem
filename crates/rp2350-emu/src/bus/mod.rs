@@ -1456,6 +1456,39 @@ impl Bus {
         &mut self.xip_cache
     }
 
+    /// Recompute `XipTimingConfig` wait states from the current QMI
+    /// `M0_TIMING` (`0x00C`) and `M1_TIMING` (`0x020`) registers.
+    pub fn sync_xip_timing_from_qmi(&mut self) {
+        let auto = self.xip_cache.timing.auto_qmi_timing;
+        let mut cfg = XipTimingConfig::from_qmi_timing(self.qmi_regs[3], self.qmi_regs[8]);
+        cfg.auto_qmi_timing = auto;
+        self.xip_cache.timing = cfg;
+    }
+
+    /// Account for an instruction fetch from region `0x1` when the decoded-op
+    /// cache hits, so XIP flash/PSRAM cache hits and evictions stay live.
+    #[inline]
+    pub fn xip_fetch_wait(&mut self, pc: u32, is_wide: bool) -> u32 {
+        if !self.xip_cache.timing.enabled || (pc >> 28) != 0x1 || Self::is_xip_sram(pc) {
+            return 0;
+        }
+        let decoded = xip::decode_xip_region(pc);
+        let (off, is_cs1, cached) = match decoded {
+            Some(xip::XipRegion::Cs0Cached(off)) => (off, false, true),
+            Some(xip::XipRegion::Cs1Cached(off)) => (off, true, true),
+            Some(xip::XipRegion::Cs0Uncached(off)) => (off, false, false),
+            Some(xip::XipRegion::Cs1Uncached(off)) => (off, true, false),
+            _ => return 0,
+        };
+        let mut wait = self.xip_cache.access_read(off, is_cs1, cached);
+        if is_wide && (off & 7) == 6 {
+            wait += self
+                .xip_cache
+                .access_read(off.wrapping_add(2), is_cs1, cached);
+        }
+        wait
+    }
+
     fn xip_read_word(&mut self, addr: u32, width: u32, core: u8) -> Option<u32> {
         let decoded = xip::decode_xip_region(addr);
         match decoded {
@@ -3570,16 +3603,12 @@ impl Bus {
     /// Per HLD V5 §5.6 ordering contract: peripherals tick first (to
     /// produce DREQ), then `tick_dma` consumes the snapshot.
     pub fn tick_dma(&mut self) {
+        let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
         dma.tick(self);
-        // Stage 4: production path's source of truth for IRQ routing
-        // is the unconditional `dma.route_irqs` call at the tail of
-        // `tick_peripherals` (HLD 2026.05.06 §4.5). Keeping the call
-        // here is idempotent (re-asserting an already-asserted IRQ
-        // is a no-op) and preserves the documented `tick_dma()`
-        // contract for unit tests that call it directly.
         dma.route_irqs(&self.atomics);
         self.dma = dma;
+        self.extra_wait_states = saved_wait;
     }
 
     /// Test-only: snapshot the most recent transfer-completion event
@@ -3761,6 +3790,14 @@ impl CoreBus for Bus {
     #[inline(always)]
     fn emit_mmio_trace(&mut self, rw: char, size: u32, addr: u32, val: u32, core: u8) {
         Bus::emit_mmio_trace(self, rw, size, addr, val, core)
+    }
+    #[inline(always)]
+    fn xip_timing_enabled(&self) -> bool {
+        self.xip_cache.timing.enabled
+    }
+    #[inline(always)]
+    fn xip_fetch_wait(&mut self, pc: u32, is_wide: bool) -> u32 {
+        Bus::xip_fetch_wait(self, pc, is_wide)
     }
 }
 

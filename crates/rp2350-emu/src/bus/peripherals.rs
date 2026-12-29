@@ -449,6 +449,9 @@ impl Bus {
         let idx = (offset >> 2) as usize;
         if idx < self.qmi_regs.len() {
             self.qmi_regs[idx] = val;
+            if self.xip_cache.timing.auto_qmi_timing && (offset == 0x00C || offset == 0x020) {
+                self.sync_xip_timing_from_qmi();
+            }
         }
     }
 }

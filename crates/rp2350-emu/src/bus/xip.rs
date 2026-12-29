@@ -26,6 +26,9 @@ const INVALID_TAG: u32 = u32::MAX;
 pub struct XipTimingConfig {
     /// Master enable. When `false`, all XIP/CS1 accesses incur 0 extra wait states.
     pub enabled: bool,
+    /// When `true`, writes to QMI `M0_TIMING` (`0x00C`) or `M1_TIMING` (`0x020`)
+    /// automatically recompute wait states via [`Self::from_qmi_timing`].
+    pub auto_qmi_timing: bool,
     /// Extra cycles for a CS0 flash 8-byte cache-line fill.
     pub cs0_read_miss_cycles: u32,
     /// Extra cycles for a CS1 PSRAM 8-byte cache-line fill.
@@ -58,6 +61,7 @@ impl XipTimingConfig {
         let d1 = div(m1_timing);
         Self {
             enabled: true,
+            auto_qmi_timing: false,
             cs0_read_miss_cycles: 28 * d0,
             cs1_read_miss_cycles: 30 * d1,
             cs1_writeback_cycles: 24 * d1,
@@ -342,6 +346,7 @@ mod tests {
         let mut cache = XipCache::new();
         cache.timing = XipTimingConfig {
             enabled: true,
+            auto_qmi_timing: false,
             cs0_read_miss_cycles: 20,
             cs1_read_miss_cycles: 30,
             cs1_writeback_cycles: 24,
@@ -426,5 +431,73 @@ mod tests {
         bus.write32(XIP_CTRL_BASE + 0x10, 1, 0);
         assert_eq!(bus.read32(XIP_CTRL_BASE + 0x0C, 0), 0);
         assert_eq!(bus.read32(XIP_CTRL_BASE + 0x10, 0), 0);
+    }
+
+    #[test]
+    fn xip_flash_loop_misses_once_then_hits_and_evicts_on_psram_conflict() {
+        let mut bus = crate::Bus::new();
+        let mut cpu = crate::CortexM33::new(0, bus.atomics.clone());
+        // Tight Thumb-16 loop at 0x1000_0000:
+        //   0x1000_0000: subs r0, #1     (0x3801)
+        //   0x1000_0002: bne  -4         (0xD1FD)
+        let mut flash = vec![0u8; 64];
+        for (i, hw) in [0x3801u16, 0xD1FD, 0xBF00, 0xBF00].iter().enumerate() {
+            flash[i * 2..i * 2 + 2].copy_from_slice(&hw.to_le_bytes());
+        }
+        bus.load_flash(&flash);
+        bus.attach_psram(64 * 1024);
+        let cfg = XipTimingConfig {
+            enabled: true,
+            auto_qmi_timing: false,
+            cs0_read_miss_cycles: 40,
+            cs1_read_miss_cycles: 30,
+            cs1_writeback_cycles: 20,
+            cs0_uncached_read_cycles: 30,
+            cs1_uncached_read_cycles: 22,
+            cs1_uncached_write_cycles: 16,
+        };
+        bus.set_xip_timing(cfg);
+        cpu.regs.set_pc(0x1000_0000);
+        cpu.regs.r[0] = 3;
+
+        let step_cycles = |cpu: &mut crate::CortexM33, bus: &mut crate::Bus| -> u64 {
+            let before = cpu.cycles;
+            cpu.step(bus);
+            cpu.cycles - before
+        };
+
+        // First instruction fetch at 0x1000_0000 misses XIP cache (+40 cycles).
+        let c0 = step_cycles(&mut cpu, &mut bus);
+        assert!(c0 >= 41, "expected XIP miss penalty on first fetch, got {c0}");
+        // Next iterations stay inside the same 8-byte XIP line -> cache hits (no +40 penalty).
+        let c1 = step_cycles(&mut cpu, &mut bus); // bne taken
+        let c2 = step_cycles(&mut cpu, &mut bus); // subs r0, #1 (decoded-op cache hit + XIP hit)
+        assert!(c1 < 10 && c2 < 10, "expected XIP hits, got c1={c1}, c2={c2}");
+
+        // Evict set 0 (both ways) using two CS1 PSRAM lines at set 0 (0x1100_0000, 0x1100_2000).
+        let _ = bus.read32(0x1100_0000, 0);
+        let _ = bus.read32(0x1100_2000, 0);
+
+        // Next fetch at 0x1000_0002 hits decoded-op cache but misses live XIP cache (+40 cycles).
+        let c3 = step_cycles(&mut cpu, &mut bus);
+        assert!(
+            c3 >= 40,
+            "expected live XIP miss after PSRAM eviction, got {c3}"
+        );
+    }
+
+    #[test]
+    fn qmi_timing_write_updates_xip_config_when_auto_enabled() {
+        let mut bus = crate::Bus::new();
+        let mut cfg = XipTimingConfig::from_qmi_timing(2, 2);
+        cfg.auto_qmi_timing = true;
+        bus.set_xip_timing(cfg);
+        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 60);
+
+        // Program M0_TIMING (0x00C) clkdiv=3, M1_TIMING (0x020) clkdiv=4.
+        bus.write32(0x400D_000C, 3, 0);
+        bus.write32(0x400D_0020, 4, 0);
+        assert_eq!(bus.xip_cache().timing.cs0_read_miss_cycles, 28 * 3);
+        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 30 * 4);
     }
 }

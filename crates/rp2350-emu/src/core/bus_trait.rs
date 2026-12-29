@@ -131,4 +131,17 @@ pub trait CoreBus {
     /// stream as ordinary bus accesses.
     fn mmio_trace_enabled(&self) -> bool;
     fn emit_mmio_trace(&mut self, rw: char, size: u32, addr: u32, val: u32, core: u8);
+
+    /// True when the opt-in XIP/CS1 cache wait-state model is active.
+    #[inline(always)]
+    fn xip_timing_enabled(&self) -> bool {
+        false
+    }
+
+    /// Account for a decoded-op cache hit fetch in region `0x1` (XIP flash/PSRAM)
+    /// and return extra wait states beyond 1 cycle.
+    #[inline(always)]
+    fn xip_fetch_wait(&mut self, _pc: u32, _is_wide: bool) -> u32 {
+        0
+    }
 }
