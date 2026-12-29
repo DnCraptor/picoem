@@ -35,8 +35,9 @@ pub struct Script {
     next: usize,
     /// The step that is waited for ends then, in ns.
     wake: Option<u64>,
-    /// How much of the console `until` is past.
-    read: usize,
+    /// UART output can arrive while an earlier command still waits.
+    next_match: usize,
+    uart_tail: Vec<u8>,
 }
 
 fn key(name: &str) -> Result<Key, String> {
@@ -96,6 +97,7 @@ fn line(line: &str, keys: &Keys) -> Result<Vec<Step>, String> {
     let rest = rest.trim();
     let steps = match command {
         "wait" => vec![Step::Wait(number(rest)?)],
+        "until" if rest.is_empty() => return Err("until needs nonempty text".into()),
         "until" => vec![Step::Until(text(rest))],
         "console" => vec![Step::Console(text(rest))],
         "type" => typing(&text(rest))?,
@@ -160,7 +162,8 @@ impl Script {
             steps,
             next: 0,
             wake: None,
-            read: 0,
+            next_match: 0,
+            uart_tail: Vec::new(),
         })
     }
 
@@ -169,16 +172,31 @@ impl Script {
         self.steps.get(self.next).map(|s| s.0)
     }
 
-    /// Goes as far as it can at `now`, in ns. `said` is all that the console
-    /// has said, `typed` what will be typed there.
+    fn observe_uart(&mut self, heard: &[u8]) {
+        self.uart_tail.extend_from_slice(heard);
+        while let Some((_, step)) = self.steps.get(self.next_match) {
+            if let Step::Until(text) = step
+                && !crate::consume_until(&mut self.uart_tail, text)
+            {
+                return;
+            }
+            self.next_match += 1;
+        }
+        self.uart_tail.clear();
+    }
+
+    /// Run ready commands at `now` in nanoseconds.
     pub fn go(
         &mut self,
         now: u64,
         emu: &mut Emulator,
         outside: &mut Outside,
-        said: &[u8],
+        heard: &[u8],
         typed: &mut Vec<u8>,
     ) -> Result<(), String> {
+        if !heard.is_empty() && self.next_match < self.steps.len() {
+            self.observe_uart(heard);
+        }
         while let Some((_, step)) = self.steps.get(self.next) {
             // What the user does next, the chip has heard of the last
             if !outside.is_idle() {
@@ -188,17 +206,18 @@ impl Script {
             let mouse = outside.mouse.as_mut();
             match step {
                 Step::Wait(ms) => {
-                    if now < *self.wake.get_or_insert(now + ms * 1_000_000) {
+                    let deadline = self
+                        .wake
+                        .get_or_insert_with(|| now.saturating_add(ms.saturating_mul(1_000_000)));
+                    if now < *deadline {
                         return Ok(());
                     }
                     self.wake = None;
                 }
-                Step::Until(text) => {
-                    let new = &said[self.read..];
-                    let Some(at) = new.windows(text.len().max(1)).position(|w| w == text) else {
+                Step::Until(_) => {
+                    if self.next >= self.next_match {
                         return Ok(());
-                    };
-                    self.read += at + text.len();
+                    }
                 }
                 Step::Console(text) => typed.extend(text),
                 Step::Down(key) => keyboard.into_iter().for_each(|k| k.press(*key)),
@@ -261,8 +280,37 @@ mod tests {
     }
 
     #[test]
+    fn uart_matches_are_ordered_even_during_a_wait() {
+        let keys = keys(&[]);
+        let mut script = Script::parse("s", "wait 1\nuntil hello\nuntil hello", &keys).unwrap();
+        let mut emu = Emulator::new(Default::default());
+        let mut outside = Outside::new(&keys, &mut emu);
+        let mut input = Vec::new();
+        script
+            .go(0, &mut emu, &mut outside, b"noise hel", &mut input)
+            .unwrap();
+        assert_eq!(script.line(), Some(1));
+        script
+            .go(1_000_000, &mut emu, &mut outside, b"lohe", &mut input)
+            .unwrap();
+        assert_eq!(script.line(), Some(3));
+        script
+            .go(1_000_001, &mut emu, &mut outside, b"llo", &mut input)
+            .unwrap();
+        assert_eq!(script.line(), None);
+    }
+
+    #[test]
     fn mistakes_say_where() {
-        for bad in ["jump", "wait x", "key Hyper", "mouse 5", "pad C", "picture"] {
+        for bad in [
+            "jump",
+            "wait x",
+            "until",
+            "key Hyper",
+            "mouse 5",
+            "pad C",
+            "picture",
+        ] {
             let e = steps(&format!("wait 1\n{bad}")).unwrap_err();
             assert!(e.starts_with("s:2: "), "{e}");
         }

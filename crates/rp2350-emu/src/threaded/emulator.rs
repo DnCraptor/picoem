@@ -795,9 +795,7 @@ fn core_worker_body(
         {
             shared.atomics.clear_wfe_waiting(idx);
         }
-        if shared.atomics.is_halted(idx) && core.wfi_ends_with_irqs() {
-            shared.atomics.clear_halted(idx);
-        }
+        core.check_wfi_wakeup();
 
         // Hoist the cross-thread atomic loads out of the inner hot path.
         // `is_halted` only changes when a peer worker calls `set_halted`,

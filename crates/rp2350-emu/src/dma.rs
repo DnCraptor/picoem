@@ -820,7 +820,7 @@ impl Dma {
             left -= 1;
             if !self.tick(bus) {
                 let idle = self.clocks_to_timer().min(left);
-                self.pass(idle);
+                self.advance_timers(idle);
                 left -= idle;
             }
         }
@@ -843,7 +843,7 @@ impl Dma {
     }
 
     /// `clocks` system clocks in which no channel transfers.
-    fn pass(&mut self, clocks: u32) {
+    pub(crate) fn advance_timers(&mut self, clocks: u32) {
         for i in 0..4 {
             let (x, y) = (self.timer[i] >> 16, self.timer[i] & 0xFFFF);
             if x == 0 || y == 0 {
@@ -1209,6 +1209,49 @@ mod tests {
         use crate::bus::RESET_DMA;
         // CLR alias at RESETS: offset 0x3000.
         bus.write32(0x4002_0000 + 0x3000, 1u32 << RESET_DMA, 0);
+    }
+
+    #[test]
+    fn psram_waits_advance_timer_and_alarm_without_more_transfers() {
+        use crate::peripherals::{ticks, timer};
+        use crate::{Config, EmulatorBuilder, XipTimingConfig};
+
+        const QUANTUM: u32 = 64;
+        const CLOCKS_PER_US: u32 = 504;
+        let mut emu = EmulatorBuilder::new(Config::default())
+            .step_quantum(QUANTUM)
+            .build()
+            .unwrap();
+        emu.set_sys_clk_hz(CLOCKS_PER_US * 1_000_000);
+        emu.set_xip_timing(XipTimingConfig::from_qmi_timing(0x6381_970b, 0x607e_8604));
+        emu.attach_psram(8 << 20);
+        emu.core_mut(0).halt();
+        emu.core_mut(1).halt();
+        let bus = &mut emu.bus;
+        release_dma(bus);
+        let tick = ticks::TICKS_BASE + ticks::DOMAIN_TIMER0 as u32 * ticks::DOMAIN_STRIDE;
+        bus.write32(tick, ticks::CTRL_ENABLE, 0);
+        bus.write32(timer::TIMER0_BASE + timer::INTE_OFFSET, 1, 0);
+        bus.write32(timer::TIMER0_BASE + timer::ALARM0_OFFSET, 3, 0);
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_1000, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x1500_0000, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, QUANTUM * 2, 0);
+        let ctrl = make_ctrl(true, 2, true, true, DREQ_FORCE, 0, 0, false);
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+
+        let elapsed = emu.step().unwrap() as u32;
+        assert_eq!(emu.bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), QUANTUM);
+        assert_eq!(elapsed, QUANTUM + 73 + (QUANTUM - 1) * 32);
+        let timer_us = emu
+            .bus
+            .read32(timer::TIMER0_BASE + timer::TIMERAWL_OFFSET, 0);
+        assert_eq!(timer_us, elapsed / CLOCKS_PER_US);
+        assert_eq!(
+            emu.bus.read32(timer::TIMER0_BASE + timer::INTS_OFFSET, 0),
+            1
+        );
+        emu.step().unwrap();
+        assert_eq!(emu.bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 0);
     }
 
     // ----------------------------------------------------------------

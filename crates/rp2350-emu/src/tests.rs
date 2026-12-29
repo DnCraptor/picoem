@@ -10119,8 +10119,8 @@ fn wfi_halts_when_pending_but_disabled_irq() {
 fn wfi_wake_on_irq_assert() {
     let mut emu = crate::Emulator::new(crate::Config::default());
     emu.load_flash(&[]);
-    // Halt core via WFI
-    emu.core_mut(0).halt();
+    emu.core_mut(0).wfi();
+    assert!(emu.core(0).is_wfi_waiting());
     // Enable IRQ 0
     emu.core_mut(0).ppb.nvic_iser[0].store(1, Ordering::Relaxed);
     // Assert IRQ 0
@@ -10137,7 +10137,7 @@ fn wfi_wake_on_irq_assert() {
 fn wfi_stays_halted_without_enabled_irq() {
     let mut emu = crate::Emulator::new(crate::Config::default());
     emu.load_flash(&[]);
-    emu.core_mut(0).halt();
+    emu.core_mut(0).wfi();
     // IRQ pending but not enabled
     emu.bus.atomics.irq_pending[0].store(1, Ordering::Relaxed);
     emu.core_mut(0).ppb.nvic_iser[0].store(0, Ordering::Relaxed);
@@ -30261,18 +30261,13 @@ mod stage4_lib_residue_v2 {
 
     // ------------------- wake_checks: Arm WFI wake on enabled IRQ (line 1159) -------------------
 
-    /// Drives the true arm of the inner Arm wake-check predicate
-    /// `pending != 0 && arm[i].ppb.any_pending_enabled(pending)` (line
-    /// 1159). Calling `wake_checks` directly bypasses
-    /// `step_pair_arm`'s `take_irq_pending` consumption, leaving the
-    /// bus-side mask non-zero at the wake-check point.
     #[test]
     fn wake_checks_arm_unparks_on_enabled_pending_irq() {
         let mut emu = Emulator::new(Config::default());
         // Enable IRQ line 0 via NVIC_ISER0 on core 0's PPB.
         emu.mmio_write32(0xE000_E100, 0x1);
-        // Halt core 0 and pre-set the bus IRQ-pending mask.
-        emu.bus.atomics.set_halted(0);
+        emu.core_mut(0).wfi();
+        assert!(emu.core(0).is_wfi_waiting());
         emu.bus.atomics.set_irq_pending(0, 0x1);
         // Drive the wake-check directly so the IRQ-pending mask
         // survives intact (step_pair_arm's take_irq_pending would

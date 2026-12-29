@@ -90,6 +90,16 @@ public release simply ships those current versions.
 
 ### Fixed
 
+- The SPI SD card requires a complete CMD32, CMD33, CMD38 sequence for
+  each erase. CMD13 reports a failed write. Folder-backed FAT32 partitions
+  fit within the capacity reported by CMD9.
+- The RP2350 runner counts boot time and clock changes toward `MS`. It
+  waits for interrupts when both cores sleep, rejects an empty `UNTIL`,
+  and limits the UART history to the text needed for matching.
+- The serial RP2350 model advances peripheral clocks during DMA waits.
+  `PAGEBREAK=0` allows sequential CS1 bursts across page boundaries.
+  Reads from an absent CS1 raise a bus fault.
+- Interrupts wake a core in WFI and leave a debugger halt intact.
 - **`rp2350-emu` sleep**: WFI ends with SysTick and PendSV as well, and with
   what only PRIMASK holds back; WFE with an interrupt. The time of a core
   that sleeps goes on.

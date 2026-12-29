@@ -106,6 +106,20 @@ fn cp10_enables_the_fpu() {
     assert!(cpu.pending_fault.is_some());
 }
 
+#[test]
+fn absent_cs1_never_reads_cs0() {
+    let (_, mut bus) = core_and_bus();
+    bus.attach_flash(4 << 20);
+    bus.program_flash(0x240, &0x1234_5678u32.to_le_bytes());
+    for addr in [0x1100_0240, 0x1500_0240, 0x1d00_0240] {
+        assert_eq!(bus.read32(addr, 0), 0);
+        assert!(bus.bus_fault(0));
+        assert_eq!(bus.bus_fault_addr(0), addr);
+        bus.clear_bus_fault(0);
+    }
+    assert_eq!(bus.read32(0x1000_0240, 0), 0x1234_5678);
+}
+
 /// How murr finds a PSRAM's size: it writes where a smaller chip has its
 /// start again.
 #[test]

@@ -5,8 +5,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use rp2350_emu::SdBlockStore;
+use rp2350_emu::peripherals::sdcard::{BLOCK as SECTOR, CSD_BLOCKS_PER_UNIT};
 
-const SECTOR: usize = 512;
 const PER_CLUSTER: usize = 8;
 const CLUSTER: usize = SECTOR * PER_CLUSTER;
 /// A volume with less is a FAT16 one to its reader.
@@ -249,7 +249,8 @@ pub fn volume(root: &[Entry]) -> Vec<u8> {
     let fat_sectors = ((clusters + 2) * 4).div_ceil(SECTOR);
     let sectors = RESERVED + 2 * fat_sectors + clusters * PER_CLUSTER;
 
-    let mut card = vec![0u8; (PARTITION + sectors) * SECTOR];
+    let capacity = (PARTITION + sectors).next_multiple_of(CSD_BLOCKS_PER_UNIT as usize);
+    let mut card = vec![0u8; capacity * SECTOR];
     let mut put = |at: usize, bytes: &[u8]| card[at..at + bytes.len()].copy_from_slice(bytes);
     // The partition table: one entry, FAT32 with LBA
     put(450, &[0x0C]);
@@ -332,6 +333,10 @@ mod tests {
         }]);
         let u32_at = |at: usize| u32::from_le_bytes(card[at..at + 4].try_into().unwrap()) as usize;
         let start = u32_at(454) * SECTOR;
+        let partition_end = start + u32_at(458) * SECTOR;
+        assert_eq!(card.len() % (1024 * SECTOR), 0);
+        assert!(partition_end <= card.len());
+        assert_eq!(u32_at(start + 32), u32_at(458));
         let fat = start + RESERVED * SECTOR;
         let data = fat + 2 * u32_at(start + 36) * SECTOR;
         let cluster = |c: usize| data + (c - 2) * CLUSTER;

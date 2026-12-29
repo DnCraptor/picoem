@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use keys::Keys;
 use outside::Outside;
-use rp2350_emu::{Config, Emulator, EmulatorBuilder};
+use rp2350_emu::{Config, CortexM33, Emulator, EmulatorBuilder};
 use script::Script;
 
 const MB: usize = 1 << 20;
@@ -22,8 +22,8 @@ const MB: usize = 1 << 20;
 /// The chip's own boot ROM; its license is in NOTICE.
 const BOOTROM: &[u8] = include_bytes!("../../../roms/rp2350/bootrom-combined.bin");
 
-/// How often the console is looked at, in cycles.
-const SLICE: u64 = 100_000;
+/// Drain video and audio in batches to limit capture allocations.
+const COLLECT_CYCLES: u64 = 100_000;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -109,6 +109,104 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     Ok(emu)
 }
 
+fn consume_until(tail: &mut Vec<u8>, text: &[u8]) -> bool {
+    if let Some(at) = tail.windows(text.len()).position(|w| w == text) {
+        tail.drain(..at + text.len());
+        return true;
+    }
+    let discard = tail.len().saturating_sub(text.len() - 1);
+    tail.drain(..discard);
+    false
+}
+
+fn run_console(
+    emu: &mut Emulator,
+    keys: &Keys,
+    outside: &mut Outside,
+    mut script: Option<&mut Script>,
+    out: &mut impl Write,
+) -> Result<(bool, f64), String> {
+    let mut tail = Vec::new();
+    let mut input = keys.input.clone();
+    let mut found = keys.until.is_none();
+    let mut collected = emu.cycles();
+    let quantum = emu.step_quantum;
+    let mut hz = emu.sys_clk_hz();
+    let mut remaining = keys.ms as f64 * f64::from(hz) / 1000.0;
+    let mut now_ns = 0;
+    loop {
+        let heard = emu.uart_take_heard(0);
+        if !heard.is_empty() {
+            out.write_all(&heard)
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())?;
+            if let Some(text) = &keys.until {
+                tail.extend_from_slice(&heard);
+                found = consume_until(&mut tail, text);
+            }
+        }
+        if let Some(script) = &mut script {
+            if let Err(e) = script.go(now_ns, emu, outside, &heard, &mut input) {
+                eprintln!("\nrp2350-run: {e}");
+                found = false;
+                break;
+            }
+            if script.line().is_none() && keys.until.is_none() {
+                break;
+            }
+        }
+        if (keys.until.is_some() && found) || remaining < 1.0 {
+            break;
+        }
+        if (0..2).all(|i| emu.core(i).is_halted() && !emu.core(i).is_wfi_waiting()) {
+            eprintln!("\nrp2350-run: both cores are halted");
+            break;
+        }
+        if !input.is_empty() {
+            let taken = input
+                .iter()
+                .take_while(|&&b| emu.uart_receive(0, b))
+                .count();
+            input.drain(..taken);
+        }
+        emu.step_quantum = quantum.min(remaining as u32);
+        let before = emu.cycles();
+        let advanced = emu.step().map_err(|e| format!("{e:?}"))? - before;
+        // The peripheral clocks use the frequency at the end of each quantum.
+        let current_hz = emu.sys_clk_hz();
+        if current_hz != hz {
+            if current_hz == 0 {
+                return Err("clk_sys stopped".into());
+            }
+            remaining *= f64::from(current_hz) / f64::from(hz);
+            hz = current_hz;
+        }
+        remaining -= advanced as f64;
+        if remaining < 0.0 {
+            break;
+        }
+        now_ns = (keys.ms as f64 * 1e6 - remaining * 1e9 / f64::from(hz)).round() as u64;
+        outside.step(emu, now_ns);
+        if emu.cycles() - collected >= COLLECT_CYCLES {
+            outside.collect(emu);
+            collected = emu.cycles();
+        }
+    }
+    emu.step_quantum = quantum;
+    outside.collect(emu);
+    Ok((found, keys.ms as f64 - remaining * 1000.0 / f64::from(hz)))
+}
+
+fn core_status(core: &CortexM33) -> &'static str {
+    if core.is_wfi_waiting() {
+        " (WFI)"
+    } else if core.is_halted() {
+        " (halted)"
+    } else {
+        ""
+    }
+}
+
 fn run(keys: &Keys) -> Result<bool, String> {
     let mut script = match &keys.script {
         Some(path) => {
@@ -119,71 +217,22 @@ fn run(keys: &Keys) -> Result<bool, String> {
     };
     let mut emu = board(keys)?;
     let mut outside = Outside::new(keys, &mut emu);
-    let mut out = std::io::stdout();
-    let mut said: Vec<u8> = Vec::new();
-    let mut input = keys.input.clone();
     let started = std::time::Instant::now();
-    let mut us = 0.0;
-    let mut found = keys.until.is_none();
-    let mut good = true;
-    while us < keys.ms as f64 * 1000.0 {
-        let us_per_cycle = 1e6 / emu.sys_clk_hz() as f64;
-        let begun = emu.cycles();
-        while emu.cycles() - begun < SLICE {
-            emu.step().map_err(|e| format!("{e:?}"))?;
-            let now = us + (emu.cycles() - begun) as f64 * us_per_cycle;
-            outside.step(&mut emu, (now * 1000.0) as u64);
-        }
-        us += (emu.cycles() - begun) as f64 * us_per_cycle;
-        outside.collect(&mut emu);
-        let heard = emu.uart_take_heard(0);
-        out.write_all(&heard)
-            .and_then(|_| out.flush())
-            .map_err(|e| e.to_string())?;
-        said.extend(heard);
-        if let Some(text) = &keys.until
-            && said.windows(text.len()).any(|w| w == text)
-        {
-            found = true;
-            break;
-        }
-        if let Some(script) = &mut script {
-            let now = (us * 1000.0) as u64;
-            if let Err(e) = script.go(now, &mut emu, &mut outside, &said, &mut input) {
-                eprintln!("\nrp2350-run: {e}");
-                good = false;
-                break;
-            }
-            if script.line().is_none() && keys.until.is_none() {
-                break;
-            }
-        }
-        let taken = input
-            .iter()
-            .take_while(|&&b| emu.uart_receive(0, b))
-            .count();
-        input.drain(..taken);
-        if emu.core(0).is_halted() && emu.core(1).is_halted() {
-            eprintln!("\nrp2350-run: both cores are halted");
-            break;
-        }
-    }
+    let (mut good, elapsed_ms) = run_console(
+        &mut emu,
+        keys,
+        &mut outside,
+        script.as_mut(),
+        &mut std::io::stdout().lock(),
+    )?;
     eprintln!(
         "\nrp2350-run: {:.0} ms of the chip's time in {:.1} s; core 0 at {:08x}{}, core 1 at {:08x}{}",
-        us / 1000.0,
+        elapsed_ms,
         started.elapsed().as_secs_f64(),
         emu.core(0).regs.pc(),
-        if emu.core(0).is_halted() {
-            " (halted)"
-        } else {
-            ""
-        },
+        core_status(emu.core(0)),
         emu.core(1).regs.pc(),
-        if emu.core(1).is_halted() {
-            " (halted)"
-        } else {
-            ""
-        },
+        core_status(emu.core(1)),
     );
     if good && let Some(line) = script.as_ref().and_then(Script::line) {
         eprintln!("rp2350-run: the script got to its line {line}");
@@ -207,5 +256,48 @@ fn run(keys: &Keys) -> Result<bool, String> {
             .collect();
         std::fs::write(path, sram).map_err(|e| format!("{path}: {e}"))?;
     }
-    Ok(found && good)
+    Ok(good)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_across_reads_with_bounded_history() {
+        let mut tail = Vec::new();
+        tail.extend_from_slice(b"noise ab");
+        assert!(!consume_until(&mut tail, b"abc"));
+        assert_eq!(tail, b"ab");
+        tail.extend_from_slice(b"c!");
+        assert!(consume_until(&mut tail, b"abc"));
+        assert_eq!(tail, b"!");
+    }
+
+    #[test]
+    fn clock_change_and_wfi_preserve_the_deadline() {
+        let keys = Keys::parse(&["firmware.bin".into(), "MS=1".into()]).unwrap();
+        let mut emu = Emulator::new(Config::default());
+        const CODE: u32 = 0x2000_0000;
+        const CLK_REF_CTRL: u32 = 0x4001_0030;
+        const CLK_SYS_DIV: u32 = 0x4001_0040;
+        emu.bus.write32(CLK_REF_CTRL, 2, 0); // 12 MHz crystal
+        emu.bus.write16(CODE, 0x6001, 0); // str r1, [r0]
+        emu.bus.write16(CODE + 2, 0xbf30, 0); // wfi
+        for i in 0..2 {
+            let core = emu.core_mut(i);
+            core.regs.set_pc(CODE);
+            core.set_reg(0, CLK_SYS_DIV);
+            core.set_reg(1, 12 << 16);
+            core.wake();
+        }
+        let mut outside = Outside::new(&keys, &mut emu);
+        let (found, ms) =
+            run_console(&mut emu, &keys, &mut outside, None, &mut std::io::sink()).unwrap();
+        assert!(found);
+        assert!(emu.core(0).is_wfi_waiting() && emu.core(1).is_wfi_waiting());
+        assert_eq!(emu.sys_clk_hz(), 1_000_000);
+        assert_eq!(emu.clock.cycles, 1000);
+        assert_eq!(ms, 1.0);
+    }
 }

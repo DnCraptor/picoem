@@ -872,20 +872,11 @@ impl Emulator {
         }
 
         self.clock.advance(self.step_quantum as u64);
-        // S4: peripherals tick the full quantum, not `consumed` (bytes
-        // the cores actually executed). V5 §5.5 prescribes an
-        // unconditional per-cycle tick; batching by `step_quantum`
-        // preserves the contract while saving dispatch cost. A sleeping
-        // core's `cycles` go on with `clock.cycles`
-        // (`CortexM33::sleep_until`), so the drift never exceeds
-        // `step_quantum` cycles — a
-        // tolerance the HLD accepts (see V5 §5.5). rp2040_emu's tick loop
-        // uses `consumed` instead; rp2350_emu explicitly diverges because
-        // the ARMv8-M dual-core contention model is disabled here
-        // (CLAUDE.md "Bank contention model").
         self.tick_peripherals(self.step_quantum);
-        // DMA transfers wait on CS1 while the cores keep running.
-        self.clock.advance(self.bus.take_dma_wait_cycles());
+        let waits = self.bus.take_dma_wait_cycles();
+        if waits != 0 {
+            self.advance_dma_waits(waits);
+        }
         // RISC-V has no SysTick — the SysTick block lives on the M33 PPB.
         if self.cores.is_arm() {
             self.tick_systick();
@@ -1180,9 +1171,29 @@ impl Emulator {
         self.pending_panic_inject = Some(which);
     }
 
-    /// Advance peripherals by `cycles` virtual cycles. Called once at the
-    /// end of each quantum.
     fn tick_peripherals(&mut self, cycles: u32) {
+        self.tick_pio(cycles);
+        self.bus.tick_peripherals(cycles);
+    }
+
+    // CS1 stalls the DMA transfer. Other clocks run, but these cycles cannot issue more transfers.
+    fn advance_dma_waits(&mut self, mut waits: u64) {
+        self.clock.advance(waits);
+        while waits != 0 {
+            let cycles = waits.min(u32::MAX as u64) as u32;
+            self.tick_pio(cycles);
+            self.bus.tick_devices(cycles);
+            self.bus.dma.advance_timers(cycles);
+            waits -= u64::from(cycles);
+        }
+        if let Cores::Arm(cores) = &mut self.cores {
+            for core in cores {
+                core.sleep_until(self.clock.cycles);
+            }
+        }
+    }
+
+    fn tick_pio(&mut self, cycles: u32) {
         let gpio_pins = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
             | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
         let resets = self.bus.resets_state;
@@ -1198,14 +1209,6 @@ impl Emulator {
         }
         self.route_pio_irqs();
         self.update_gpio();
-        // Bus peripherals (TICKS + TIMER0/1 + RISC-V MTIME).
-        // HLD V5 §5.3 / §5.5: tick runs every quantum unconditionally,
-        // no fast-path gate in V5. MTIME ticks are drained from
-        // `TICKS.RISCV` inside `Bus::tick_peripherals` per residual A.2.1
-        // (HLD `2026.04.17 - HLD - Residual A.2.1 MTIME WATCHDOG_TICK Fix.md`).
-        // Drains alarm-match IRQs into both cores' NVIC pending masks
-        // via `assert_irq_shared`.
-        self.bus.tick_peripherals(cycles);
     }
 
     /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
@@ -1275,9 +1278,7 @@ impl Emulator {
                             self.bus.atomics.clear_wfe_waiting(i);
                         }
                     }
-                    if self.bus.atomics.is_halted(i) && arm[i].wfi_ends_with_irqs() {
-                        self.bus.atomics.clear_halted(i);
-                    }
+                    arm[i].check_wfi_wakeup();
                 }
             }
             Cores::RiscV(cs) => {
@@ -2458,23 +2459,15 @@ mod stage5_lib_residue {
         assert!(!emu.bus.atomics.is_wfe_waiting(0));
     }
 
-    /// Drives the true branch of `if self.bus.atomics.is_halted(i)`
-    /// (line 1153) AND the inner `if pending != 0 && ...any_pending_enabled`
-    /// (line 1155). The branch is visited any time `is_halted` is true at
-    /// the wake-check point; the post-condition is best-effort.
     #[test]
-    fn wake_checks_arm_visits_halted_branch() {
+    fn pending_irq_does_not_resume_a_debugger_halt() {
         let mut emu = Emulator::new(Config::default());
-        // Enable IRQ line 0 on core 0's PPB.
         emu.mmio_write32(0xE000_E100, 0x1);
-        // Halt core 0 (WFI-style park).
-        emu.bus.atomics.set_halted(0);
-        // Set IRQ-pending bit 0 on core 0.
+        emu.core_mut(0).halt();
         emu.bus.atomics.set_irq_pending(0, 0x1);
-        let _ = emu.step().unwrap();
-        // wake_checks evaluated the predicate. Whether it cleared the
-        // halt flag depends on PPB enable plumbing details we don't want
-        // to over-assert here; line coverage of 1153/1155 is the goal.
+        emu.wake_checks();
+        assert!(emu.core(0).is_halted());
+        assert!(!emu.core(0).is_wfi_waiting());
     }
 
     // ------------------- wake_checks: RiscV WFI (line 1168) -------------------

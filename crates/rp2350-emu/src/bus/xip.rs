@@ -744,5 +744,11 @@ mod tests {
             transfer(&mut bus, 0x1500_0000, 0x1500_0200),
             u64::from(WORDS * (103 + 73))
         );
+        bus.set_xip_timing(XipTimingConfig::from_qmi_timing(0x6381_970B, 0x407E_8604));
+        assert_eq!(
+            transfer(&mut bus, SOURCE, 0x1500_0380),
+            u64::from(73 + (WORDS - 1) * DATA),
+            "PAGEBREAK=0 continues across the 1 KiB boundary"
+        );
     }
 }

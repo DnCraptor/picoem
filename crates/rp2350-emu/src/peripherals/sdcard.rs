@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use super::spi::SpiDevice;
 
 pub const BLOCK: usize = 512;
+/// CSD v2 encodes capacity in units of 512 KiB.
+pub const CSD_BLOCKS_PER_UNIT: u32 = 1024;
 
 /// What the card keeps its blocks in.
 pub trait BlockStore: Send {
@@ -38,9 +40,12 @@ impl BlockStore for Vec<u8> {
 
 // R1
 const IDLE: u8 = 1 << 0;
+const ERASE_RESET: u8 = 1 << 1;
 const ILLEGAL_COMMAND: u8 = 1 << 2;
 const CRC_ERROR: u8 = 1 << 3;
+const ERASE_SEQ_ERROR: u8 = 1 << 4;
 const ADDRESS_ERROR: u8 = 1 << 5;
+const R2_ERROR: u8 = 1 << 2;
 
 // Tokens
 const START_BLOCK: u8 = 0xFE;
@@ -69,6 +74,14 @@ enum State {
     },
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Erase {
+    #[default]
+    Idle,
+    Start(u32),
+    Range(u32, u32),
+}
+
 pub struct SdCard {
     store: Box<dyn BlockStore>,
     /// Left the idle state by ACMD41.
@@ -82,7 +95,8 @@ pub struct SdCard {
     data: Vec<u8>,
     receiving: bool,
     out: VecDeque<u8>,
-    erase: (u32, u32),
+    erase: Erase,
+    status2: u8,
 }
 
 fn crc16(data: &[u8]) -> u16 {
@@ -120,7 +134,8 @@ impl SdCard {
             data: Vec::with_capacity(BLOCK + 2),
             receiving: false,
             out: VecDeque::with_capacity(BLOCK + 8),
-            erase: (0, 0),
+            erase: Erase::Idle,
+            status2: 0,
         }
     }
 
@@ -143,7 +158,7 @@ impl SdCard {
 
     /// CSD version 2.0: a card with block addresses, 25 or 50 MHz.
     fn csd(&self) -> [u8; 16] {
-        let size = (self.store.blocks() / 1024).max(1) - 1;
+        let size = (self.store.blocks() / CSD_BLOCKS_PER_UNIT).max(1) - 1;
         let mut csd = [
             0x40,
             0x0E,
@@ -198,32 +213,38 @@ impl SdCard {
         self.command.clear();
         let (index, arg) = (c[0] & 0x3F, u32::from_be_bytes([c[1], c[2], c[3], c[4]]));
         let app = std::mem::take(&mut self.app);
-        let idle = if self.ready { 0 } else { IDLE };
+        let mut r1 = if self.ready { 0 } else { IDLE };
+        // SEND_STATUS is the only command allowed to interrupt an erase sequence.
+        if self.erase != Erase::Idle && !matches!(index, 13 | 32 | 33 | 38) {
+            self.erase = Erase::Idle;
+            r1 |= ERASE_RESET;
+        }
         // A byte of N_CR before the response
         self.out.push_back(0xFF);
 
         // Only these two have their CRC checked in SPI mode by default
         if matches!(index, 0 | 8) && c[5] != crc7(&c[..5]) {
-            return self.out.push_back(idle | CRC_ERROR);
+            return self.out.push_back(r1 | CRC_ERROR);
         }
         let in_range = arg < self.store.blocks();
         match (index, app) {
             (0, _) => {
                 self.ready = false;
                 self.high_speed = false;
+                self.status2 = 0;
                 self.out.push_back(IDLE);
             }
-            (8, _) => self.out.extend([idle, 0, 0, c[3] & 0x0F, c[4]]),
+            (8, _) => self.out.extend([r1, 0, 0, c[3] & 0x0F, c[4]]),
             (55, _) => {
                 self.app = true;
-                self.out.push_back(idle);
+                self.out.push_back(r1);
             }
             (41, true) => {
                 self.ready = true;
                 self.out.push_back(0);
             }
             (58, _) => {
-                self.out.push_back(idle);
+                self.out.push_back(r1);
                 let up = if self.ready {
                     OCR_POWERED_UP | OCR_CCS
                 } else {
@@ -231,21 +252,21 @@ impl SdCard {
                 };
                 self.out.extend((OCR | up).to_be_bytes());
             }
-            (59, _) => self.out.push_back(idle),
+            (59, _) => self.out.push_back(r1),
             _ if !self.ready => self.out.push_back(IDLE | ILLEGAL_COMMAND),
 
             (6, false) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 let status = self.switch(arg);
                 self.data_block(&status);
             }
             (9, _) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 let csd = self.csd();
                 self.data_block(&csd);
             }
             (10, _) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 let cid = self.cid();
                 self.data_block(&cid);
             }
@@ -253,46 +274,55 @@ impl SdCard {
             (12, _) => {
                 self.state = State::Command;
                 self.out.clear();
-                self.out.extend([0xFF, 0xFF, 0, 0]);
+                self.out.extend([0xFF, 0xFF, r1, 0]);
             }
-            (13, false) => self.out.extend([0, 0]),
+            (13, false) => self.out.extend([r1, std::mem::take(&mut self.status2)]),
             (13, true) => {
                 self.out.extend([0, 0]);
                 self.data_block(&[0; 64]);
             }
-            (16, _) | (23, _) => self.out.push_back(0),
-            (17 | 18 | 24 | 25 | 32 | 33, _) if !in_range => self.out.push_back(ADDRESS_ERROR),
+            (16, _) | (23, _) => self.out.push_back(r1),
+            (17 | 18 | 24 | 25 | 32 | 33, _) if !in_range => {
+                self.erase = Erase::Idle;
+                self.out.push_back(r1 | ADDRESS_ERROR);
+            }
             (17, _) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 self.send_block(arg);
             }
             (18, _) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 self.state = State::Reading(arg);
             }
             (24 | 25, _) => {
-                self.out.push_back(0);
+                self.out.push_back(r1);
                 self.state = State::Writing {
                     block: arg,
                     multiple: index == 25,
                 };
             }
-            (32, _) => {
-                self.erase.0 = arg;
-                self.out.push_back(0);
-            }
-            (33, _) => {
-                self.erase.1 = arg;
-                self.out.push_back(0);
-            }
-            (38, _) => {
-                for block in self.erase.0..=self.erase.1 {
-                    self.store.write(block, &[0; BLOCK]);
+            (32 | 33 | 38, false) => self.erase_command(index, arg),
+            _ => self.out.push_back(r1 | ILLEGAL_COMMAND),
+        }
+    }
+
+    fn erase_command(&mut self, index: u8, arg: u32) {
+        match (index, std::mem::take(&mut self.erase)) {
+            (32, Erase::Idle) => self.erase = Erase::Start(arg),
+            (33, Erase::Start(first)) if first <= arg => self.erase = Erase::Range(first, arg),
+            (38, Erase::Range(first, last)) => {
+                for block in first..=last {
+                    if !self.store.write(block, &[0; BLOCK]) {
+                        self.status2 |= R2_ERROR;
+                        break;
+                    }
                 }
                 self.out.extend([0, 0]);
+                return;
             }
-            _ => self.out.push_back(ILLEGAL_COMMAND),
+            _ => return self.out.push_back(ERASE_SEQ_ERROR),
         }
+        self.out.push_back(0);
     }
 
     /// A byte of the data that is written to the card.
@@ -317,6 +347,9 @@ impl SdCard {
         let data: [u8; BLOCK] = self.data[..BLOCK].try_into().expect("a block");
         self.data.clear();
         let written = block < self.store.blocks() && self.store.write(block, &data);
+        if !written {
+            self.status2 |= R2_ERROR;
+        }
         self.out
             .extend([if written { ACCEPTED } else { WRITE_ERROR }, 0]);
         self.state = if multiple {
@@ -477,6 +510,78 @@ mod tests {
         for (block, value) in [(5, 0x51), (9, 0xAB), (10, 0xCD), (11, 11)] {
             assert_eq!(h.command(17, block), 0);
             assert_eq!(h.block(BLOCK)[0], value);
+        }
+    }
+
+    #[test]
+    fn erase_requires_a_fresh_ordered_range() {
+        let mut h = Host::started();
+        assert_eq!(h.command(38, 0), 0x10);
+        assert_eq!(h.command(17, 0), 0);
+        assert_eq!(h.block(BLOCK)[..3], [0, 1, 2]);
+        assert_eq!(h.command(33, 5), ERASE_SEQ_ERROR);
+        assert_eq!(h.command(32, 5), 0);
+        assert_eq!(h.command(33, 4), ERASE_SEQ_ERROR);
+        assert_eq!(h.command(38, 0), ERASE_SEQ_ERROR);
+        assert_eq!(h.command(32, 3), 0);
+        assert_eq!(h.command(33, 4096), ADDRESS_ERROR);
+        assert_eq!(h.command(38, 0), ERASE_SEQ_ERROR);
+
+        assert_eq!(h.command(32, 3), 0);
+        assert_eq!(h.command(13, 0), 0);
+        assert_eq!(h.bytes(1), [0]);
+        assert_eq!(h.command(33, 4), 0);
+        assert_eq!(h.command(38, 0), 0);
+        assert_eq!(h.bytes(2), [0, 0xff]);
+        assert_eq!(h.command(38, 0), ERASE_SEQ_ERROR);
+        for block in 2..=5 {
+            assert_eq!(h.command(17, block), 0);
+            let data = h.block(BLOCK);
+            assert_eq!(data.iter().all(|&b| b == 0), (3..=4).contains(&block));
+        }
+    }
+
+    #[test]
+    fn reset_and_unrelated_commands_cancel_erase() {
+        let mut h = Host::started();
+        for command in [0, 16] {
+            assert_eq!(h.command(32, 0), 0);
+            assert_eq!(h.command(33, 4), 0);
+            if command == 0 {
+                assert_eq!(h.command(0, 0), IDLE);
+                assert_eq!(h.command(55, 0), IDLE);
+                assert_eq!(h.command(41, 1 << 30), 0);
+            } else {
+                assert_eq!(h.command(16, BLOCK as u32), ERASE_RESET);
+            }
+            assert_eq!(h.command(38, 0), ERASE_SEQ_ERROR);
+        }
+    }
+
+    #[test]
+    fn erase_reports_a_store_failure_once_and_stops_writing() {
+        struct ReadOnly;
+        impl BlockStore for ReadOnly {
+            fn blocks(&self) -> u32 {
+                1024
+            }
+            fn read(&mut self, _: u32, _: &mut [u8; BLOCK]) -> bool {
+                false
+            }
+            fn write(&mut self, block: u32, _: &[u8; BLOCK]) -> bool {
+                assert_eq!(block, 5);
+                false
+            }
+        }
+        let mut h = Host::started();
+        h.0.store = Box::new(ReadOnly);
+        assert_eq!(h.command(32, 5), 0);
+        assert_eq!(h.command(33, 7), 0);
+        assert_eq!(h.command(38, 0), 0);
+        h.bytes(1);
+        for status in [0x04, 0] {
+            assert_eq!(h.command(13, 0), 0);
+            assert_eq!(h.bytes(1), [status]);
         }
     }
 

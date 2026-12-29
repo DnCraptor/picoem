@@ -1180,15 +1180,7 @@ impl Bus {
         (self.resets_state & (1u32 << bit)) != 0
     }
 
-    /// Advance every stateful peripheral by `sys_clks` system-clock
-    /// cycles, then route any latched IRQs into the NVIC pending masks.
-    /// Called at quantum end from [`crate::Emulator::step`] per HLD
-    /// V5 §5.3 / §5.5.
-    ///
-    /// V5 does NOT gate this call — the prompt is explicit: "tick
-    /// every cycle, unconditionally. A follow-up HLD will add a gate
-    /// if `paced_bench_rp2350` regression exceeds the §9.8 threshold."
-    pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
+    pub(crate) fn tick_devices(&mut self, sys_clks: u32) {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
@@ -1268,32 +1260,19 @@ impl Bus {
         }
         self.raise_irqs_u64(ext_irqs);
 
-        // DMA ticks after peripherals produce DREQ (HLD V5 §5.6).
-        // Loop once per advanced sysclk so DMA throughput tracks the
-        // step quantum (HLD 2026.05.06 §3 — "DMA pacing within step
-        // quantum"); pre-fix DMA was ticked exactly once regardless of
-        // sys_clks, capping throughput at 1/quantum.
-        //
-        // Stage 4 fast path (HLD 2026.05.06 §4.5): hoist the
-        // busy/timer-programmed check out of the per-cycle loop.
-        // `tick_dma` is a hot wrapper (`mem::take` + restore of `Dma`,
-        // timer accumulator advance, `route_irqs`); paying that
-        // sys_clks times is the dominant cost when no channel is
-        // armed and no timer is paced. `Dma::needs_tick()` returns
-        // `true` if any channel is BUSY or any timer's `X != 0 && Y
-        // != 0` — the latter must keep ticking so a future channel
-        // arming with that timer pace observes a running accumulator.
         let wraps = self.pwm.take_wraps();
         if !self.is_held_in_reset_bit(RESET_DMA) {
             self.dma.pwm_wrapped(&wraps);
+        }
+    }
+
+    pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
+        self.tick_devices(sys_clks);
+        if !self.is_held_in_reset_bit(RESET_DMA) {
             if self.dma.needs_tick() {
                 self.tick_dma_n(sys_clks);
             }
-            // HLD §4.5 follow-up: IRQ routing must run every quantum
-            // regardless of whether channels/timers needed advancement.
-            // INTFn (force-IRQ) and "INTR latched, then INTE enabled
-            // later" require route_irqs to fire even when the work
-            // loop is skipped. Cheap: 4 bitwise ANDs + atomic stores.
+            // Forced and previously latched IRQs can fire even with no active channels.
             self.dma.route_irqs(&self.atomics);
         }
 
@@ -1624,19 +1603,17 @@ impl Bus {
         } else {
             self.xip_cache.access_read(offset, true, cached)
         };
-        if !self.dma_active {
+        if !self.dma_active || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
             }
             return command;
         }
-        if cached {
-            return command;
-        }
         let timing = self.xip_cache.timing;
-        let page = timing.cs1_pagebreak_bytes.max(1);
+        let page = timing.cs1_pagebreak_bytes;
         let run = self.dma_cs1_run.replace((offset + width, is_write));
-        let sequential = run == Some((offset, is_write)) && offset / page == (offset - 1) / page;
+        let sequential =
+            run == Some((offset, is_write)) && (page == 0 || !offset.is_multiple_of(page));
         if sequential {
             width * timing.cs1_uncached_dma_seq_cycles_per_byte
         } else {
@@ -1652,7 +1629,7 @@ impl Bus {
                 self.atomics.set_bus_fault(core as usize, addr);
                 return None;
             };
-            if is_cs1 && !self.psram.is_empty() {
+            if is_cs1 {
                 let p = self.psram_at(off);
                 let w = width as usize;
                 if p + w > self.psram.len() {
@@ -1666,16 +1643,14 @@ impl Bus {
                 buf[..w].copy_from_slice(&self.psram[p..p + w]);
                 return Some(u32::from_le_bytes(buf));
             }
-            if !is_cs1 {
-                if !self.flash_loaded {
-                    self.atomics.set_bus_fault(core as usize, addr);
-                    return None;
-                }
-                let wait = self.xip_cache.access_read(off, false, cached);
-                self.last_access_cycles += wait;
-                self.extra_wait_states += wait;
-                return Some(self.read_flash_width(off, width));
+            if !self.flash_loaded {
+                self.atomics.set_bus_fault(core as usize, addr);
+                return None;
             }
+            let wait = self.xip_cache.access_read(off, false, cached);
+            self.last_access_cycles += wait;
+            self.extra_wait_states += wait;
+            return Some(self.read_flash_width(off, width));
         }
         if !self.flash_loaded {
             self.atomics.set_bus_fault(core as usize, addr);

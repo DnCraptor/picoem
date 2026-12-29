@@ -753,6 +753,11 @@ impl CortexM33 {
         self.atomics.is_halted(self.core_id as usize)
     }
 
+    /// WFI shares the halted flag with a debugger stop, but an interrupt can wake it.
+    pub fn is_wfi_waiting(&self) -> bool {
+        self.in_wfi && self.is_halted()
+    }
+
     /// Returns `true` if the core is sleeping on WFE.
     pub fn is_wfe_waiting(&self) -> bool {
         self.atomics.is_wfe_waiting(self.core_id as usize)
@@ -783,12 +788,16 @@ impl CortexM33 {
 
     /// [`Self::wfi_ends`], with what the peripherals have raised since the
     /// last instruction; the next one takes it from there.
-    pub(crate) fn wfi_ends_with_irqs(&mut self) -> bool {
+    fn wfi_ends_with_irqs(&mut self) -> bool {
         self.ppb
             .merge_irq_pending(self.atomics.irq_pending_load(self.core_id as usize));
-        let ends = self.wfi_ends();
-        self.in_wfi &= !ends;
-        ends
+        self.wfi_ends()
+    }
+
+    pub(crate) fn check_wfi_wakeup(&mut self) {
+        if self.is_wfi_waiting() && self.wfi_ends_with_irqs() {
+            self.wake();
+        }
     }
 
     /// Lets the time go by up to `target` for a core that sleeps: its SysTick
@@ -799,7 +808,7 @@ impl CortexM33 {
         let core = self.core_id as usize;
         if self.atomics.is_wfe_waiting(core) {
             self.counters.wfe_cycles += slept;
-        } else if self.in_wfi && self.atomics.is_halted(core) {
+        } else if self.is_wfi_waiting() {
             self.counters.wfi_cycles += slept;
         } else {
             return;

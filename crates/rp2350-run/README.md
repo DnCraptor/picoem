@@ -36,8 +36,8 @@ The run:
 
 | Key | |
 |---|---|
-| `MS=1000` | how much of the chip's time, 1000 ms if not given |
-| `UNTIL=TEXT` | the end comes with this text on the console; without it in `MS` the exit code is 1 |
+| `MS=1000` | simulated time limit in milliseconds, including the boot ROM and time in WFI |
+| `UNTIL=TEXT` | stop when UART0 sends this nonempty text. Exit with code 1 if the deadline expires first |
 | `INPUT=TEXT` | typed on the console, `\r` and `\n` as in C |
 | `SCRIPT=FILE` | what the user does, see below. Without `UNTIL` the run ends with the script; if `MS` is over before, the exit code is 1 |
 | `PICTURE=FILE` | at the end, the screen as a PNG |
@@ -48,6 +48,10 @@ The run:
 What the UART says goes to the standard output, all else to the standard
 error. `RUST_LOG=warn` shows what the emulator does not model and the
 firmware touches. The exit code is 2 if the run could not start.
+
+The runner checks UART0 at the end of each emulator step. It counts the
+cycles that elapsed at the current system clock rate. A step that ends
+after the deadline cannot satisfy `UNTIL`.
 
 ## A test
 

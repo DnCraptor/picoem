@@ -161,6 +161,7 @@ impl Keys {
                 "PICTURE" => keys.picture = Some(value.into()),
                 "RECORD" => keys.record = Some(value.into()),
                 "MS" => keys.ms = number(key, value)?,
+                "UNTIL" if value.is_empty() => return Err("UNTIL needs nonempty text".into()),
                 "UNTIL" => keys.until = Some(text(value)),
                 "INPUT" => keys.input = text(value),
                 "DUMP" => keys.dump = Some(value.into()),
@@ -221,5 +222,6 @@ mod tests {
         assert!(parse(&["a.uf2", "KEYBOARD=yes"]).is_err());
         assert!(parse(&["a.uf2", "PICTURE=p.png"]).is_err());
         assert!(parse(&["a.uf2", "SOUND=0", "RECORD=s.wav"]).is_err());
+        assert!(parse(&["a.uf2", "UNTIL="]).is_err());
     }
 }
