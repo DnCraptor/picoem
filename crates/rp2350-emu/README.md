@@ -53,12 +53,21 @@ The Raspberry Pi RP2350 bootrom is published by Raspberry Pi at
 - **Dual Cortex-M33 cores** (ARMv8-M Mainline). All Thumb-16 and the
   modelled Thumb-32 subset, IT blocks, exception entry/return, lazy FP
   context save, NVIC, MPU seams.
-- **VFPv5 single-precision FPU** with lazy FP context save (FPCCR/FPCAR).
+- **VFPv5 single-precision FPU** with lazy FP context save (FPCCR/FPCAR),
+  two-register `VMOV`, and doubleword `VLDR.64`/`VSTR.64`/`VLDM.64`/`VSTM.64`
+  transfers aliasing `D0..D15` onto `S0..S31`.
 - **Coprocessors** — GPIO/CP0 → SIO; DCP on CP4/CP5; RCP on CP7.
 - **AHB5 bus fabric** with cycle accounting and APB-bridge latency.
-- **520 KB SRAM** across 10 banks; 32 KB bootrom; XIP flash.
-- **Single-cycle IO** (SIO) — GPIO, spinlocks, FIFOs, interpolators.
-- **16-channel DMA** with `CTRL_TRIG` aliases, `RING_*`, `CHAIN_TO`,
+- **520 KB SRAM** across 10 banks, 32 KB bootrom, XIP flash, optional
+  QMI CS1 PSRAM (`attach_psram`), and a 16 KB 2-way XIP cache with
+  `XIP_CTRL` counters, maintenance (`0x1800_0000..0x1BFF_FFFF`), and
+  opt-in RP2350 A2 silicon-calibrated wait-state timing (`XipTimingConfig`).
+- **Single-cycle IO** (SIO) — GPIO, spinlocks, FIFOs, and `INTERP0`/`INTERP1`
+  (rotate-and-mask, `ADD_RAW`, `BLEND`, `CROSS_RESULT`, `FORCE_MSB`,
+  `PEEK_FULL`/`POP_FULL`).
+- **16-channel DMA** with all four control-block trigger aliases
+  (`CTRL_TRIG`, `AL1_TRANS_COUNT_TRIG`, `AL2_WRITE_ADDR_TRIG`,
+  `AL3_READ_ADDR_TRIG`), `DBG_TCR`, `RING_*`, `CHAIN_TO`, `IRQ_QUIET`,
   `CH_ABORT`, fixed-priority arbitration, and the full DREQ matrix.
 - **Two PIO blocks** (`PioBlock`) with state machines, FIFOs, dividers.
 - **Clocks** — ROSC / XOSC / PLL_SYS / PLL_USB / dividers, all
@@ -66,6 +75,32 @@ The Raspberry Pi RP2350 bootrom is published by Raspberry Pi at
 - **Peripherals** — TIMER0/1, TICKS, POWMAN, UART0/1, SPI0/1, I2C0/1,
   PWM, ADC, WATCHDOG, OTP, TRNG, SHA256, PSM, IO_BANK0, PADS_BANK0,
   CoreSight trace.
+
+## External PSRAM and XIP timing
+
+External QMI CS1 PSRAM (`0x1100_0000` cached, `0x1500_0000` uncached) and
+XIP wait-state accounting are opt-in and disabled by default, so existing
+single-cycle tests keep identical cycle counts.
+
+```rust,no_run
+use rp2350_emu::{EmulatorBuilder, XipTimingConfig};
+
+let mut emu = EmulatorBuilder::new().build()?;
+emu.attach_psram(8 * 1024 * 1024);
+
+// Derive wait states from CPU, flash, and PSRAM clocks (e.g. 504 / 100 / 126 MHz),
+// and optionally track runtime firmware writes to QMI M0_TIMING / M1_TIMING.
+let mut timing = XipTimingConfig::from_clocks(504_000_000, 100_000_000, 126_000_000);
+timing.auto_qmi_timing = true;
+emu.set_xip_timing(timing);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`XipTimingConfig::from_qmi_timing` decodes QMI `CLKDIV`, `RXDELAY`,
+`MIN_DESELECT`, `PAGEBREAK`, and `COOLDOWN` bursts. Its transfer-cycle
+constants were calibrated against DWT `CYCCNT` measurements on a physical
+RP2350 A2 board at 504 MHz (QSPI `0xEB` flash at `CLKDIV=11`, QPI
+`0xEB`/`0x38` PSRAM at `CLKDIV=4` and `CLKDIV=6`).
 
 ## Execution models
 

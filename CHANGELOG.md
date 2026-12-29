@@ -14,6 +14,49 @@ public release simply ships those current versions.
 
 ## [Unreleased]
 
+### Added
+
+- **`rp2350-emu` QMI CS1 PSRAM and opt-in XIP cache wait-state model**:
+  - Added `Bus::attach_psram` / `Emulator::attach_psram` for the QMI CS1
+    window (`0x1100_0000` cached, `0x1500_0000` uncached), CS0 uncached
+    reads (`0x1400_0000`), `XIP_CTRL` (`0x400C_8000`) `CTR_HIT`/`CTR_ACC`
+    counters, and `0x1800_0000..0x1BFF_FFFF` cache maintenance (clean and
+    invalidate by set/way or address).
+  - Modelled the 16 KiB 2-way set-associative XIP cache (1024 sets x 2
+    ways x 8-byte lines) with dirty CS1 write-back, live XIP fetch waits
+    on decoded-op cache hits, and QMI `COOLDOWN` sequential bursts across
+    `PAGEBREAK` boundaries.
+  - Added `XipTimingConfig` (disabled by default so single-cycle tests
+    keep identical cycle counts), `XipTimingConfig::from_qmi_timing`
+    (decoding `CLKDIV`, `RXDELAY`, `MIN_DESELECT`, `PAGEBREAK`, and
+    `COOLDOWN`), `XipTimingConfig::from_clocks(sys_clk_hz, flash_hz,
+    psram_hz)` for overclocked ratios, and optional `auto_qmi_timing`
+    recomputation on `M0_TIMING`/`M1_TIMING` writes.
+  - Calibrated QMI wait-state constants against physical RP2350 A2 DWT
+    `CYCCNT` measurements at 504 MHz (flash `CLKDIV=11` with `0xEB` QSPI,
+    QPI PSRAM `CLKDIV=4` at 126 MHz and `CLKDIV=6` at 84 MHz).
+
+### Fixed
+
+- **`rp2350-emu` SIO `INTERP0`/`INTERP1`** (RP2350 datasheet §3.1.9):
+  Fixed `PEEK_FULL`/`POP_FULL` (`BASE2 + lane0_sm + lane1_sm` and single
+  accumulator commit on `POP_FULL`), right-rotate before masking,
+  `ADD_RAW`, `INTERP0` `BLEND` gating, `CROSS_RESULT`, and `FORCE_MSB`.
+- **`rp2350-emu` Cortex-M33 FPU (CP10/CP11)**: Implemented two-register
+  `VMOV` (`ARM <-> S_m:S_{m+1}` and `D_m`) and doubleword `VLDR.64` /
+  `VSTR.64` / `VLDM.64` / `VSTM.64` memory transfers aliasing `D0..D15`
+  onto `S0..S31`, while keeping unsupported double-precision arithmetic
+  faulting with `UsageFault`.
+- **`rp2350-emu` DMA trigger aliases and transfer counts**: Decoded
+  trigger writes at the last word of each control-block alias
+  (`AL1_TRANS_COUNT_TRIG` at `0x1c`, `AL2_WRITE_ADDR_TRIG` at `0x2c`),
+  reloaded transfer counts on each accepted trigger and chain, exposed
+  the next programmed count in `DBG_TCR`, and honored zero-count
+  `IRQ_QUIET` chain termination.
+- **`picoem-common` & threaded build**: Wrapped `x86_64::__cpuid` in an
+  `unsafe` block for newer Rust toolchains and kept `--all-features`
+  (`threading`) compiling and passing tests.
+
 ## [2026-05-09] — fifth release
 
 Catch-up patch republication of the three library crates that were
