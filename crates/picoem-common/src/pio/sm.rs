@@ -102,6 +102,10 @@ pub struct StateMachine {
     pub cycles_stalled_at_pc_0x19: u64,
 }
 
+/// FDEBUG, SM 0: stalled on a full RX FIFO, stalled on an empty TX FIFO.
+const FDEBUG_RXSTALL: u32 = 1 << 0;
+const FDEBUG_TXSTALL: u32 = 1 << 24;
+
 /// Tracks what kind of stall we're in, so re-evaluation knows what to check.
 pub(crate) enum StallKind {
     None,
@@ -343,14 +347,29 @@ impl StateMachine {
             && self.check_stall(&mut { irq_flags }, gpio_in)
     }
 
-    /// `clocks` system clocks of a SM that rests.
-    pub(super) fn rest(&mut self, clocks: u32) {
-        let cycles = self.pass(clocks) as u64;
+    /// What this SM sets in FDEBUG in a PIO cycle that has left it as it is
+    /// now, for SM 0: TXSTALL while it waits for the TX FIFO, RXSTALL for the
+    /// RX FIFO.
+    #[inline]
+    pub(super) fn fifo_stall(&self) -> u32 {
+        match self.stall_kind {
+            StallKind::Pull if self.stalled => FDEBUG_TXSTALL,
+            StallKind::Push if self.stalled => FDEBUG_RXSTALL,
+            _ => 0,
+        }
+    }
+
+    /// `clocks` system clocks of a SM that rests. Returns the PIO cycles in
+    /// them.
+    pub(super) fn rest(&mut self, clocks: u32) -> u32 {
+        let passed = self.pass(clocks);
+        let cycles = passed as u64;
         self.stall_cycles = self.stall_cycles.wrapping_add(cycles as _);
         if self.pc == 0x19 {
             self.cycles_stalled_at_pc_0x19 =
                 self.cycles_stalled_at_pc_0x19.wrapping_add(cycles as _);
         }
+        passed
     }
 
     /// Returns true if this SM should execute a PIO cycle this system clock.

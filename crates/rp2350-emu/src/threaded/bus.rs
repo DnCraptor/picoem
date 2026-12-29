@@ -803,8 +803,8 @@ impl WorkerBus {
     /// SIO write32. Mirrors [`Self::sio_read32`]; on successful
     /// FIFO_WR push, wakes the peer's WFE via
     /// `atomics.event_flag[peer].store(true, Release)` — LLD V7 §6
-    /// (parity with `bus/mod.rs:2182-2186`; NO IRQ hook per §6 scope
-    /// note).
+    /// (parity with `bus/mod.rs:2182-2186`). The FIFO's interrupt is a
+    /// level that the peer's worker looks at once a quantum.
     fn sio_write32(&mut self, addr: u32, val: u32, core: u8) {
         let reg_offset = addr & 0xFFF;
         debug_assert!(
@@ -839,7 +839,7 @@ impl WorkerBus {
                 // FIFO_WR: push to peer core's RX queue.
                 let peer = 1 - (core as usize);
                 if self.shared.sio.fifo_push(core as usize, val) {
-                    // WFE wake hook (LLD V7 §6). No IRQ.
+                    // WFE wake hook (LLD V7 §6).
                     self.shared.atomics.set_event_flag(peer);
                 }
             }

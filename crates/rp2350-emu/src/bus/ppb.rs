@@ -721,6 +721,12 @@ impl Ppb {
         (pending & iser) != 0
     }
 
+    /// True while the handler of an external IRQ is active.
+    pub(crate) fn is_irq_active(&self, irq: u32) -> bool {
+        irq < crate::irq::IRQ_COUNT
+            && self.nvic_iabr[(irq / 32) as usize].load(Ordering::Relaxed) & (1 << (irq % 32)) != 0
+    }
+
     /// Set an external IRQ's active bit. Called by exception entry.
     pub(crate) fn set_irq_active(&mut self, irq: u32) {
         if irq < crate::irq::IRQ_COUNT {

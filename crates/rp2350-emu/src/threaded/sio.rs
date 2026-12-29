@@ -167,6 +167,11 @@ impl ThreadedSio {
         vld | rdy | wof | roe
     }
 
+    /// The level of `core`'s SIO_IRQ_FIFO line.
+    pub fn fifo_irq(&self, core: usize) -> bool {
+        self.fifo_st(core) & (FIFO_ST_VLD | FIFO_ST_WOF | FIFO_ST_ROE) != 0
+    }
+
     /// Clear sticky FIFO_ST bits (write-1-to-clear).
     ///
     /// Bits 0/1 (VLD/RDY) are read-only and silently ignored, matching
