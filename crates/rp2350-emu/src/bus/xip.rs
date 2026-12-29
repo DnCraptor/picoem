@@ -29,10 +29,16 @@ pub struct XipTimingConfig {
     /// When `true`, writes to QMI `M0_TIMING` (`0x00C`) or `M1_TIMING` (`0x020`)
     /// automatically recompute wait states via [`Self::from_qmi_timing`].
     pub auto_qmi_timing: bool,
-    /// Extra cycles for a CS0 flash 8-byte cache-line fill.
+    /// Extra cycles for a cold CS0 flash 8-byte cache-line fill.
     pub cs0_read_miss_cycles: u32,
-    /// Extra cycles for a CS1 PSRAM 8-byte cache-line fill.
+    /// Extra cycles for a sequential CS0 line fill while QMI COOLDOWN keeps CSn low.
+    /// Zero falls back to `cs0_read_miss_cycles`.
+    pub cs0_seq_read_miss_cycles: u32,
+    /// Extra cycles for a cold CS1 PSRAM 8-byte cache-line fill.
     pub cs1_read_miss_cycles: u32,
+    /// Extra cycles for a sequential CS1 line fill while QMI COOLDOWN keeps CSn low.
+    /// Zero falls back to `cs1_read_miss_cycles`.
+    pub cs1_seq_read_miss_cycles: u32,
     /// Extra cycles when evicting a dirty CS1 PSRAM cache line (write-back).
     pub cs1_writeback_cycles: u32,
     /// Extra cycles for an uncached CS0 flash read (`0x14..`).
@@ -41,34 +47,90 @@ pub struct XipTimingConfig {
     pub cs1_uncached_read_cycles: u32,
     /// Extra cycles for an uncached CS1 PSRAM write (`0x15..`).
     pub cs1_uncached_write_cycles: u32,
+    /// CS0 QMI PAGEBREAK boundary in bytes (0 = no page break; 256, 1024, or 4096).
+    pub cs0_pagebreak_bytes: u32,
+    /// CS1 QMI PAGEBREAK boundary in bytes (0 = no page break; 256, 1024, or 4096).
+    pub cs1_pagebreak_bytes: u32,
 }
 
 impl XipTimingConfig {
-    /// Derive baseline wait states from RP2350 QMI `M0_TIMING` and `M1_TIMING`
-    /// register values (`CLKDIV` in bits [7:0], where 0 encodes 256).
+    /// Decode RP2350 QMI `M0_TIMING` and `M1_TIMING` bitfields (§12.14.3):
+    /// `CLKDIV` [7:0], `RXDELAY` [10:8], `MIN_DESELECT` [16:12],
+    /// `PAGEBREAK` [29:28], and `COOLDOWN` [31:30].
     ///
-    /// QSPI transfers 4 bits per SCK edge (2 cycles/byte on SDR QSPI). An 8-byte
-    /// line fill needs command + address + dummy + 16 data nibbles (~28 SCK
-    /// cycles on flash, ~30 SCK cycles on QPI PSRAM including CE turnaround).
     /// Calibrate the returned fields against physical board benchmarks for exact
-    /// cycle accuracy.
+    /// cycle accuracy at a given board voltage and overclock.
     pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
-        let div = |reg: u32| -> u32 {
-            let d = reg & 0xFF;
-            if d == 0 { 256 } else { d }
+        let decode = |reg: u32| -> (u32, u32, u32, u32, bool) {
+            let clkdiv = match reg & 0xFF {
+                0 => 256,
+                d => d,
+            };
+            let rxdelay_sys = (((reg >> 8) & 0x7) + 1) / 2;
+            let min_deselect_sys = ((reg >> 12) & 0x1F) + 1;
+            let pagebreak = match (reg >> 28) & 0x3 {
+                1 => 256,
+                2 => 1024,
+                3 => 4096,
+                _ => 0,
+            };
+            let cooldown = ((reg >> 30) & 0x3) != 0;
+            (clkdiv, rxdelay_sys, min_deselect_sys, pagebreak, cooldown)
         };
-        let d0 = div(m0_timing);
-        let d1 = div(m1_timing);
+        let (d0, rx0, desel0, pb0, cd0) = decode(m0_timing);
+        let (d1, rx1, desel1, pb1, cd1) = decode(m1_timing);
+        // XIP + AHB synchronization overhead (~4 sys_clk cycles).
+        const XIP_OVERHEAD: u32 = 4;
+        // Cold 8-byte QSPI/QPI fills: cmd + addr + dummy + 16 data nibbles.
+        let cs0_cold = 28 * d0 + rx0 + desel0 + XIP_OVERHEAD;
+        let cs1_cold = 30 * d1 + rx1 + desel1 + XIP_OVERHEAD;
+        // Sequential continuation inside PAGEBREAK (when COOLDOWN > 0): 16 data nibbles only.
+        let cs0_seq = if cd0 { 16 * d0 + XIP_OVERHEAD } else { cs0_cold };
+        let cs1_seq = if cd1 { 16 * d1 + XIP_OVERHEAD } else { cs1_cold };
         Self {
             enabled: true,
             auto_qmi_timing: false,
-            cs0_read_miss_cycles: 28 * d0,
-            cs1_read_miss_cycles: 30 * d1,
-            cs1_writeback_cycles: 24 * d1,
-            cs0_uncached_read_cycles: 20 * d0,
-            cs1_uncached_read_cycles: 22 * d1,
-            cs1_uncached_write_cycles: 16 * d1,
+            cs0_read_miss_cycles: cs0_cold,
+            cs0_seq_read_miss_cycles: cs0_seq,
+            cs1_read_miss_cycles: cs1_cold,
+            cs1_seq_read_miss_cycles: cs1_seq,
+            cs1_writeback_cycles: 24 * d1 + desel1 + XIP_OVERHEAD,
+            cs0_uncached_read_cycles: 20 * d0 + rx0 + desel0 + XIP_OVERHEAD,
+            cs1_uncached_read_cycles: 22 * d1 + rx1 + desel1 + XIP_OVERHEAD,
+            cs1_uncached_write_cycles: 16 * d1 + desel1 + XIP_OVERHEAD,
+            cs0_pagebreak_bytes: pb0,
+            cs1_pagebreak_bytes: pb1,
         }
+    }
+
+    /// Derive baseline wait states directly from CPU (`sys_clk_hz`) and target
+    /// external QSPI flash (`flash_hz`) and QPI PSRAM (`psram_hz`) clock rates.
+    ///
+    /// Models overclocking accurately: raising `sys_clk_hz` while keeping flash
+    /// and PSRAM clocks bounded increases `CLKDIV` and the per-miss CPU cycle
+    /// penalty proportionally (e.g. 504 MHz / 84 MHz PSRAM -> `clkdiv = 6`).
+    pub fn from_clocks(sys_clk_hz: u32, flash_hz: u32, psram_hz: u32) -> Self {
+        let sys = sys_clk_hz.max(1);
+        let d0 = sys.div_ceil(flash_hz.max(1)).clamp(1, 256);
+        let d1 = sys.div_ceil(psram_hz.max(1)).clamp(1, 256);
+        // 18 ns minimum CSn deselect time (APS6404L / standard QPI PSRAM),
+        // minus half a QMI clock period as in RP2350 QMI timing calculation.
+        let min_desel_18ns = ((18u64 * sys as u64).div_ceil(1_000_000_000) as u32)
+            .saturating_sub(d1.div_ceil(2))
+            .clamp(1, 32)
+            - 1;
+        // ~6 ns round-trip RXDELAY scaled in half-cycles of sys_clk (clamped to 0..=7).
+        let rxdelay = (((12u64 * sys as u64) / 1_000_000_000) as u32).min(7);
+        let pack = |div: u32, rx: u32, min_desel: u32, pagebreak_code: u32| -> u32 {
+            (div & 0xFF)
+                | ((rx & 0x7) << 8)
+                | ((min_desel & 0x1F) << 12)
+                | ((pagebreak_code & 0x3) << 28)
+                | (1u32 << 30) // COOLDOWN = 1
+        };
+        let m0 = pack(d0, rxdelay, min_desel_18ns, 0);
+        let m1 = pack(d1, rxdelay, min_desel_18ns, 2); // 1024-byte PSRAM page break
+        Self::from_qmi_timing(m0, m1)
     }
 }
 
@@ -126,6 +188,8 @@ pub struct XipCache {
     ctr_hit: u32,
     ctr_acc: u32,
     dirty_evictions: u64,
+    /// Last QMI line-fill `(is_cs1, line_base_offset)` for COOLDOWN sequential burst tracking.
+    last_read_line: Option<(bool, u32)>,
     pub timing: XipTimingConfig,
 }
 
@@ -145,6 +209,7 @@ impl XipCache {
             ctr_hit: 0,
             ctr_acc: 0,
             dirty_evictions: 0,
+            last_read_line: None,
             timing: XipTimingConfig::default(),
         }
     }
@@ -180,6 +245,7 @@ impl XipCache {
             *set = [CacheWay::EMPTY; 2];
         }
         self.next_way.fill(0);
+        self.last_read_line = None;
     }
 
     /// Account for a read access and return extra wait states beyond 1 cycle.
@@ -188,6 +254,7 @@ impl XipCache {
             return 0;
         }
         if !cached || !self.cache_enabled() {
+            self.last_read_line = None;
             return if is_cs1 {
                 self.timing.cs1_uncached_read_cycles
             } else {
@@ -203,6 +270,7 @@ impl XipCache {
             return 0;
         }
         if !cached || !self.cache_enabled() {
+            self.last_read_line = None;
             return self.timing.cs1_uncached_write_cycles;
         }
         self.lookup_or_fill(offset, true, true)
@@ -223,12 +291,35 @@ impl XipCache {
             }
         }
         let victim = self.next_way[set_idx] as usize;
-        let mut wait = if is_cs1 {
-            self.timing.cs1_read_miss_cycles
+        let dirty_evict = set[victim].tag != INVALID_TAG && set[victim].dirty && set[victim].is_cs1;
+        let line_base = offset & !7;
+        let pagebreak = if is_cs1 {
+            self.timing.cs1_pagebreak_bytes
         } else {
-            self.timing.cs0_read_miss_cycles
+            self.timing.cs0_pagebreak_bytes
         };
-        if set[victim].tag != INVALID_TAG && set[victim].dirty && set[victim].is_cs1 {
+        let is_seq_burst = !dirty_evict
+            && matches!(self.last_read_line, Some((prev_cs1, prev_line))
+                if prev_cs1 == is_cs1
+                    && line_base == prev_line.wrapping_add(8)
+                    && (pagebreak == 0 || (line_base / pagebreak) == (prev_line / pagebreak)));
+        let (cold_wait, seq_wait) = if is_cs1 {
+            (
+                self.timing.cs1_read_miss_cycles,
+                self.timing.cs1_seq_read_miss_cycles,
+            )
+        } else {
+            (
+                self.timing.cs0_read_miss_cycles,
+                self.timing.cs0_seq_read_miss_cycles,
+            )
+        };
+        let mut wait = if is_seq_burst && seq_wait != 0 {
+            seq_wait
+        } else {
+            cold_wait
+        };
+        if dirty_evict {
             wait += self.timing.cs1_writeback_cycles;
             self.dirty_evictions += 1;
         }
@@ -238,6 +329,7 @@ impl XipCache {
             is_cs1,
         };
         self.next_way[set_idx] = (1 - victim) as u8;
+        self.last_read_line = Some((is_cs1, line_base));
         wait
     }
 
@@ -348,11 +440,15 @@ mod tests {
             enabled: true,
             auto_qmi_timing: false,
             cs0_read_miss_cycles: 20,
+            cs0_seq_read_miss_cycles: 0,
             cs1_read_miss_cycles: 30,
+            cs1_seq_read_miss_cycles: 0,
             cs1_writeback_cycles: 24,
             cs0_uncached_read_cycles: 18,
             cs1_uncached_read_cycles: 22,
             cs1_uncached_write_cycles: 16,
+            cs0_pagebreak_bytes: 0,
+            cs1_pagebreak_bytes: 0,
         };
 
         // Line 0 in set 0 (CS1): write-allocate miss -> 30 cycles, marks dirty.
@@ -450,11 +546,15 @@ mod tests {
             enabled: true,
             auto_qmi_timing: false,
             cs0_read_miss_cycles: 40,
+            cs0_seq_read_miss_cycles: 0,
             cs1_read_miss_cycles: 30,
+            cs1_seq_read_miss_cycles: 0,
             cs1_writeback_cycles: 20,
             cs0_uncached_read_cycles: 30,
             cs1_uncached_read_cycles: 22,
             cs1_uncached_write_cycles: 16,
+            cs0_pagebreak_bytes: 0,
+            cs1_pagebreak_bytes: 0,
         };
         bus.set_xip_timing(cfg);
         cpu.regs.set_pc(0x1000_0000);
@@ -492,12 +592,35 @@ mod tests {
         let mut cfg = XipTimingConfig::from_qmi_timing(2, 2);
         cfg.auto_qmi_timing = true;
         bus.set_xip_timing(cfg);
-        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 60);
+        let before = bus.xip_cache().timing.cs1_read_miss_cycles;
 
-        // Program M0_TIMING (0x00C) clkdiv=3, M1_TIMING (0x020) clkdiv=4.
+        // Program M0_TIMING (0x00C) clkdiv=3, M1_TIMING (0x020) clkdiv=6 (504 MHz / 84 MHz).
         bus.write32(0x400D_000C, 3, 0);
-        bus.write32(0x400D_0020, 4, 0);
-        assert_eq!(bus.xip_cache().timing.cs0_read_miss_cycles, 28 * 3);
-        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 30 * 4);
+        bus.write32(0x400D_0020, 6, 0);
+        assert!(bus.xip_cache().timing.cs1_read_miss_cycles > before);
+        assert_eq!(
+            bus.xip_cache().timing.cs1_read_miss_cycles,
+            XipTimingConfig::from_qmi_timing(3, 6).cs1_read_miss_cycles
+        );
+    }
+
+    #[test]
+    fn from_clocks_scales_wait_states_with_overclock_and_pagebreak_bursts() {
+        let stock = XipTimingConfig::from_clocks(150_000_000, 75_000_000, 75_000_000);
+        let oc_84 = XipTimingConfig::from_clocks(504_000_000, 100_000_000, 84_000_000);
+        let oc_126 = XipTimingConfig::from_clocks(504_000_000, 100_000_000, 126_000_000);
+
+        // Higher CPU/PSRAM clock ratio means more CPU wait cycles per PSRAM miss.
+        assert!(oc_84.cs1_read_miss_cycles > oc_126.cs1_read_miss_cycles);
+        assert!(oc_126.cs1_read_miss_cycles > stock.cs1_read_miss_cycles);
+        assert!(oc_84.cs1_seq_read_miss_cycles < oc_84.cs1_read_miss_cycles);
+        assert_eq!(oc_84.cs1_pagebreak_bytes, 1024);
+
+        // Sequential reads inside a 1024-byte page pay seq wait; crossing 1024 breaks the burst.
+        let mut cache = XipCache::new();
+        cache.timing = oc_84;
+        assert_eq!(cache.access_read(0x03F0, true, true), oc_84.cs1_read_miss_cycles);
+        assert_eq!(cache.access_read(0x03F8, true, true), oc_84.cs1_seq_read_miss_cycles);
+        assert_eq!(cache.access_read(0x0400, true, true), oc_84.cs1_read_miss_cycles);
     }
 }

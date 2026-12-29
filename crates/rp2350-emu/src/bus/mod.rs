@@ -1465,6 +1465,14 @@ impl Bus {
         self.xip_cache.timing = cfg;
     }
 
+    /// Override `clk_sys` (and `clk_peri`) frequency directly for overclocked
+    /// emulation without stepping through PLL setup registers.
+    pub fn set_sys_clk_hz(&mut self, hz: u32) {
+        let hz = hz.max(1);
+        self.clock_tree.sys_clk_hz = hz;
+        self.clock_tree.peri_clk_hz = hz;
+    }
+
     /// Account for an instruction fetch from region `0x1` when the decoded-op
     /// cache hits, so XIP flash/PSRAM cache hits and evictions stay live.
     #[inline]

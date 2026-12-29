@@ -556,6 +556,8 @@ impl Emulator {
         // carrying so it doesn't leak into the next step.
         self.bus.pending_cache_invalidations.clear();
         self.bus.pending_invalidation_regions = 0;
+        self.bus.xip_cache.flush_all();
+        self.bus.xip_cache.reset_counters();
 
         // Reset clock. The authoritative sys_clk_hz lives on Bus's
         // clock tree (see bus/clocks.rs), so nothing to preserve here.
@@ -661,6 +663,13 @@ impl Emulator {
     /// Configure opt-in XIP/CS1 wait-state timing model.
     pub fn set_xip_timing(&mut self, cfg: XipTimingConfig) {
         self.bus.set_xip_timing(cfg);
+    }
+
+    /// Override `clk_sys` frequency directly (e.g. `504_000_000` for an
+    /// overclocked RP2350 profile) so wall-clock pacing and cycle-to-time
+    /// conversions match the target board.
+    pub fn set_sys_clk_hz(&mut self, hz: u32) {
+        self.bus.set_sys_clk_hz(hz);
     }
 
     /// Advance the system by one quantum. Each core runs atomically —
