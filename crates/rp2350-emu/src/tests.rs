@@ -3715,6 +3715,64 @@ fn fpu_vldr_vstr() {
 }
 
 #[test]
+fn fpu_vldr_d7_literal_and_vstr_negative_offset() {
+    let (mut c, mut bus) = core_and_bus();
+    // GCC emits ED9F 7B99 for a pair of constants in a Cortex-M33 rasterizer.
+    c.regs.set_pc(0x2000_843a);
+    let literal = 0x2000_843c + 612;
+    let dst = 0x2000_0404;
+    let words = [0x7f80_0123, 0x8000_0000];
+    bus.write32(literal, words[0], 0);
+    bus.write32(literal + 4, words[1], 0);
+    assert_eq!(c.execute_one_wide_with_bus(0xed9f, 0x7b99, &mut bus), 3);
+    assert_eq!(c.regs.s[14].to_bits(), words[0]);
+    assert_eq!(c.regs.s[15].to_bits(), words[1]);
+    c.set_reg(2, dst + 8);
+    assert_eq!(c.execute_one_wide_with_bus(0xed02, 0x7b02, &mut bus), 2);
+    assert_eq!(bus.read32(dst, 0), words[0]);
+    assert_eq!(bus.read32(dst + 4, 0), words[1]);
+    assert_eq!(c.regs.r[2], dst + 8);
+    assert!(!c.has_pending_fault());
+}
+
+#[test]
+fn fpu_vpush_vpop_d14_d15_preserve_word_order_and_sp() {
+    let (mut c, mut bus) = core_and_bus();
+    let top = 0x2000_4000;
+    c.set_reg(13, top);
+    let words = [0x7fc0_abcd, 1, 0xdead_beef, 0x8000_0000];
+    for (reg, word) in c.regs.s[28..].iter_mut().zip(words) {
+        *reg = f32::from_bits(word);
+    }
+    assert_eq!(c.execute_one_wide_with_bus(0xed2d, 0xeb04, &mut bus), 4);
+    assert_eq!(c.regs.r[13], top - 16);
+    for (i, word) in words.iter().enumerate() {
+        assert_eq!(bus.read32(top - 16 + 4 * i as u32, 0), *word);
+    }
+    c.regs.s[28..].fill(0.0);
+    assert_eq!(c.execute_one_wide_with_bus(0xecbd, 0xeb04, &mut bus), 5);
+    assert_eq!(c.regs.r[13], top);
+    for (reg, word) in c.regs.s[28..].iter().zip(words) {
+        assert_eq!(reg.to_bits(), word);
+    }
+    assert!(!c.has_pending_fault());
+}
+
+#[test]
+fn fpu_doubleword_invalid_register_or_list_faults_before_store() {
+    for (first, second) in [(0xedc0, 0x0b00), (0xeca0, 0xfb04), (0xeca0, 0x0b03)] {
+        let (mut c, mut bus) = core_and_bus();
+        let addr = 0x2000_0400;
+        c.set_reg(0, addr);
+        bus.write32(addr, 0x1234_5678, 0);
+        assert_eq!(c.execute_one_wide_with_bus(first, second, &mut bus), 0);
+        assert!(c.has_pending_fault());
+        assert_eq!(c.regs.r[0], addr);
+        assert_eq!(bus.read32(addr, 0), 0x1234_5678);
+    }
+}
+
+#[test]
 fn fpu_vldr_positive_offset() {
     let (mut c, mut bus) = core_and_bus();
     let base = 0x2000_0100u32;

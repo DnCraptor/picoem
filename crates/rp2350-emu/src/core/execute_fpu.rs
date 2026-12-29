@@ -1,11 +1,11 @@
 // FPv5 single-precision FPU — Cortex-M33 coprocessor 10.
 //
-// CP10 = single-precision, CP11 = double-precision (not present on RP2350).
+// The RP2350 supports CP11 transfers using D0..D15 as pairs of S registers.
 //
 // Encoding classes (Thumb-2, hw0:hw1):
 //   Data processing:  hw0[15:8]=0xEE, hw1[11:8]=0xA, hw1[4]=0
 //   Register transfer: hw0[15:8]=0xEE, hw1[11:8]=0xA, hw1[4]=1
-//   Load/store:        hw0[15:12]=0xE, hw0[11:9]=0b110, hw1[11:8]=0xA
+//   Load/store:        hw0[15:12]=0xE, hw0[11:9]=0b110, hw1[11:8]=0xA or 0xB
 
 use super::{CoreBus, CortexM33};
 
@@ -565,8 +565,8 @@ impl CortexM33 {
     pub(crate) fn fpu_execute<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let coproc = ((hw1 >> 8) & 0xF) as u8;
         let is_vmov_two_reg = (hw0 & 0xFFE0) == 0xEC40 && (hw1 & 0x00D0) == 0x0010;
-        if coproc == 11 && !is_vmov_two_reg {
-            // Double-precision not present on RP2350 (except D0..D15 register-pair VMOV)
+        let is_memory_transfer = hw0 & 0xfe00 == 0xec00;
+        if coproc == 11 && !is_vmov_two_reg && !is_memory_transfer {
             return self.thumb32_undefined(hw0, hw1, bus);
         }
 
@@ -1141,110 +1141,65 @@ impl CortexM33 {
     }
 
     // -- Load/store (VLDR, VSTR, VLDM, VSTM, VPUSH, VPOP) ------------------
-    //
-    // LDC/STC encoding:
-    //   hw0 = 1110_110_P_U_D_W_L_Rn
-    //   hw1 = Vd_1010_imm8
-    //
-    // Bits:
-    //   P = hw0[8]  — pre/post indexed
-    //   U = hw0[7]  — add/subtract offset
-    //   D = hw0[6]  — part of Sd register encoding
-    //   W = hw0[5]  — writeback
-    //   L = hw0[4]  — load (1) / store (0)
-    //   Rn = hw0[3:0]
-    //   Vd = hw1[15:12]
-    //   imm8 = hw1[7:0]
-    //
-    // For single-register (VLDR/VSTR): P=1, W=0
-    //   Sd = (Vd << 1) | D
-    //   Address = Rn ± (imm8 << 2)
-    //
-    // For multiple (VLDM/VSTM): P and U determine direction
-    //   Sd = (Vd << 1) | D  (first register)
-    //   Count = imm8 (number of single registers)
 
     fn fpu_load_store<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
-        let p = (hw0 >> 8) & 1;
-        let u = (hw0 >> 7) & 1;
-        let w = (hw0 >> 5) & 1;
-        let l = (hw0 >> 4) & 1;
-        let rn = (hw0 & 0xF) as usize;
-        let sd = vfp_sd(hw0, hw1);
-        let imm8 = (hw1 & 0xFF) as u32;
-
-        if p == 1 && w == 0 {
-            // VLDR / VSTR (single register, immediate offset)
-            let offset = imm8 << 2;
-            let base = if rn == 15 {
-                self.read_pc() & !0x3 // Align(PC, 4)
-            } else {
-                self.regs.r[rn]
-            };
-            let addr = if u != 0 {
-                base.wrapping_add(offset)
-            } else {
-                base.wrapping_sub(offset)
-            };
-
-            if l != 0 {
-                // VLDR.32
-                self.regs.s[sd] = f32::from_bits(self.bus_read32(addr, bus));
-                2
-            } else {
-                // VSTR.32
-                self.bus_write32(addr, self.regs.s[sd].to_bits(), bus);
-                1
-            }
+        let pre_index = hw0 & 0x100 != 0;
+        let add = hw0 & 0x80 != 0;
+        let writeback = hw0 & 0x20 != 0;
+        let load = hw0 & 0x10 != 0;
+        let rn = (hw0 & 15) as usize;
+        let pair = hw1 & 0x100 != 0;
+        let single_register = pre_index && !writeback;
+        let imm8 = (hw1 & 0xff) as usize;
+        let first = vfp_sd(hw0, hw1);
+        let words = if single_register {
+            1 + usize::from(pair)
         } else {
-            // VLDM / VSTM / VPUSH / VPOP (multiple registers)
-            let count = imm8 as usize;
-            if count == 0 {
+            imm8
+        };
+        if words == 0 {
+            return self.thumb32_undefined(hw0, hw1, bus);
+        }
+
+        if pair {
+            // The D bit would select D16..D31. A D-register list must contain whole pairs.
+            let invalid_regs = hw0 & 0x40 != 0 || words & 1 != 0 || first + words > self.regs.s.len();
+            let invalid_index = !single_register && pre_index == add;
+            let invalid_pc = rn == 15 && !(single_register && load);
+            if invalid_regs || invalid_index || invalid_pc {
                 return self.thumb32_undefined(hw0, hw1, bus);
             }
-
-            let base = self.regs.r[rn];
-
-            // Determine start address based on P and U:
-            //   VLDMIA / VPOP:  P=0, U=1 → start = Rn, Rn += count*4
-            //   VSTMDB / VPUSH: P=1, U=0 → start = Rn - count*4, Rn -= count*4
-            //   VLDMDB:         P=1, U=0 → start = Rn - count*4
-            //   VSTMIA:         P=0, U=1 → start = Rn
-            let mut addr = if u != 0 {
-                base // increment-after
-            } else {
-                base.wrapping_sub((count as u32) << 2) // decrement-before
-            };
-
-            for i in 0..count {
-                let reg = sd + i;
-                if reg >= 32 {
-                    break;
-                }
-
-                if l != 0 {
-                    self.regs.s[reg] = f32::from_bits(self.bus_read32(addr, bus));
-                } else {
-                    self.bus_write32(addr, self.regs.s[reg].to_bits(), bus);
-                }
-                addr = addr.wrapping_add(4);
-            }
-
-            // Writeback
-            if w != 0 {
-                if u != 0 {
-                    self.regs.r[rn] = base.wrapping_add((count as u32) << 2);
-                } else {
-                    self.regs.r[rn] = base.wrapping_sub((count as u32) << 2);
-                }
-            }
-
-            if l != 0 {
-                1 + count as u32 // load: 1 + N cycles
-            } else {
-                count as u32 // store: N cycles
-            }
         }
+
+        let base = if single_register && rn == 15 {
+            self.read_pc() & !3
+        } else {
+            self.regs.r[rn]
+        };
+        let displacement = (imm8 as u32) << 2;
+        let adjusted = if add {
+            base.wrapping_add(displacement)
+        } else {
+            base.wrapping_sub(displacement)
+        };
+        let mut addr = if single_register || !add {
+            adjusted
+        } else {
+            base
+        };
+
+        for reg in first..(first + words).min(self.regs.s.len()) {
+            if load {
+                self.regs.s[reg] = f32::from_bits(self.bus_read32(addr, bus));
+            } else {
+                self.bus_write32(addr, self.regs.s[reg].to_bits(), bus);
+            }
+            addr = addr.wrapping_add(4);
+        }
+        if writeback {
+            self.regs.r[rn] = adjusted;
+        }
+        words as u32 + u32::from(load)
     }
 
     /// Flush lazy FP context.
