@@ -1,5 +1,8 @@
 pub mod bus_trait;
 pub(crate) mod coprocessor;
+pub(crate) mod dcp;
+#[doc(hidden)]
+pub mod dcp_canned;
 pub(crate) mod decode;
 pub(crate) mod exceptions;
 mod execute;
@@ -8,18 +11,18 @@ mod execute_fpu;
 #[cfg(test)]
 pub(crate) mod execute_fpu;
 pub(crate) mod execute_thumb32;
+pub(crate) mod mpu;
 pub mod registers;
 
 use std::sync::Arc;
 
 use picoem_common::Divider;
 
-use tracing::info;
-
 use crate::bus::Bus;
 use crate::bus::ppb::Ppb;
 use crate::threaded::CoreAtomics;
 pub use bus_trait::CoreBus;
+use mpu::Access;
 pub use registers::Registers;
 
 // Per-core interpolator register file (INTERP0 or INTERP1). Phase 3
@@ -197,11 +200,32 @@ pub(crate) enum Fault {
     //     data-access fault.
     #[allow(dead_code)]
     MemManage,
+    /// The MPU stopped a data access to this address.
+    MpuData(u32),
+    /// The MPU stopped the fetch of the instruction.
+    MpuFetch,
+    /// The MPU stopped the saving of registers for an exception. The bit of
+    /// CFSR: MSTKERR or MLSPERR.
+    MpuFrame(u32),
+    /// The instruction took SP below its limit.
+    StackLimit,
+    /// EXC_RETURN does not go with the state that entry left.
+    InvalidReturn,
     /// Raised by CP7 RCP assertion failure (Phase 7 Stage E) — delivered
     /// as exception #2 (NMI). Not masked by PRIMASK; FAULTMASK is honored
     /// by the upstream step() path (no delivery-site re-check).
     Nmi,
     // BusFault is delivered via bus.bus_fault() flag, not this enum
+}
+
+/// What an instruction may have changed by the time it faults.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Undo {
+    /// The rest is from before the instruction.
+    pub valid: bool,
+    pub it_state: u8,
+    pub xpsr: u32,
+    pub r: [u32; 16],
 }
 
 /// Per-core access counters for workload characterization (Phase 0a).
@@ -257,18 +281,11 @@ pub struct CortexM33 {
     pub(crate) it_state: u8,
     /// Pending synchronous fault from the most recent instruction.
     pub(crate) pending_fault: Option<Fault>,
-    /// DCP (CP4/5) half-word register file. Eight double-precision slots
-    /// (indexed 0..7), each made of two 32-bit halves: half A (low) at
-    /// index `d*2`, half B (high) at index `d*2 + 1`. Layout matches
-    /// RP2350 datasheet §3.6.7 (double-precision coprocessor).
-    pub(crate) dcp_halves: [u32; 16],
-    /// DCP status register. After each arithmetic op, cleared and then:
-    ///   bit 0 — result is zero
-    ///   bit 1 — result is negative
-    ///   bit 2 — result is infinity
-    ///   bit 3 — result is NaN
-    /// Compare ops set bit 0 on success, cleared on failure.
-    pub(crate) dcp_status: u32,
+    /// The registers from before the current instruction, if it may fault:
+    /// one that does leaves them unchanged.
+    pub(crate) undo: Undo,
+    /// The DCP, coprocessor 4.
+    pub(crate) dcp: dcp::Dcp,
     /// ARM security state. `true` = Secure, `false` = Non-Secure.
     pub(crate) secure: bool,
     /// Cross-core atomic state (halted / wfe_waiting / event_flag /
@@ -332,6 +349,12 @@ pub struct CortexM33 {
     /// cache coherence would require inter-thread synchronization
     /// otherwise.
     pub(crate) decode_cache: Box<[crate::bus::DecodedOp; crate::bus::DECODE_CACHE_SIZE]>,
+    /// Bit `n`: since its last sweep region `n` (PC\[31:28\]) has had entries
+    /// put in the decode cache. Firmware that writes the flash invalidates
+    /// the XIP region again and again, with nothing from there in the cache.
+    decoded_regions: u16,
+    /// Halted by a WFI, not by the host, a BKPT or a lockup.
+    in_wfi: bool,
     /// Per-core workload counters (Phase 0a instrumentation).
     pub counters: CoreCounters,
     /// Bootrom `reboot` hook PC in **Secure** state (HLD V5 §"Component
@@ -380,8 +403,8 @@ impl CortexM33 {
             current_instr_addr: 0,
             it_state: 0,
             pending_fault: None,
-            dcp_halves: [0; 16],
-            dcp_status: 0,
+            undo: Undo::default(),
+            dcp: dcp::Dcp::default(),
             secure: true,
             atomics,
             ppb: Ppb::default(),
@@ -389,6 +412,8 @@ impl CortexM33 {
             did_write_this_quantum: false,
             sio_local: PerCoreSio::default(),
             decode_cache,
+            decoded_regions: 0,
+            in_wfi: false,
             counters: CoreCounters::default(),
             bootrom_reboot_hook_pc_s: None,
             bootrom_reboot_hook_pc_ns: None,
@@ -469,46 +494,50 @@ impl CortexM33 {
             return;
         }
 
-        let mut cycles = self.decode_execute(bus);
-
-        // Synchronous bus fault
-        let mut fault_handled = false;
-        if bus.bus_fault(self.core_id) {
-            fault_handled = true;
-            let busfault_ena = self.ppb.shcsr & (1 << 17) != 0;
-            self.ppb.cfsr |= (1 << 9) | (1 << 15); // PRECISERR + BFARVALID
-            self.ppb.bfar = bus.bus_fault_addr(self.core_id);
-            bus.clear_bus_fault(self.core_id);
-            if busfault_ena {
-                cycles = self.enter_exception(5, bus);
-            } else {
-                info!(
-                    pc = format_args!("{:#010x}", self.current_instr_addr),
-                    "HardFault escalation from BusFault",
-                );
-                self.ppb.hfsr |= 1 << 30;
-                cycles = self.enter_exception(3, bus);
-            }
-        }
-
-        // Synchronous instruction fault (skip if bus fault already handled —
-        // taking both would double-stack; Phase 3 takes only the first)
-        if !fault_handled {
-            if let Some(fault) = self.pending_fault.take() {
-                cycles = self.deliver_fault(fault, bus);
-            }
-        } else {
-            self.pending_fault = None;
-        }
+        let cycles = self.run_instruction(bus);
 
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
+    }
+
+    /// One instruction, or the exception it raises. Returns the cycles.
+    #[inline(always)]
+    fn run_instruction<B: CoreBus>(&mut self, bus: &mut B) -> u32 {
+        let (sp, ipsr) = (self.regs.r[13], self.regs.ipsr());
+        let cycles = self.decode_execute(bus);
+        if self.regs.r[13] < sp && self.sp_below_limit() && self.regs.ipsr() == ipsr {
+            if !self.undo.valid {
+                self.undo = Undo {
+                    valid: true,
+                    it_state: self.it_state,
+                    xpsr: self.regs.xpsr,
+                    r: self.regs.r,
+                };
+                self.undo.r[13] = sp;
+            }
+            self.pending_fault.get_or_insert(Fault::StackLimit);
+        }
+        if self.pending_fault.is_some() || bus.bus_fault(self.core_id) {
+            return self.take_fault(bus);
+        }
+        cycles
+    }
+
+    fn sp_below_limit(&self) -> bool {
+        let psp = !self.regs.in_handler_mode() && self.regs.active_sp_is_psp();
+        self.regs.r[13]
+            < if psp {
+                self.regs.psplim
+            } else {
+                self.regs.msplim
+            }
     }
 
     /// Debug step: clears halted/wfe_waiting before stepping.
     /// Used by QEMU diff harness so WFI doesn't stall the oracle.
     pub fn debug_step<B: CoreBus>(&mut self, bus: &mut B) {
         let core = self.core_id as usize;
+        self.in_wfi = false;
         self.atomics.clear_halted(core);
         self.atomics.clear_wfe_waiting(core);
         self.step(bus);
@@ -555,34 +584,7 @@ impl CortexM33 {
             return;
         }
 
-        let mut cycles = self.decode_execute(bus);
-
-        let mut fault_handled = false;
-        if bus.bus_fault(self.core_id) {
-            fault_handled = true;
-            let busfault_ena = self.ppb.shcsr & (1 << 17) != 0;
-            self.ppb.cfsr |= (1 << 9) | (1 << 15);
-            self.ppb.bfar = bus.bus_fault_addr(self.core_id);
-            bus.clear_bus_fault(self.core_id);
-            if busfault_ena {
-                cycles = self.enter_exception(5, bus);
-            } else {
-                info!(
-                    pc = format_args!("{:#010x}", self.current_instr_addr),
-                    "HardFault escalation from BusFault",
-                );
-                self.ppb.hfsr |= 1 << 30;
-                cycles = self.enter_exception(3, bus);
-            }
-        }
-
-        if !fault_handled {
-            if let Some(fault) = self.pending_fault.take() {
-                cycles = self.deliver_fault(fault, bus);
-            }
-        } else {
-            self.pending_fault = None;
-        }
+        let cycles = self.run_instruction(bus);
 
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
@@ -648,16 +650,15 @@ impl CortexM33 {
     /// If `regions == 0`, this is a no-op.
     pub fn invalidate_decode_cache_regions(&mut self, regions: u8) {
         use crate::bus::{DecodedOp, invalidation_regions::BULK};
-        if regions == 0 {
-            return;
-        }
-        let empty = DecodedOp::empty();
         if regions & BULK != 0 {
-            for slot in self.decode_cache.iter_mut() {
-                *slot = empty;
-            }
+            self.invalidate_decode_cache_all();
             return;
         }
+        if regions as u16 & self.decoded_regions == 0 {
+            return;
+        }
+        self.decoded_regions &= !(regions as u16);
+        let empty = DecodedOp::empty();
         // Region-scoped sweep: the region of a cached tag is
         // `(tag >> 28) as u8` (ROM = 0, XIP = 1, SRAM = 2). We keep bit
         // `n` of the `regions` byte in sync with region `n`, so a test
@@ -681,11 +682,8 @@ impl CortexM33 {
     /// convenience (one-liner at call sites that unconditionally wipe
     /// everything, such as the `ISB` handler).
     pub fn invalidate_decode_cache_all(&mut self) {
-        use crate::bus::DecodedOp;
-        let empty = DecodedOp::empty();
-        for slot in self.decode_cache.iter_mut() {
-            *slot = empty;
-        }
+        self.decode_cache.fill(crate::bus::DecodedOp::empty());
+        self.decoded_regions = 0;
     }
 
     /// Direct decode-cache lookup (by slot). Used by
@@ -701,6 +699,7 @@ impl CortexM33 {
     /// `CortexM33::populate_decode_cache`.
     #[inline(always)]
     pub(crate) fn decode_cache_set(&mut self, slot: usize, entry: crate::bus::DecodedOp) {
+        self.decoded_regions |= 1 << (entry.tag >> 28);
         self.decode_cache[slot] = entry;
     }
 
@@ -737,6 +736,7 @@ impl CortexM33 {
     /// Halt the core indefinitely — will not execute until explicitly woken.
     /// Used to hold Core 1 during reset.
     pub fn halt(&mut self) {
+        self.in_wfi = false;
         self.atomics.set_halted(self.core_id as usize);
         self.pending_fault = None;
     }
@@ -744,6 +744,7 @@ impl CortexM33 {
     /// Resume a halted core. The caller must set PC, SP, and xpsr before
     /// calling this — wake() only clears the halted flag.
     pub fn wake(&mut self) {
+        self.in_wfi = false;
         self.atomics.clear_halted(self.core_id as usize);
     }
 
@@ -769,6 +770,41 @@ impl CortexM33 {
             self.atomics.set_wfe_waiting(core);
             1
         }
+    }
+
+    /// Sleeps, unless what would end it is there already.
+    pub(crate) fn wfi(&mut self) -> u32 {
+        if !self.wfi_ends_with_irqs() {
+            self.in_wfi = true;
+            self.atomics.set_halted(self.core_id as usize);
+        }
+        1
+    }
+
+    /// [`Self::wfi_ends`], with what the peripherals have raised since the
+    /// last instruction; the next one takes it from there.
+    pub(crate) fn wfi_ends_with_irqs(&mut self) -> bool {
+        self.ppb
+            .merge_irq_pending(self.atomics.irq_pending_load(self.core_id as usize));
+        let ends = self.wfi_ends();
+        self.in_wfi &= !ends;
+        ends
+    }
+
+    /// Lets the time go by up to `target` for a core that sleeps: its SysTick
+    /// goes on, and it has nothing to catch up with when it wakes. For one
+    /// that is halted, time stands still.
+    pub(crate) fn sleep_until(&mut self, target: u64) {
+        let slept = target.saturating_sub(self.cycles);
+        let core = self.core_id as usize;
+        if self.atomics.is_wfe_waiting(core) {
+            self.counters.wfe_cycles += slept;
+        } else if self.in_wfi && self.atomics.is_halted(core) {
+            self.counters.wfi_cycles += slept;
+        } else {
+            return;
+        }
+        self.cycles += slept;
     }
 
     // -------------------------------------------------------------------
@@ -802,6 +838,8 @@ impl CortexM33 {
                 bus.emit_mmio_trace('R', 4, addr, val, self.core_id);
             }
             val
+        } else if !self.mpu_allows(addr, 4, Access::Read) {
+            0
         } else if Self::is_sio_local(addr) {
             let val = self.sio_local.read32(addr & 0xFFF);
             if bus.mmio_trace_enabled() {
@@ -825,6 +863,7 @@ impl CortexM33 {
             if bus.mmio_trace_enabled() {
                 bus.emit_mmio_trace('W', 4, addr, val, self.core_id);
             }
+        } else if !self.mpu_allows(addr, 4, Access::Write) {
         } else if Self::is_sio_local(addr) {
             self.sio_local.write32(addr & 0xFFF, val);
             if bus.mmio_trace_enabled() {
@@ -854,6 +893,8 @@ impl CortexM33 {
                 bus.emit_mmio_trace('R', 2, addr, val as u32, self.core_id);
             }
             val
+        } else if !self.mpu_allows(addr, 2, Access::Read) {
+            0
         } else if Self::is_sio_local(addr) {
             // Matches the pre-Stage-3 `Bus::read16` 0xD path: read the
             // containing 32-bit SIO register and slice the halfword.
@@ -892,6 +933,7 @@ impl CortexM33 {
             if bus.mmio_trace_enabled() {
                 bus.emit_mmio_trace('W', 2, addr, val as u32, self.core_id);
             }
+        } else if !self.mpu_allows(addr, 2, Access::Write) {
         } else if Self::is_sio_local(addr) {
             // Pre-Stage-3 `Bus::write16` dropped SIO writes silently
             // (region 0xD had no write16 arm). Preserve that here: drop
@@ -912,6 +954,8 @@ impl CortexM33 {
             if bus.mmio_trace_enabled() {
                 bus.emit_mmio_trace('R', 1, addr, 0, self.core_id);
             }
+            0
+        } else if !self.mpu_allows(addr, 1, Access::Read) {
             0
         } else if Self::is_sio_local(addr) {
             // Matches the pre-Stage-3 `Bus::read8` 0xD path: read the
@@ -937,6 +981,7 @@ impl CortexM33 {
             if bus.mmio_trace_enabled() {
                 bus.emit_mmio_trace('W', 1, addr, val as u32, self.core_id);
             }
+        } else if !self.mpu_allows(addr, 1, Access::Write) {
         } else if Self::is_sio_local(addr) {
             // Pre-Stage-3 `Bus::write8` dropped SIO writes silently
             // (region 0xD had no write8 arm). Preserve that; see the
@@ -1071,38 +1116,6 @@ impl CortexM33 {
     /// Returns current IT block state (for testing).
     pub fn it_state(&self) -> u8 {
         self.it_state
-    }
-
-    // --- DCP (CP4/5) test/harness accessors (Phase 7 Stage D) ---
-
-    /// Read one 32-bit half of the DCP register file. `half_idx` is
-    /// `d*2 + (0 for half A, 1 for half B)`.
-    pub fn dcp_get_half(&self, half_idx: usize) -> u32 {
-        self.dcp_halves[half_idx]
-    }
-
-    /// Write one 32-bit half of the DCP register file.
-    pub fn dcp_set_half(&mut self, half_idx: usize, value: u32) {
-        self.dcp_halves[half_idx] = value;
-    }
-
-    /// Read the DCP status register (four result-classification bits).
-    pub fn dcp_get_status(&self) -> u32 {
-        self.dcp_status
-    }
-
-    /// Read a DCP double-precision value (index 0..7).
-    pub fn dcp_get_double(&self, idx: usize) -> f64 {
-        let lo = self.dcp_halves[idx * 2] as u64;
-        let hi = self.dcp_halves[idx * 2 + 1] as u64;
-        f64::from_bits((hi << 32) | lo)
-    }
-
-    /// Write a DCP double-precision value (index 0..7).
-    pub fn dcp_set_double(&mut self, idx: usize, v: f64) {
-        let bits = v.to_bits();
-        self.dcp_halves[idx * 2] = bits as u32;
-        self.dcp_halves[idx * 2 + 1] = (bits >> 32) as u32;
     }
 
     // --- Phase 7 Stage B test/integration accessors ----------------------

@@ -12,6 +12,7 @@ default-members = [
     "crates/rp2040-emu-tui",
     "crates/rp2350-emu",
     "crates/rp2350-emu-tui",
+    "crates/rp2350-run",
 ]
 resolver = "2"
 

@@ -38,6 +38,22 @@ use std::sync::Arc;
 
 use crate::threaded::CoreAtomics;
 
+/// What a write does with a GPIO register.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpioOp {
+    Put,
+    Xor,
+    Set,
+    Clear,
+}
+
+/// From the two lower bits of GPIOC's opc1.
+impl From<u16> for GpioOp {
+    fn from(opc1: u16) -> Self {
+        [Self::Put, Self::Xor, Self::Set, Self::Clear][(opc1 & 3) as usize]
+    }
+}
+
 pub trait CoreBus {
     // --- Canonical 13-method surface (LLD V7 §1) ----------------------
 
@@ -74,42 +90,16 @@ pub trait CoreBus {
 
     // --- GPIO OUT / OE / IN (Phase 3 Stage 6a) -----------------------
     //
-    // Typed accessors for bank-0 GPIO state (RP2354A only exposes bank 0
-    // through SIO). Both `Bus` and `WorkerBus` implement these:
-    //
-    // - `Bus` forwards to `self.sio.gpio_out` / `gpio_oe` / `self.gpio_in`.
-    // - `WorkerBus` forwards to `self.shared.gpio.*` — so CP0 GPIOC
-    //   writes on the threaded path land on the live `AtomicGpio` and
-    //   not on a dummy placeholder.
-    //
-    // These replaced the CP0 GPIOC call sites in `core/coprocessor.rs`
-    // that previously reached through `bus.sio_mut()`, which was a
-    // placeholder on `WorkerBus`.
+    // Typed accessors of bank 0 (GPIO 0 to 31) and 1 (GPIO 32 to 47).
+    // `Bus` forwards to its `sio`, `WorkerBus` to `self.shared.gpio`, so
+    // CP0 GPIOC writes on the threaded path land on the live `AtomicGpio`.
 
-    /// GPIO_OUT bulk read.
-    fn gpio_read_out(&self) -> u32;
-    /// GPIO_OUT bulk write.
-    fn gpio_write_out(&mut self, val: u32);
-    /// GPIO_OUT_SET: atomic OR.
-    fn gpio_set_out(&mut self, mask: u32);
-    /// GPIO_OUT_CLR: atomic AND-NOT.
-    fn gpio_clear_out(&mut self, mask: u32);
-    /// GPIO_OUT_XOR: atomic XOR.
-    fn gpio_xor_out(&mut self, mask: u32);
+    /// GPIO_OUT, or GPIO_OE if `oe`.
+    fn gpio_read(&self, oe: bool, bank: usize) -> u32;
+    fn gpio_write(&mut self, oe: bool, bank: usize, op: GpioOp, value: u32);
 
-    /// GPIO_OE bulk read.
-    fn gpio_read_oe(&self) -> u32;
-    /// GPIO_OE bulk write.
-    fn gpio_write_oe(&mut self, val: u32);
-    /// GPIO_OE_SET.
-    fn gpio_set_oe(&mut self, mask: u32);
-    /// GPIO_OE_CLR.
-    fn gpio_clear_oe(&mut self, mask: u32);
-    /// GPIO_OE_XOR.
-    fn gpio_xor_oe(&mut self, mask: u32);
-
-    /// GPIO_IN bulk read. Combined external-pin state as seen by CP0.
-    fn gpio_read_in(&self) -> u32;
+    /// GPIO_IN. Combined external-pin state as seen by CP0.
+    fn gpio_read_in(&self, bank: usize) -> u32;
 
     /// Wait-state getter / reset. TRANSIENT: used by the decode-execute
     /// fast/slow path and the debug-assert purity check. The canonical

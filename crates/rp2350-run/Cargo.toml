@@ -1,0 +1,16 @@
+[package]
+name = "rp2350-run"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Runs a firmware image on the emulated RP2350 from the boot ROM on, with its UART on the console and the board's external parts switched on by keys."
+
+[lints]
+workspace = true
+
+[dependencies]
+rp2350-emu = { version = "0.2", path = "../rp2350-emu" }
+tracing = { workspace = true, features = ["release_max_level_info"] }
+tracing-subscriber = { workspace = true }

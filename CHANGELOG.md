@@ -36,8 +36,54 @@ public release simply ships those current versions.
     `CYCCNT` measurements at 504 MHz (flash `CLKDIV=11` with `0xEB` QSPI,
     QPI PSRAM `CLKDIV=4` at 126 MHz and `CLKDIV=6` at 84 MHz).
 
+- **`rp2350-run`**, a new crate: a firmware image from the boot ROM on, its
+  UART on the console. Flash, PSRAM and an SD card are off unless switched
+  on by keys (`FLASH=4 PSRAM=8 SD=card`).
+- **`rp2350-emu` MPU**: the regions count for fetches, reads, writes,
+  stacking and the lazy flush of the FPU. A stopped instruction leaves the
+  registers and the IT state as they were.
+- **`rp2350-emu` QMI**: direct mode, the `ATRANS` windows, a flash chip that
+  can be erased and programmed (`Emulator::attach_flash`, `program_flash`),
+  the untranslated windows at `0x1C00_0000` and `0x1D00_0000`.
+- **`rp2350-emu` SPI devices**: `SpiDevice`, and an SD card
+  (`Emulator::attach_sd`).
+- **`rp2350-emu` UART host**: `uart_listen`, `uart_take_heard`,
+  `uart_receive`.
+- **`rp2350-emu`**: BOOTRAM with its boot locks, `LDA*`, `STL*`, `LDAEX*`,
+  `STLEX*`, the frequency counter, `CLK_PERI` and the other auxiliary clocks,
+  the SIO's registers for GPIO 32 to 47, the DMA requests of the PWM slices.
+
+### Changed
+
+- **`rp2350-emu` DCP (CP4)**: rewritten. Its instructions were ones of the
+  emulator's own; now they are those of the pico-sdk's
+  `hardware/dcp_instr.inc.S`, checked with the SDK's sequences against the
+  host's arithmetic. Denormals as zeros, and 0 for a NaN made an integer,
+  are assumed, not measured. `dcp_get_*` and `dcp_set_*` of `CortexM33` are
+  gone, and CP5 raises a `UsageFault`.
+- **`rp2350-emu` GPIOC (CP0) and RCP (CP7)**: the pico-sdk's encodings in the
+  place of the emulator's own.
+- **DMA and PIO** pass clocks in which nothing happens at once.
+
 ### Fixed
 
+- **`rp2350-emu` sleep**: WFI ends with SysTick and PendSV as well, and with
+  what only PRIMASK holds back; WFE with an interrupt. The time of a core
+  that sleeps goes on.
+- **`rp2350-emu` SysTick**: one that reached 0 at the end of a quantum was
+  lost.
+- **`rp2350-emu` exceptions**: a return from a nested interrupt faulted while
+  the thread's FPU state was still to be saved. `INVPC` is bit 18 of the
+  CFSR. `LDM.W` and `LDR.W` with an `EXC_RETURN` write their base back first.
+  A fault takes the place of a pending one by its priority. With no room for
+  a frame the stack pointer is the limit and the `UsageFault` is entered.
+- **`rp2350-emu` stack limits**: instructions that move SP below the limit
+  raise `STKOF`.
+- **`rp2350-emu`**: `CPSID`/`CPSIE` had I and F the wrong way round. CP10's
+  field in the CPACR is for the whole FPU. The XIP SRAM is at `0x13FF_C000`.
+  Narrow writes to the BOOTRAM. `TICKS` counts `clk_ref`. SPI frames that go
+  out bring one in. `PWM.EN` is another way to the slices' `CSR.EN`. A
+  PSRAM's contents repeat past its size.
 - **`rp2350-emu` SIO `INTERP0`/`INTERP1`** (RP2350 datasheet §3.1.9):
   Fixed `PEEK_FULL`/`POP_FULL` (`BASE2 + lane0_sm + lane1_sm` and single
   accumulator commit on `POP_FULL`), right-rotate before masking,

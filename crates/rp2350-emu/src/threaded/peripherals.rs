@@ -360,8 +360,6 @@ fn pll_read_from(regs: &[u32; 4], offset: u32, lock_at: Option<u64>, now: u64) -
 pub struct QmiState {
     /// QMI register backing store (28 words, offsets 0x000..0x06C).
     pub qmi_regs: [u32; 28],
-    /// XIP cache window offset (set by QMI M0_RFMT writes).
-    pub xip_cache_offset: u32,
 }
 
 impl QmiState {
@@ -369,7 +367,6 @@ impl QmiState {
     pub fn post_bootrom() -> Self {
         Self {
             qmi_regs: [0u32; 28],
-            xip_cache_offset: 0,
         }
     }
 

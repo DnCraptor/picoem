@@ -37,6 +37,9 @@ pub struct Sio {
     pub gpio_out: u32,
     /// SIO GPIO output enable register (offset 0x030).
     pub gpio_oe: u32,
+    /// GPIO_HI_OUT and GPIO_HI_OE: the pins from 32 on.
+    pub gpio_hi_out: u32,
+    pub gpio_hi_oe: u32,
     /// Inter-processor FIFO: Core 0 writes -> Core 1 reads.
     fifo_to_core1: Fifo,
     /// Inter-processor FIFO: Core 1 writes -> Core 0 reads.
@@ -79,6 +82,8 @@ impl Sio {
         Self {
             gpio_out: 0,
             gpio_oe: 0,
+            gpio_hi_out: 0,
+            gpio_hi_oe: 0,
             fifo_to_core1: Fifo::new(),
             fifo_to_core0: Fifo::new(),
             fifo_wof: [false; 2],
@@ -139,6 +144,8 @@ impl Sio {
     pub fn reset(&mut self) {
         self.gpio_out = 0;
         self.gpio_oe = 0;
+        self.gpio_hi_out = 0;
+        self.gpio_hi_oe = 0;
         self.fifo_to_core1 = Fifo::new();
         self.fifo_to_core0 = Fifo::new();
         self.fifo_wof = [false; 2];
@@ -162,7 +169,9 @@ impl Sio {
         match offset {
             0x000 => core as u32,   // CPUID
             0x010 => self.gpio_out, // GPIO_OUT
-            0x030 => self.gpio_oe,  // GPIO_OE
+            0x014 => self.gpio_hi_out,
+            0x030 => self.gpio_oe, // GPIO_OE
+            0x034 => self.gpio_hi_oe,
             // FIFO
             0x050 => self.fifo_st_read(core),
             0x058 => self.fifo_rd(core),
@@ -203,6 +212,15 @@ impl Sio {
             0x038 => self.gpio_oe |= val,  // GPIO_OE_SET
             0x040 => self.gpio_oe &= !val, // GPIO_OE_CLR
             0x048 => self.gpio_oe ^= val,  // GPIO_OE_XOR
+            // The same for the pins from 32 on
+            0x014 => self.gpio_hi_out = val,
+            0x01C => self.gpio_hi_out |= val,
+            0x024 => self.gpio_hi_out &= !val,
+            0x02C => self.gpio_hi_out ^= val,
+            0x034 => self.gpio_hi_oe = val,
+            0x03C => self.gpio_hi_oe |= val,
+            0x044 => self.gpio_hi_oe &= !val,
+            0x04C => self.gpio_hi_oe ^= val,
             // FIFO
             0x050 => self.fifo_st_write(val, core),
             0x054 => self.fifo_wr(val, core),
@@ -239,6 +257,27 @@ impl Sio {
                     (self.mtimecmp[core] & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32)
             }
             _ => {}
+        }
+    }
+
+    /// GPIO_OUT or GPIO_OE of the pins below 32 (bank 0) or above.
+    #[inline]
+    pub fn gpio_register(&self, oe: bool, bank: usize) -> &u32 {
+        match (oe, bank) {
+            (false, 0) => &self.gpio_out,
+            (true, 0) => &self.gpio_oe,
+            (false, _) => &self.gpio_hi_out,
+            (true, _) => &self.gpio_hi_oe,
+        }
+    }
+
+    #[inline]
+    pub fn gpio_register_mut(&mut self, oe: bool, bank: usize) -> &mut u32 {
+        match (oe, bank) {
+            (false, 0) => &mut self.gpio_out,
+            (true, 0) => &mut self.gpio_oe,
+            (false, _) => &mut self.gpio_hi_out,
+            (true, _) => &mut self.gpio_hi_oe,
         }
     }
 

@@ -20,7 +20,7 @@ use crate::peripherals::uart::{UART0_BASE, UART1_BASE};
 
 // --- addresses used across the matrix -------------------------------
 const ROM_BASE: u32 = 0x0000_0000;
-const XIP_SRAM_BASE: u32 = 0x1C00_0000;
+const XIP_SRAM_BASE: u32 = 0x13FF_C000;
 const SRAM_BASE: u32 = 0x2000_0000;
 const APB_CLOCKS_CLK_SYS_CTRL: u32 = 0x4001_003C; // plain RW (verified)
 const PIO0_BASE: u32 = 0x5020_0000;
@@ -1205,36 +1205,27 @@ fn s65_adc_fcs_byte_write_non_w1c_lane_preserves_rw_bits() {
 
 // --- §6.5 SHA256 CSR (Shape B) ---
 
-/// Trigger ERR_WDATA_NOT_RDY by writing 17 WDATA words. After the 16th
-/// triggers a compress, the 17th sets the bit.
-fn establish_sha256_err_wdata(bus: &mut Bus) {
-    for _ in 0..17 {
+#[test]
+fn s65_sha256_narrow_writes_leave_the_hash_alone_and_fill_words() {
+    // CSR bit 0 (START) is self-clearing and reads as 0, so a byte written to
+    // another lane does not start a new hash. Bytes written to WDATA are
+    // gathered into words.
+    let mut bus = Bus::new();
+    for _ in 0..16 {
         bus.write32(SHA256_WDATA, 0xDEAD_BEEF, 0);
     }
-}
+    let sum = bus.read32(SHA256_BASE + 0x08, 0);
+    bus.write8(SHA256_CSR + 1, 0x02, 0); // BSWAP off
+    assert_eq!(bus.read32(SHA256_CSR, 0), 0x0206);
+    assert_eq!(bus.read32(SHA256_BASE + 0x08, 0), sum);
 
-#[test]
-fn s65_sha256_csr_byte_write_clears_err_without_retriggering_start() {
-    // CSR bit 3 (ERR_WDATA_NOT_RDY) is W1C; bit 0 (START) is
-    // self-clearing-W (reads as 0). Seed err_wdata via 17 writes,
-    // then byte-write lane 0 with 0x08 to clear bit 3. Bit 0 should
-    // not re-trigger (read-back is 0, write-back 0 → no start).
-    let mut bus = Bus::new();
-    establish_sha256_err_wdata(&mut bus);
-    let csr_before = bus.read32(SHA256_CSR, 0);
-    // SHA256 bit-3 (ERR_WDATA_NOT_RDY) latching is deterministic per
-    // sha256.rs:154-156: writing a 17th WDATA word sets the bit, and
-    // it's cleared only by W1C to CSR. A silent skip hides regressions
-    // in the WDATA latch — fail loudly if setup doesn't produce it.
-    assert_ne!(
-        csr_before & 0x08,
-        0,
-        "setup: SHA256 ERR_WDATA_NOT_RDY must latch after 17 WDATA writes (csr={csr_before:#x})"
-    );
-    // Byte-write lane 0 with 0x08 (clear ERR_WDATA_NOT_RDY).
-    bus.write8(SHA256_CSR, 0x08, 0);
-    let csr_after = bus.read32(SHA256_CSR, 0);
-    assert_eq!(csr_after & 0x08, 0, "ERR_WDATA_NOT_RDY must be cleared");
+    let mut bytes = Bus::new();
+    for _ in 0..16 {
+        for b in 0xDEAD_BEEF_u32.to_le_bytes() {
+            bytes.write8(SHA256_WDATA, b, 0);
+        }
+    }
+    assert_eq!(bytes.read32(SHA256_BASE + 0x08, 0), sum);
     assert!(!bus.bus_fault(0), "no fault");
 }
 

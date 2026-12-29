@@ -194,6 +194,8 @@ impl ThreadedEmulator {
             pads_bank0,
             dma,
             clk_ref_ctrl,
+            aux_clocks: _,
+            fc0_src: _,
             clk_sys_ctrl,
             clk_sys_div,
             clock_tree,
@@ -204,8 +206,10 @@ impl ThreadedEmulator {
             rosc_regs,
             xosc_regs,
             gpio_hi_noise_state,
-            qmi_regs,
-            xip_cache_offset,
+            qmi,
+            flash_chip: _,
+            bootsel: _,
+            bootram: _,
             gpio_in,
             gpio_in_hi,
             gpio_external_in,
@@ -265,6 +269,8 @@ impl ThreadedEmulator {
             gpio_external_in_hi.load(Ordering::Relaxed),
             gpio_external_mask_hi,
         ));
+        shared_gpio.write_out(1, sio.gpio_hi_out);
+        shared_gpio.write_oe(1, sio.gpio_hi_oe);
         let shared_sio = Arc::new(ThreadedSio::seed(&sio));
 
         // Carry any unconsumed single-threaded FIFO-wake signal into the
@@ -298,8 +304,7 @@ impl ThreadedEmulator {
                 gpio_hi_noise_state,
             }),
             qmi: Mutex::new(QmiState {
-                qmi_regs,
-                xip_cache_offset,
+                qmi_regs: qmi.regs(),
             }),
             resets: Mutex::new(ResetsState { resets_state }),
             apb: Mutex::new(ApbState {
@@ -766,20 +771,26 @@ fn core_worker_body(
     for _ in 0..n {
         target = target.wrapping_add(step_q as u64);
 
-        // WFE wake: consume the event_flag and clear wfe_waiting so the
-        // step loop resumes execution. WFI wake is Phase 5. Pairs with
-        // `CoreAtomics::sev_both`'s `Release` store on the SEV caller
-        // side via `event_flag_consume`'s `AcqRel` swap.
-        if shared.atomics.is_wfe_waiting(idx) && shared.atomics.event_flag_consume(idx) {
-            shared.atomics.clear_wfe_waiting(idx);
-        }
-
         // Merge coordinator-/peer-asserted IRQs into this core's NVIC.
         // `take_irq_pending` is an `AcqRel` swap-to-zero — the non-zero
         // return is the consume-and-merge trigger (LLD V7 §2).
         let pending = shared.atomics.take_irq_pending(idx);
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
+        }
+
+        // WFE wake: consume the event_flag and clear wfe_waiting so the
+        // step loop resumes execution. Pairs with
+        // `CoreAtomics::sev_both`'s `Release` store on the SEV caller
+        // side via `event_flag_consume`'s `AcqRel` swap. An exception that
+        // the core can take wakes it as well.
+        if shared.atomics.is_wfe_waiting(idx)
+            && (shared.atomics.event_flag_consume(idx) || core.exception_to_take().is_some())
+        {
+            shared.atomics.clear_wfe_waiting(idx);
+        }
+        if shared.atomics.is_halted(idx) && core.wfi_ends_with_irqs() {
+            shared.atomics.clear_halted(idx);
         }
 
         // Hoist the cross-thread atomic loads out of the inner hot path.
@@ -813,11 +824,10 @@ fn core_worker_body(
                 }
             }
         }
+        core.sleep_until(target);
         core.ppb.update_latest_cycles(core.cycles());
 
         // Phase 4 Stage B (HLD V7 §4.1): per-core SysTick advance.
-        // Halted cores produce a zero delta via the snapshot in
-        // `Ppb::systick_advance`, matching serial.
         core.ppb.systick_advance(core.cycles());
 
         // Phase 4 Stage C (HLD V7 §5.1): single-barrier rendezvous
@@ -1110,7 +1120,7 @@ fn tick_peripherals(shared: &SharedState, cycles: u32) {
     // Steps 1–3 under a single timers-lock acquire (HLD V7 §3.1).
     {
         let mut timers = shared.peripherals.timers.lock().unwrap();
-        timers.ticks.advance_all(cycles);
+        timers.ticks.advance_sys(cycles, &tree);
 
         if !held(RESET_TIMER0) {
             let edges = timers.ticks.take_timer0_edges();
@@ -1284,9 +1294,9 @@ mod tests {
         threaded.shared.atomics.set_halted(0);
         threaded.shared.atomics.set_halted(1);
 
-        // step_quantum=64 sys_clks, TIMER0 CYCLES=12 ⇒ 5 edges/quantum.
-        // Two quanta (≥10 µs) is comfortably past the ALARM0=5 target.
-        threaded.run_quanta(2);
+        // step_quantum=64 sys_clks at 150 MHz, clk_ref/12 = 1 MHz: 20 quanta
+        // are 8.5 µs, past the ALARM0=5 target.
+        threaded.run_quanta(20);
 
         // TIMER0.INTR bit 0 latches on ALARM0 match and stays set
         // until an ISR W1Cs it. Observable post-run regardless of
@@ -3205,18 +3215,12 @@ mod tests {
                 threaded.shared.atomics.is_wfe_waiting(0),
                 "WFE must have parked core 0 (set wfe_waiting via core::wfe)"
             );
-            // PC advanced past the WFE (Thumb-16, +2) — proving WFE
-            // executed exactly once before the inner-loop break fired.
-            // Without the line-809 break, subsequent NOPs at 0x2000_0102+
-            // would have run too, but they don't move PC differently from
-            // a correctly-broken loop because the first re-entry top-of-
-            // quantum check would still flag wfe_waiting. The cycle count
-            // is the cleaner signal: only one instruction executed.
-            let core_cycles = threaded.core_cycles(0);
-            assert!(
-                core_cycles >= 1 && core_cycles < threaded.step_quantum as u64,
-                "core 0 should have stopped early on WFE (cycles={core_cycles})"
-            );
+            // PC is right behind the WFE (Thumb-16, +2): the NOPs have not
+            // run. The rest of the quantum was slept through.
+            let core0 = threaded.core0.as_ref().unwrap();
+            assert_eq!(core0.regs.pc(), 0x2000_0102, "core 0 should have stopped early on WFE");
+            assert_eq!(core0.cycles(), threaded.step_quantum as u64);
+            assert!(core0.counters.wfe_cycles > 0);
         }
 
         /// Lines 591/602/644 (Ok arms) and 664 None branch — happy-path

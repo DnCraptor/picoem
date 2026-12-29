@@ -373,10 +373,9 @@ impl PioBlock {
     }
 
     /// Advance PIO block by `n` system clocks. Quantum-end variant of
-    /// [`Self::step`]. Initial implementation is a naive loop — preserves all
-    /// cross-cycle state (SM clock divider accumulators, FIFO pressure,
-    /// pin-output merging). A bulk-advance optimisation is future work if
-    /// PIO appears hot in a flamegraph.
+    /// [`Self::step`]: the same state after it, but the clocks in which every
+    /// SM only counts its divider or its delay, or rests in a stall, are
+    /// passed at once.
     pub fn step_n(&mut self, n: u32, gpio_in: u32) {
         self.step_n_with_pins(n, gpio_in as u64);
     }
@@ -386,9 +385,45 @@ impl PioBlock {
         if self.sm_enabled_mask == 0 {
             return;
         }
-        for _ in 0..n {
-            self.step_with_pins(gpio_pins);
+        // The diagnostic looks at the pads in every clock
+        if cfg!(feature = "pio-pad-diag") {
+            for _ in 0..n {
+                self.step_with_pins(gpio_pins);
+            }
+            return;
         }
+        let gpio_in = self.local_gpio_window(gpio_pins);
+        let mut left = n;
+        while left > 0 {
+            let idle = self
+                .sm
+                .iter()
+                .map(|sm| sm.idle_clocks())
+                .min()
+                .unwrap_or(0)
+                .min(left);
+            if idle > 0 {
+                for sm in &mut self.sm {
+                    sm.pass(idle);
+                }
+                left -= idle;
+                continue;
+            }
+            let irq_flags = self.irq_flags;
+            if self
+                .sm
+                .iter()
+                .all(|sm| !sm.enabled || sm.rests(irq_flags, gpio_in))
+            {
+                for sm in &mut self.sm {
+                    sm.rest(left);
+                }
+                break;
+            }
+            self.step_with_pins(gpio_pins);
+            left -= 1;
+        }
+        self.merge_pin_outputs();
     }
 
     #[inline]
@@ -1666,6 +1701,95 @@ mod tests {
     fn step_n(pio: &mut PioBlock, n: usize, gpio_in: u32) {
         for _ in 0..n {
             pio.step(gpio_in);
+        }
+    }
+
+    /// Many clocks at once and one after the other end in the same state, for
+    /// programs that delay, wait, stall and shift, with any divider.
+    #[test]
+    fn many_clocks_are_as_many_single_ones() {
+        const PROGRAM: [u16; 16] = [
+            0xE081, // set pindirs, 1
+            0x80A0, // pull block
+            0x7F01, // out pins, 1 [31]
+            0xE300, // set pins, 0 [3]
+            0x00C2, // jmp pin, 2
+            0x20A2, // wait 1 pin, 2
+            0x4004, // in pins, 4
+            0x8020, // push block
+            0xC001, // irq set 1
+            0x2041, // wait 0 irq 1
+            0xE03F, // set x, 31
+            0x044B, // jmp x--, 11 [4]
+            0xA042, // nop
+            0x8060, // push iffull block
+            0x80E0, // pull ifempty block
+            0x0001, // jmp 1
+        ];
+        let mut random = 0x1234_5678u32;
+        let mut next = move |below: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 8) % below
+        };
+        for _ in 0..200 {
+            let mut pios = [PioBlock::new(), PioBlock::new()];
+            let set_up: Vec<_> = (0..4)
+                .map(|_| (next(3), next(4) as u16, next(256) as u8, next(16) as u8))
+                .collect();
+            for pio in &mut pios {
+                pio.instr_mem[..16].copy_from_slice(&PROGRAM);
+                for (sm, &(on, int, frac, pc)) in set_up.iter().enumerate() {
+                    pio.set_sm_enabled(sm, on != 0);
+                    pio.sm[sm].clkdiv_int = int;
+                    pio.sm[sm].clkdiv_frac = if int == 0 { 0 } else { frac };
+                    pio.sm[sm].pc = pc;
+                }
+            }
+            for _ in 0..30 {
+                let (n, pins, sm, word) = (next(300), next(16), next(4) as usize, next(1 << 24));
+                let (what, irq) = (next(4), next(8));
+                for pio in &mut pios {
+                    match what {
+                        0 => _ = pio.sm[sm].tx_fifo.push(word),
+                        1 => _ = pio.sm[sm].rx_fifo.pop(),
+                        2 => pio.irq_flags &= !(1 << irq),
+                        _ => {}
+                    }
+                }
+                pios[0].step_n(n, pins);
+                for _ in 0..n {
+                    pios[1].step(pins);
+                }
+                let state = |pio: &PioBlock| {
+                    let sms = pio.sm.each_ref().map(|sm| {
+                        let registers = [
+                            sm.x,
+                            sm.y,
+                            sm.isr,
+                            sm.osr,
+                            sm.clkdiv_acc,
+                            sm.last_insn as u32,
+                        ];
+                        let counts = [
+                            sm.pc,
+                            sm.isr_count,
+                            sm.osr_count,
+                            sm.delay_count,
+                            sm.stalled as u8,
+                        ];
+                        (
+                            registers,
+                            counts,
+                            sm.stall_cycles,
+                            sm.pc_visits,
+                            sm.tx_fifo.level(),
+                            sm.rx_fifo.level(),
+                        )
+                    });
+                    (sms, pio.irq_flags, pio.pad_out, pio.pad_oe)
+                };
+                assert_eq!(state(&pios[0]), state(&pios[1]), "after {n} clocks");
+            }
         }
     }
 

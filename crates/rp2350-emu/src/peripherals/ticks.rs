@@ -24,7 +24,8 @@
 //!
 //! # Tick semantics
 //!
-//! Per `sys_clk` cycle, each enabled domain accumulates `1` sys_clk.
+//! The generators count `clk_ref` (12 MHz from the crystal), not `clk_sys`.
+//! Per `clk_ref` cycle, each enabled domain accumulates `1`.
 //! When the accumulator reaches `CYCLES` the divider emits one tick
 //! edge and the accumulator drops back by `CYCLES`. A write of
 //! `CYCLES = 0` **halts** the domain — no edges ever fire until a
@@ -48,6 +49,7 @@
 //! path.
 
 use super::apply_alias_rmw;
+use picoem_common::clocks::ClockTree;
 
 /// TICKS peripheral base address (RP2350 datasheet §8.5).
 pub const TICKS_BASE: u32 = 0x4010_8000;
@@ -90,17 +92,17 @@ pub const CYCLES_POST_BOOTROM: u32 = 12;
 /// Per-domain state.
 ///
 /// `enable` + `cycles` are firmware-visible (via [`TicksRegs::read32`]).
-/// `running` mirrors `enable` at read-time when `cycles > 0`. `sys_clks`
+/// `running` mirrors `enable` at read-time when `cycles > 0`. `ref_clks`
 /// is the internal fixed-point accumulator (hidden — firmware never
 /// reads it directly; `COUNT` reads report the down-count view).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Domain {
     pub enable: bool,
     pub cycles: u32,
-    /// Internal sys_clk accumulator. On each tick this climbs by the
-    /// number of sys_clks consumed; when it reaches `cycles` an edge
+    /// Internal clk_ref accumulator. On each tick this climbs by the
+    /// number of ref_clks consumed; when it reaches `cycles` an edge
     /// fires and it wraps back by `cycles`.
-    pub sys_clks: u32,
+    pub ref_clks: u32,
     /// Pending edge count for this domain since the consumer last
     /// drained it. Only the TIMER0 / TIMER1 domains have a real
     /// consumer today; others leave their edges to accumulate until
@@ -109,7 +111,7 @@ pub struct Domain {
 }
 
 impl Domain {
-    /// Advance this domain by `cycles` sys_clk ticks. No-op if disabled
+    /// Advance this domain by `cycles` ref_clk ticks. No-op if disabled
     /// or if `self.cycles == 0` (divider halted per datasheet §8.5).
     /// Returns the number of edges emitted (also latched into
     /// `pending_edges`).
@@ -117,10 +119,10 @@ impl Domain {
         if !self.enable || self.cycles == 0 {
             return 0;
         }
-        self.sys_clks = self.sys_clks.saturating_add(cycles);
+        self.ref_clks = self.ref_clks.saturating_add(cycles);
         let divisor = self.cycles;
-        let edges = self.sys_clks / divisor;
-        self.sys_clks -= edges * divisor;
+        let edges = self.ref_clks / divisor;
+        self.ref_clks -= edges * divisor;
         self.add_edges(edges);
         edges
     }
@@ -129,7 +131,7 @@ impl Domain {
         self.pending_edges = self.pending_edges.saturating_add(n);
     }
 
-    /// Down-count view for `COUNT` — reports `cycles - sys_clks` so
+    /// Down-count view for `COUNT` — reports `cycles - ref_clks` so
     /// firmware reading sees a countdown rather than a count-up.
     /// Matches datasheet §8.5 "COUNT reads as the remaining count
     /// before the next edge." Returns 0 if disabled or `cycles == 0`.
@@ -137,13 +139,15 @@ impl Domain {
         if !self.enable || self.cycles == 0 {
             return 0;
         }
-        self.cycles.saturating_sub(self.sys_clks)
+        self.cycles.saturating_sub(self.ref_clks)
     }
 }
 
 /// TICKS register storage — six independent domains.
 pub struct TicksRegs {
     pub domains: [Domain; DOMAIN_COUNT],
+    /// What is left of a `clk_ref` cycle after [`Self::advance_sys`]
+    ref_remainder: u64,
 }
 
 impl TicksRegs {
@@ -153,6 +157,7 @@ impl TicksRegs {
     pub fn new_hardware_reset() -> Self {
         Self {
             domains: [Domain::default(); DOMAIN_COUNT],
+            ref_remainder: 0,
         }
     }
 
@@ -175,12 +180,27 @@ impl TicksRegs {
         *self = Self::post_bootrom();
     }
 
-    /// Advance every enabled domain by `cycles` sys_clk ticks. Per
+    /// Advance every enabled domain by `cycles` of `clk_ref`. Per
     /// HLD V5 §5.5 the tick runs every cycle unconditionally (no
     /// fast-path gate in V5).
     pub fn advance_all(&mut self, cycles: u32) {
         for d in self.domains.iter_mut() {
             let _ = d.advance(cycles);
+        }
+    }
+
+    /// The same for `sys_clks` of the system clock: the generators count the
+    /// reference clock, so a microsecond stays one whatever `clk_sys` is.
+    pub fn advance_sys(&mut self, sys_clks: u32, clocks: &ClockTree) {
+        let (sys, reference) = (clocks.sys_clk_hz as u64, clocks.ref_clk_hz as u64);
+        if sys == reference || sys == 0 {
+            return self.advance_all(sys_clks);
+        }
+        self.ref_remainder += sys_clks as u64 * reference;
+        if self.ref_remainder >= sys {
+            let ref_clks = self.ref_remainder / sys;
+            self.ref_remainder %= sys;
+            self.advance_all(ref_clks as u32);
         }
     }
 
@@ -272,10 +292,10 @@ impl TicksRegs {
                 if new_enable != dom.enable {
                     // Starting or stopping the divider — zero the
                     // accumulator so the next edge fires `CYCLES`
-                    // sys_clks from the transition (matches silicon
+                    // ref_clks from the transition (matches silicon
                     // behaviour described in §8.5: a fresh ENABLE
                     // edge restarts the count from zero).
-                    dom.sys_clks = 0;
+                    dom.ref_clks = 0;
                 }
                 dom.enable = new_enable;
             }
@@ -284,8 +304,8 @@ impl TicksRegs {
                 apply_alias_rmw(&mut word, value, alias);
                 if word != dom.cycles {
                     // Rate change — reset the accumulator so we don't
-                    // carry partial sys_clks across a divider swap.
-                    dom.sys_clks = 0;
+                    // carry partial ref_clks across a divider swap.
+                    dom.ref_clks = 0;
                 }
                 dom.cycles = word;
             }
@@ -295,7 +315,7 @@ impl TicksRegs {
                 // (V5 §5.4 explicitly lists COUNT as a phase-reset
                 // trigger). Matches silicon where a write to the
                 // debug-only COUNT port would force-reset the divider.
-                dom.sys_clks = 0;
+                dom.ref_clks = 0;
             }
             _ => return false,
         }
@@ -357,7 +377,7 @@ mod tests {
         for d in t.domains.iter() {
             assert!(!d.enable);
             assert_eq!(d.cycles, 0);
-            assert_eq!(d.sys_clks, 0);
+            assert_eq!(d.ref_clks, 0);
             assert_eq!(d.pending_edges, 0);
         }
     }
@@ -402,18 +422,18 @@ mod tests {
     // --- Edge emission ---------------------------------------------------
 
     #[test]
-    fn cycles_12_emits_one_edge_per_12_sys_clks() {
+    fn cycles_12_emits_one_edge_per_12_ref_clks() {
         let mut t = TicksRegs::new_hardware_reset();
         t.domains[DOMAIN_TIMER0].enable = true;
         t.domains[DOMAIN_TIMER0].cycles = 12;
-        // 12 sys_clks → exactly 1 edge.
+        // 12 ref_clks → exactly 1 edge.
         t.advance_all(12);
         assert_eq!(t.take_timer0_edges(), 1);
-        // Another 11 — no edge yet, 11 sys_clks accumulated.
+        // Another 11 — no edge yet, 11 ref_clks accumulated.
         t.advance_all(11);
         assert_eq!(t.take_timer0_edges(), 0);
-        assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 11);
-        // One more sys_clk → edge fires.
+        assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 11);
+        // One more ref_clk → edge fires.
         t.advance_all(1);
         assert_eq!(t.take_timer0_edges(), 1);
     }
@@ -423,7 +443,7 @@ mod tests {
         let mut t = TicksRegs::new_hardware_reset();
         t.domains[DOMAIN_TIMER0].enable = true;
         t.domains[DOMAIN_TIMER0].cycles = 12;
-        // 150 MHz / 12 = 12.5M edges per second. Feed 12000 sys_clks;
+        // 12 MHz / 12 = 1M edges per second. Feed 12000 ref_clks;
         // expect 1000 edges.
         t.advance_all(12_000);
         assert_eq!(t.take_timer0_edges(), 1_000);
@@ -488,11 +508,11 @@ mod tests {
     fn write_count_reports_invalidation_and_resets_accumulator() {
         let mut t = TicksRegs::post_bootrom();
         t.domains[DOMAIN_TIMER0].enable = true;
-        t.domains[DOMAIN_TIMER0].sys_clks = 7; // partial accumulator
+        t.domains[DOMAIN_TIMER0].ref_clks = 7; // partial accumulator
         let off_count = DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE + COUNT_OFFSET;
         let invalidates = t.write32(off_count, 0, 0);
         assert!(invalidates);
-        assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 0);
+        assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 0);
     }
 
     #[test]
@@ -512,9 +532,9 @@ mod tests {
         let mut t = TicksRegs::post_bootrom();
         t.domains[DOMAIN_TIMER0].enable = true;
         let off_count = DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE + COUNT_OFFSET;
-        // 0 sys_clks accumulated + cycles=12 → COUNT=12.
+        // 0 ref_clks accumulated + cycles=12 → COUNT=12.
         assert_eq!(t.read32(off_count), 12);
-        // Advance 5 sys_clks → COUNT=7.
+        // Advance 5 ref_clks → COUNT=7.
         t.advance_all(5);
         assert_eq!(t.read32(off_count), 7);
     }
@@ -534,23 +554,23 @@ mod tests {
         let mut t = TicksRegs::new_hardware_reset();
         t.domains[DOMAIN_TIMER0].enable = true;
         t.domains[DOMAIN_TIMER0].cycles = 12;
-        t.advance_all(7); // partial — 7 sys_clks accumulated
-        assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 7);
+        t.advance_all(7); // partial — 7 ref_clks accumulated
+        assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 7);
         // Rate change to 24 via register write. Accumulator resets.
         let off_cycles = DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE + CYCLES_OFFSET;
         t.write32(off_cycles, 24, 0);
-        assert_eq!(t.domains[DOMAIN_TIMER0].sys_clks, 0);
+        assert_eq!(t.domains[DOMAIN_TIMER0].ref_clks, 0);
     }
 
     #[test]
     fn enable_edge_resets_accumulator() {
         let mut t = TicksRegs::new_hardware_reset();
         t.domains[DOMAIN_TIMER0].cycles = 12;
-        t.domains[DOMAIN_TIMER0].sys_clks = 99;
+        t.domains[DOMAIN_TIMER0].ref_clks = 99;
         let off_ctrl = DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE + CTRL_OFFSET;
         t.write32(off_ctrl, CTRL_ENABLE, 0);
         assert_eq!(
-            t.domains[DOMAIN_TIMER0].sys_clks, 0,
+            t.domains[DOMAIN_TIMER0].ref_clks, 0,
             "ENABLE 0→1 transition must zero the accumulator"
         );
     }

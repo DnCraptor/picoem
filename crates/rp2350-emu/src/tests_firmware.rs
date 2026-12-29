@@ -1,0 +1,236 @@
+//! What firmware built with the pico-sdk does before and beside its `main`,
+//! each thing by itself.
+
+use crate::bus::Bus;
+use crate::core::CortexM33;
+use crate::peripherals::spi::SpiDevice;
+
+const DATA: u32 = 0x2000_1000;
+
+fn core_and_bus() -> (CortexM33, Bus) {
+    let mut bus = Bus::new();
+    bus.resets_state = 0;
+    (CortexM33::new(0, bus.atomics.clone()), bus)
+}
+
+/// `ldaex*` and `stlex*`, with the SDK's software spin lock `strexb`, as the
+/// assembler has them, and `lda*`, `stl*`.
+#[test]
+fn acquire_and_release() {
+    let (mut cpu, mut bus) = core_and_bus();
+    cpu.set_reg(1, DATA);
+    for (size, mask) in [(0, 0xFFu32), (1, 0xFFFF), (2, 0xFFFF_FFFF)] {
+        let form = size << 4;
+        bus.write32(DATA, 0x8765_4321, 0);
+        cpu.execute_one_wide_with_bus(0xE8D1, 0x0FCF | form, &mut bus); // ldaex r0, [r1]
+        assert_eq!(cpu.reg(0), 0x8765_4321 & mask);
+        cpu.set_reg(0, 0x1234_5678);
+        for refused in [0, 1] {
+            cpu.execute_one_wide_with_bus(0xE8C1, 0x0FC2 | form, &mut bus); // stlex r2, r0, [r1]
+            assert_eq!(cpu.reg(2), refused, "size {size}");
+            assert_eq!(
+                bus.read32(DATA, 0),
+                0x8765_4321 & !mask | 0x1234_5678 & mask
+            );
+            cpu.set_reg(0, 0);
+        }
+        cpu.set_reg(0, 0xFFFF_FFFF);
+        cpu.execute_one_wide_with_bus(0xE8C1, 0x0F8F | form, &mut bus); // stl r0, [r1]
+        assert_eq!(bus.read32(DATA, 0) & mask, mask);
+        cpu.set_reg(0, 0);
+        cpu.execute_one_wide_with_bus(0xE8D1, 0x0F8F | form, &mut bus); // lda r0, [r1]
+        assert_eq!(cpu.reg(0), mask);
+    }
+    // spin_lock_unsafe_blocking: ldaexb, cmp, strexb
+    bus.write32(DATA, 0, 0);
+    cpu.execute_one_wide_with_bus(0xE8D1, 0x0FCF, &mut bus);
+    cpu.set_reg(0, 1);
+    cpu.execute_one_wide_with_bus(0xE8C1, 0x0F42, &mut bus);
+    assert_eq!((cpu.reg(2), bus.read32(DATA, 0)), (0, 1));
+}
+
+/// `ldmia.w sp!, {r4, pc}` and `ldr.w pc, [sp], #4` end a handler as `pop`
+/// does: the frame is above what they take off the stack.
+#[test]
+fn a_wide_pop_ends_a_handler() {
+    for (hw0, hw1, words) in [(0xE8BDu16, 0x8010u16, 2u32), (0xF85D, 0xFB04, 1)] {
+        let (mut cpu, mut bus) = core_and_bus();
+        cpu.regs.msp = 0x2000_2000;
+        cpu.regs.r[13] = cpu.regs.msp;
+        cpu.regs.set_pc(0x2000_0400);
+        cpu.set_reg(0, 0x1111);
+        cpu.ppb.vtor = 0x2000_4000;
+        bus.write32(0x2000_4000 + 14 * 4, 0x2000_0201, 0);
+        cpu.test_enter_exception(14, &mut bus);
+        cpu.set_reg(0, 0);
+        cpu.regs.r[13] -= 4 * words;
+        let sp = cpu.regs.r[13];
+        bus.write32(sp, 0x4444, 0);
+        bus.write32(sp + 4 * (words - 1), cpu.regs.r[14], 0);
+        cpu.execute_one_wide_with_bus(hw0, hw1, &mut bus);
+        assert!(cpu.pending_fault.is_none(), "{:?}", cpu.pending_fault);
+        assert_eq!(
+            (cpu.regs.ipsr(), cpu.regs.sp(), cpu.reg(0), cpu.regs.pc()),
+            (0, 0x2000_2000, 0x1111, 0x2000_0400),
+            "{hw0:04x} {hw1:04x}"
+        );
+    }
+}
+
+#[test]
+fn cps_names_its_masks() {
+    let (mut cpu, _) = core_and_bus();
+    cpu.execute_one(0xB672); // cpsid i
+    assert_eq!((cpu.regs.primask, cpu.regs.faultmask), (1, 0));
+    cpu.execute_one(0xB662); // cpsie i
+    cpu.execute_one(0xB671); // cpsid f
+    assert_eq!((cpu.regs.primask, cpu.regs.faultmask), (0, 1));
+    cpu.execute_one(0xB661); // cpsie f
+    assert_eq!((cpu.regs.primask, cpu.regs.faultmask), (0, 0));
+}
+
+/// The SDK enables CP10 alone; that is all of the FPU.
+#[test]
+fn cp10_enables_the_fpu() {
+    let (mut cpu, mut bus) = core_and_bus();
+    cpu.ppb.cpacr = 3 << 20;
+    cpu.set_reg(0, 0x4000_0000);
+    for (hw0, hw1) in [(0xEE00, 0x0A10), (0xED2D, 0x8B02)] {
+        // vmov s0, r0; vpush {d8}, which is CP11's
+        cpu.regs.r[13] = 0x2000_2000;
+        cpu.execute_one_wide_with_bus(hw0, hw1, &mut bus);
+        assert!(cpu.pending_fault.is_none(), "{hw0:04x} {hw1:04x}");
+    }
+    cpu.ppb.cpacr = 3 << 22;
+    cpu.execute_one_wide_with_bus(0xEE00, 0x0A10, &mut bus);
+    assert!(cpu.pending_fault.is_some());
+}
+
+/// How murr finds a PSRAM's size: it writes where a smaller chip has its
+/// start again.
+#[test]
+fn a_small_psram_repeats() {
+    const MB: u32 = 1 << 20;
+    let (_, mut bus) = core_and_bus();
+    bus.attach_psram(2 * MB as usize);
+    bus.write32(0x400C_8000, 0b11 << 8 | 0b11, 0); // XIP_CTRL.WRITABLE_M0, _M1
+    bus.write32(0x1500_0000, 0x1234_5678, 0);
+    for at in [0x1500_0000 + 2 * MB, 0x1500_0000 + 6 * MB] {
+        assert_eq!(bus.read32(at, 0), 0x1234_5678, "{at:x}");
+    }
+    bus.write32(0x1500_0000 + 2 * MB, 0xAA, 0);
+    assert_eq!(bus.read32(0x1500_0000, 0), 0xAA);
+}
+
+/// `ATRANS` moves the flash of the cached and the uncached window, and not
+/// that of the third one, where the boot ROM reads.
+#[test]
+fn the_untranslated_window() {
+    let (_, mut bus) = core_and_bus();
+    bus.attach_flash(4 << 20);
+    bus.program_flash(0, &1u32.to_le_bytes());
+    bus.program_flash(0x10_0000, &2u32.to_le_bytes());
+    bus.write32(0x400D_0034, 0x400 << 16 | 0x100, 0); // ATRANS0: from 1 MB
+    assert_eq!(bus.read32(0x1400_0000, 0), 2);
+    assert_eq!(bus.read32(0x1C00_0000, 0), 1);
+}
+
+/// `clock_get_hz()` believes what it has set; `frequency_count_khz()` counts.
+#[test]
+fn clocks_can_be_counted() {
+    let (_, mut bus) = core_and_bus();
+    let count = |bus: &mut Bus, src: u32| {
+        bus.write32(0x4001_00A0, src, 0); // FC0_SRC
+        assert_eq!(bus.read32(0x4001_00A4, 0) & 1 << 4, 1 << 4, "DONE");
+        bus.read32(0x4001_00A8, 0) >> 5
+    };
+    let sys = count(&mut bus, 9);
+    assert_eq!(sys, bus.clock_tree.sys_clk_hz / 1000, "clk_sys");
+    bus.write32(0x4001_0048, 1 << 11, 0); // CLK_PERI_CTRL.ENABLE, from clk_sys
+    assert_eq!(count(&mut bus, 0x0A), sys);
+    bus.write32(0x4001_004C, 2 << 16, 0); // CLK_PERI_DIV
+    assert_eq!(count(&mut bus, 0x0A), sys / 2);
+}
+
+/// GPIO 32 to 47 of the SIO.
+#[test]
+fn the_pins_above_31() {
+    let (_, mut bus) = core_and_bus();
+    bus.write32(0xD000_003C, 1 << 15, 0); // GPIO_HI_OE_SET: GPIO 47
+    bus.write32(0xD000_001C, 1 << 15 | 1, 0); // GPIO_HI_OUT_SET
+    bus.write32(0xD000_0024, 1, 0); // GPIO_HI_OUT_CLR
+    assert_eq!(bus.read32(0xD000_0014, 0), 1 << 15);
+    assert_eq!(bus.read32(0xD000_0034, 0), 1 << 15);
+    assert_eq!(bus.read32(0xD000_0010, 0), 0, "the other bank");
+}
+
+struct Echo(u8);
+impl SpiDevice for Echo {
+    fn select(&mut self, selected: bool) {
+        self.0 = if selected { 0x10 } else { 0 };
+    }
+    fn exchange(&mut self, byte: u8) -> u8 {
+        self.0 += 1;
+        byte ^ self.0
+    }
+}
+
+/// Every frame that goes out brings one in: the device's while its chip
+/// select is low, else ones. The ninth has no room.
+#[test]
+fn spi_receives_what_it_sends_for() {
+    const SPI0: u32 = 0x4008_0000;
+    let (_, mut bus) = core_and_bus();
+    bus.spi[0].attach(Box::new(Echo(0)), 5);
+    bus.write32(SPI0 + 0x10, 2, 0); // CPSR
+    bus.write32(SPI0, 7, 0); // CR0: 8 bits
+    bus.write32(SPI0 + 4, 2, 0); // CR1.SSE
+    bus.write32(0xD000_0038, 1 << 5, 0); // GPIO_OE_SET
+    let exchange = |bus: &mut Bus, bytes: &[u32]| {
+        for &b in bytes {
+            bus.write32(SPI0 + 8, b, 0);
+        }
+        bus.tick_peripherals(2000);
+        let mut got = Vec::new();
+        while bus.read32(SPI0 + 0x0C, 0) & 4 != 0 {
+            got.push(bus.read32(SPI0 + 8, 0)); // SR.RNE
+        }
+        got
+    };
+    bus.write32(0xD000_0018, 1 << 5, 0);
+    bus.tick_peripherals(1);
+    assert_eq!(exchange(&mut bus, &[1, 2]), [0xFF, 0xFF]);
+    bus.write32(0xD000_0020, 1 << 5, 0);
+    bus.tick_peripherals(1);
+    assert_eq!(exchange(&mut bus, &[0x80, 0]), [0x91, 0x12]);
+    exchange(&mut bus, &[0]);
+    for _ in 0..9 {
+        bus.write32(SPI0 + 8, 0, 0);
+        bus.tick_peripherals(200);
+    }
+    assert_eq!(bus.read32(SPI0 + 0x18, 0) & 1, 1, "RIS.ROR");
+}
+
+/// The host at a UART's pins: it hears what is sent and types.
+#[test]
+fn uart_has_a_host() {
+    const UART0: u32 = 0x4007_0000;
+    let (_, mut bus) = core_and_bus();
+    bus.uart[0].listen();
+    assert!(!bus.uart[0].receive(b'x'), "it is off");
+    bus.write32(UART0 + 0x24, 1, 0); // IBRD
+    bus.write32(UART0 + 0x2C, 0x70, 0); // LCR_H: 8 bits, FIFOs
+    bus.write32(UART0 + 0x30, 0x301, 0); // CR: UARTEN, TXE, RXE
+    for b in b"ok\n" {
+        bus.write32(UART0, *b as u32, 0);
+    }
+    bus.tick_peripherals(10_000);
+    assert_eq!(bus.uart[0].take_heard(), b"ok\n");
+    assert!(bus.uart[0].take_heard().is_empty());
+    assert!(
+        (0..100).any(|_| !bus.uart[0].receive(b'y')),
+        "the FIFO is full"
+    );
+    assert_eq!(bus.read32(UART0, 0) & 0xFF, b'y' as u32);
+    assert!(bus.uart[0].receive(b'z'));
+}

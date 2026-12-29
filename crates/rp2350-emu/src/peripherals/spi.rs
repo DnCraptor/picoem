@@ -16,6 +16,12 @@
 //! silicon's shift-register timing. With `SSPCPSR=0` (clock stopped),
 //! no transfer occurs and the word stays in the TX FIFO.
 //!
+//! # What is on the bus
+//!
+//! Each frame that goes out brings one in: from the [`SpiDevice`] attached
+//! with [`SpiRegs::attach`] while its chip select is low, else all ones, a
+//! MISO that is pulled up. Frames of 8 and 16 bits reach the device.
+//!
 //! # Register map (offsets relative to `SPI0_BASE`)
 //!
 //! | Offset  | Name       | Access | Notes                                |
@@ -98,8 +104,23 @@ pub const SSP_FIFO_DEPTH: usize = 8;
 const PERIPH_ID: [u32; 4] = [0x22, 0x10, 0x34, 0x00];
 const PCELL_ID: [u32; 4] = [0x0D, 0xF0, 0x05, 0xB1];
 
+/// A chip on the bus.
+pub trait SpiDevice: Send {
+    /// Its chip select changes; at first it is not selected.
+    fn select(&mut self, selected: bool);
+    /// A byte to it and, at the same time, one from it.
+    fn exchange(&mut self, byte: u8) -> u8;
+}
+
+struct Slot {
+    device: Box<dyn SpiDevice>,
+    cs_pin: u8,
+    selected: bool,
+}
+
 /// PL022-derived SPI.
 pub struct SpiRegs {
+    slot: Option<Slot>,
     cr0: u32,
     cr1: u32,
     cpsr: u32,
@@ -120,6 +141,7 @@ impl SpiRegs {
     /// are the peripheral's DREQ indices into the DMA matrix.
     pub fn new(nvic_irq: u32, dreq_tx: u8, dreq_rx: u8) -> Self {
         Self {
+            slot: None,
             cr0: 0,
             cr1: 0,
             cpsr: 0,
@@ -139,7 +161,55 @@ impl SpiRegs {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let slot = self.slot.take();
         *self = Self::new(irq, dtx, drx);
+        self.slot = slot;
+    }
+
+    /// Puts `device` on the bus, with its chip select at GPIO `cs_pin` (0 to
+    /// 31).
+    pub fn attach(&mut self, device: Box<dyn SpiDevice>, cs_pin: u8) {
+        self.slot = Some(Slot {
+            device,
+            cs_pin,
+            selected: false,
+        });
+    }
+
+    /// The levels of the GPIOs, of which one may be the device's chip select.
+    #[inline]
+    pub fn set_pins(&mut self, levels: u32) {
+        if let Some(slot) = &mut self.slot {
+            let selected = levels >> slot.cs_pin & 1 == 0;
+            if selected != slot.selected {
+                slot.selected = selected;
+                slot.device.select(selected);
+            }
+        }
+    }
+
+    /// A frame out and in.
+    fn exchange(&mut self, word: u32) -> u32 {
+        let mask = self.frame_data_mask();
+        if self.is_loopback() {
+            return word;
+        }
+        let Some(Slot {
+            device,
+            selected: true,
+            ..
+        }) = &mut self.slot
+        else {
+            return mask;
+        };
+        match mask {
+            0xFF => device.exchange(word as u8) as u32,
+            0xFFFF => {
+                let high = device.exchange((word >> 8) as u8) as u32;
+                high << 8 | device.exchange(word as u8) as u32
+            }
+            _ => mask,
+        }
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -386,9 +456,15 @@ impl SpiRegs {
             // In loopback mode the PL022 shift register ties TX out
             // back to RX in -- the popped word appears in the RX FIFO
             // after one word-time, matching silicon's baud-timed path.
-            if self.is_loopback() && self.rx_fifo.len() < SSP_FIFO_DEPTH {
-                self.rx_fifo.push_back(word);
+            let received = self.exchange(word);
+            if self.rx_fifo.len() < SSP_FIFO_DEPTH {
+                self.rx_fifo.push_back(received);
+            } else {
+                self.ris |= SSP_INT_ROR;
             }
+        }
+        if self.tx_fifo.is_empty() {
+            self.tx_cycle_accum = 0;
         }
         self.refresh_tx_rx_interrupts();
         self.route_irq(irqs);

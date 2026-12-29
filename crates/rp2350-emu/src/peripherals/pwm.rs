@@ -25,7 +25,7 @@
 //! | Offset | Name       | Access | Notes                              |
 //! |--------|------------|--------|------------------------------------|
 //! | `0x00+` | `CHn_CSR..TOP` | R/W | Per-slice 5-word bank (stride 0x14) |
-//! | `0xF0` | `EN`       | R/W    | 12-bit mask; 1 = slice N runs       |
+//! | `0xF0` | `EN`       | R/W    | The CSR.EN of all 12 slices         |
 //! | `0xF4` | `INTR`     | W1C    | Per-slice wrap latch (12 bits)      |
 //! | `0xF8` | `INTE0`    | R/W    | Interrupt enable (slices 0..7)      |
 //! | `0xFC` | `INTF0`    | R/W    | Interrupt force (slices 0..7)       |
@@ -145,7 +145,6 @@ impl Default for PwmSlice {
 
 pub struct PwmRegs {
     slices: [PwmSlice; PWM_SLICE_COUNT],
-    en: u16,
     intr: u16,
     inte: u16,
     intf: u16,
@@ -153,53 +152,31 @@ pub struct PwmRegs {
     nvic_irq_wrap0: u32,
     /// NVIC IRQ for slices 8..=11 (`IRQ_PWM_IRQ_WRAP_1`).
     nvic_irq_wrap1: u32,
-    /// Warn-once latch for PWM DREQ-enable programming per slice
-    /// (HLD V5 §4.A2 site 5). DREQ-enable bits are **not modelled**;
-    /// the PWM → DMA DREQ lines are always deasserted. Firmware that
-    /// configures PWM for DMA pacing will not produce any DMA
-    /// triggers. Routed via [`Self::note_dma_enable`] — see method
-    /// doc for the RP2350 register-map assumption.
-    warned_dma_enable: [bool; PWM_SLICE_COUNT],
+    /// Wraps of each slice that the DMA has not seen yet: its DREQs 32..=43.
+    wraps: [u8; PWM_SLICE_COUNT],
 }
 
 impl PwmRegs {
     pub fn new(nvic_irq_wrap0: u32, nvic_irq_wrap1: u32) -> Self {
         Self {
             slices: [PwmSlice::new(); PWM_SLICE_COUNT],
-            en: 0,
             intr: 0,
             inte: 0,
             intf: 0,
             nvic_irq_wrap0,
             nvic_irq_wrap1,
-            warned_dma_enable: [false; PWM_SLICE_COUNT],
+            wraps: [0; PWM_SLICE_COUNT],
         }
     }
 
-    /// Warn-once hook for PWM DREQ-enable programming on a slice
-    /// (HLD V5 §4.A2 site 5).
-    ///
-    /// **Register-map assumption.** RP2350 pico-sdk
-    /// `hardware/regs/pwm.h` does not expose a `CHn_DMA` register in
-    /// the PWM aperture — per-slice DMA DREQ lines are wired directly
-    /// from PWM wrap events to the DMA DREQ matrix (datasheet §12.6.3
-    /// DREQ table 84..95). If a firmware path or a future datasheet
-    /// revision surfaces a PWM-side DREQ-enable register, route into
-    /// this hook so the warn-once lands on first programming. Current
-    /// `read32`/`write32` dispatch does NOT call this hook — it's
-    /// reserved infrastructure. Exposed for direct test / external
-    /// instrumentation.
-    pub fn note_dma_enable(&mut self, slice: usize, dreq_bits_set: bool) {
-        if !dreq_bits_set || slice >= PWM_SLICE_COUNT {
-            return;
-        }
-        if !self.warned_dma_enable[slice] {
-            self.warned_dma_enable[slice] = true;
-            tracing::warn!(
-                slice,
-                "PWM CHn_DMA DREQ-enable bits set; PWM->DMA pacing not modelled"
-            );
-        }
+    /// How often each slice has wrapped since the last call.
+    pub(crate) fn take_wraps(&mut self) -> [u8; PWM_SLICE_COUNT] {
+        std::mem::take(&mut self.wraps)
+    }
+
+    /// The CSR.EN bits of all slices: `EN` is another way to them.
+    fn enabled(&self) -> u16 {
+        (0..PWM_SLICE_COUNT).fold(0, |en, i| en | ((self.slices[i].csr & CSR_EN) as u16) << i)
     }
 
     pub fn reset(&mut self) {
@@ -208,7 +185,7 @@ impl PwmRegs {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.en == 0 && self.intr == 0 && (self.intf & self.inte) == 0
+        self.enabled() == 0 && self.intr == 0 && (self.intf & self.inte) == 0
     }
 
     fn decode_slice_offset(offset: u32) -> Option<(usize, u32)> {
@@ -248,7 +225,7 @@ impl PwmRegs {
             };
         }
         match offset {
-            EN => self.en as u32,
+            EN => self.enabled() as u32,
             INTR => self.intr as u32,
             INTE0 => (self.inte & WRAP0_MASK) as u32,
             INTF0 => (self.intf & WRAP0_MASK) as u32,
@@ -300,9 +277,11 @@ impl PwmRegs {
         }
         match offset {
             EN => {
-                let mut stored = self.en as u32;
+                let mut stored = self.enabled() as u32;
                 apply_alias_rmw(&mut stored, value, alias);
-                self.en = (stored as u16) & SLICE_MASK;
+                for (i, slice) in self.slices.iter_mut().enumerate() {
+                    slice.csr = slice.csr & !CSR_EN | stored >> i & CSR_EN;
+                }
                 self.route_irq(irqs);
             }
             INTR => {
@@ -356,10 +335,8 @@ impl PwmRegs {
             return;
         }
         for slice_idx in 0..PWM_SLICE_COUNT {
-            let globally_enabled = (self.en & (1u16 << slice_idx)) != 0;
             let slice = &mut self.slices[slice_idx];
-            let locally_enabled = (slice.csr & CSR_EN) != 0;
-            if !globally_enabled || !locally_enabled {
+            if slice.csr & CSR_EN == 0 {
                 continue;
             }
 
@@ -384,11 +361,11 @@ impl PwmRegs {
             let top = slice.top as u64;
             let period = top + 1;
             let old_ctr = slice.ctr as u64;
-            let new_ctr = (old_ctr + advance as u64) % period;
-            let to_first_wrap = period - old_ctr;
-            let wrapped = (advance as u64) >= to_first_wrap;
-            slice.ctr = new_ctr as u16;
-            if wrapped {
+            // CTR above a TOP that was lowered: as if it wrapped at once
+            let wraps = (old_ctr + advance as u64) / period;
+            slice.ctr = ((old_ctr + advance as u64) % period) as u16;
+            if wraps != 0 {
+                self.wraps[slice_idx] = self.wraps[slice_idx].saturating_add(wraps.min(255) as u8);
                 self.latch_wrap(slice_idx);
             }
         }
@@ -554,7 +531,7 @@ mod tests {
         let mut irqs = 0u64;
         p.write32(EN, 0x03, 0, &mut irqs);
         p.write32(EN, 0x0C, 2, &mut irqs);
-        assert_eq!(p.en, 0x0F);
+        assert_eq!(p.read32(EN), 0x0F);
     }
 
     // DIV=0 (raw divisor 0): counter must stay frozen and no panic.
@@ -663,80 +640,16 @@ mod tests {
         assert_eq!(p.slices[0].frac_accum, 0);
     }
 
-    // --- Inert-register warn-once (HLD V5 §4.A2 site 5) ----------------
-
-    use std::sync::{Arc, Mutex};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
-
-    #[derive(Default)]
-    struct CaptureSubscriber {
-        events: Arc<Mutex<Vec<String>>>,
-    }
-
-    struct FieldRecorder(String);
-    impl tracing::field::Visit for FieldRecorder {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write;
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            let _ = write!(self.0, "{}={:?}", field.name(), value);
-        }
-    }
-
-    impl Subscriber for CaptureSubscriber {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut v = FieldRecorder(String::new());
-            event.record(&mut v);
-            let meta = event.metadata();
-            let line = format!("{} {} {}", meta.level(), meta.target(), v.0);
-            self.events.lock().unwrap().push(line);
-        }
-        fn enter(&self, _span: &Id) {}
-        fn exit(&self, _span: &Id) {}
-    }
-
-    fn count_warns_containing(events: &[String], needle: &str) -> usize {
-        events
-            .iter()
-            .filter(|line| line.starts_with("WARN"))
-            .filter(|line| line.contains(needle))
-            .count()
-    }
-
     #[test]
-    fn dma_enable_warn_fires_once_per_slice() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            events: captured.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let mut p = new_pwm();
-            // Two enable calls on slice 5 — one warn.
-            p.note_dma_enable(5, true);
-            p.note_dma_enable(5, true);
-            // Enable on slice 9 — separate warn.
-            p.note_dma_enable(9, true);
-            // "No bits set" on another slice — no warn.
-            p.note_dma_enable(2, false);
-            // Out-of-range slice — no warn, no panic.
-            p.note_dma_enable(12, true);
-        });
-        let events = captured.lock().unwrap();
-        let matches = count_warns_containing(&events, "DMA DREQ-enable");
-        assert_eq!(
-            matches, 2,
-            "expected one warn per distinct slice; got {} in {:?}",
-            matches, *events
-        );
+    fn wraps_are_counted_until_they_are_taken() {
+        let mut p = new_pwm();
+        let mut irqs = 0u64;
+        p.write32(SLICE_TOP, 9, 0, &mut irqs);
+        p.write32(3 * SLICE_STRIDE + SLICE_TOP, 99, 0, &mut irqs);
+        p.write32(EN, 0b1001, 0, &mut irqs);
+        p.tick(250, &default_tree(), &mut irqs);
+        p.tick(50, &default_tree(), &mut irqs);
+        assert_eq!(p.take_wraps(), [30, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(p.take_wraps(), [0; PWM_SLICE_COUNT]);
     }
 }

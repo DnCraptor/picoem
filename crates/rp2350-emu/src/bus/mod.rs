@@ -25,6 +25,7 @@ use crate::irq::{
 };
 use crate::memory::{Memory, SRAM_SIZE, bank_for_address};
 use crate::peripherals::adc::{ADC_BASE, AdcRegs};
+use crate::peripherals::bootram::{BOOTRAM_BASE, BootRam};
 use crate::peripherals::coresight_trace::{CORESIGHT_TRACE_BASE, CoresightTraceRegs};
 use crate::peripherals::i2c::{I2C0_BASE, I2C1_BASE, I2cRegs};
 use crate::peripherals::inert::{
@@ -36,6 +37,7 @@ use crate::peripherals::pads_bank0::{PADS_BANK0_BASE, PadsBank0Regs};
 use crate::peripherals::powman::{POWMAN_BASE, PowmanRegs};
 use crate::peripherals::psm::{PSM_BASE, Psm};
 use crate::peripherals::pwm::{PWM_BASE, PwmRegs};
+use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
 use crate::peripherals::sha256::{SHA256_BASE, Sha256Regs};
 use crate::peripherals::spi::{SPI0_BASE, SPI1_BASE, SpiRegs};
 use crate::peripherals::ticks::{TICKS_BASE, TicksRegs};
@@ -174,6 +176,9 @@ pub fn canon_oracle_addr(addr: u32) -> u32 {
         addr
     }
 }
+
+/// The XIP cache's 16 KB as memory: the end of the cached XIP window.
+const XIP_SRAM_BASE: u32 = 0x13FF_C000;
 
 /// RESETS bit for ADC (datasheet §7.5).
 pub const RESET_ADC: u8 = 0;
@@ -402,13 +407,24 @@ pub struct Bus {
     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
     /// Initial SP = 0xF000_0000 (top of this region).
     pub(crate) boot_ram: Box<[u8; 4096]>,
-    /// 16 KB XIP SRAM at 0x1C00_0000..0x1C00_3FFF.
+    /// 16 KB XIP SRAM at 0x13FF_C000..0x13FF_FFFF.
     /// RP2350 XIP cache memory accessible as SRAM.
     pub(crate) xip_sram: Box<[u8; 16384]>,
-    /// QMI register backing store (offsets 0x000..0x06C, 28 words).
-    pub(crate) qmi_regs: [u32; 28],
+    /// QMI: registers, direct mode, address translation, the chips' commands.
+    pub(crate) qmi: Qmi,
+    /// The flash is a chip ([`Self::attach_flash`]), not just an image: it
+    /// has a size, and takes commands.
+    pub(crate) flash_chip: bool,
+    /// The BOOTSEL button is held ([`Self::attach_flash`]'s chip only).
+    pub bootsel: bool,
+    /// BOOTRAM: 1 KB of memory, WRITE_ONCE0/1 and the boot locks.
+    pub(crate) bootram: BootRam,
     /// CLK_REF_CTRL register (CLOCKS offset 0x030).
     pub(crate) clk_ref_ctrl: u32,
+    /// CLK_PERI, CLK_HSTX, CLK_USB, CLK_ADC.
+    pub(crate) aux_clocks: clocks::AuxClocks,
+    /// The frequency counter's source; what it counts, it knows at once.
+    pub(crate) fc0_src: u32,
     /// CLK_SYS_CTRL register (CLOCKS offset 0x060).
     pub(crate) clk_sys_ctrl: u32,
     /// CLK_SYS_DIV register (CLOCKS offset 0x064).
@@ -459,9 +475,6 @@ pub struct Bus {
     /// When flash is loaded, returns pseudo-random noise to simulate
     /// QSPI pin activity (the bootrom samples this to detect flash).
     pub(crate) gpio_hi_noise_state: u32,
-    /// XIP cache window offset: maps XIP SRAM reads (0x1C00_0000)
-    /// to flash content at this byte offset. Set by QMI M0_RFMT writes.
-    pub(crate) xip_cache_offset: u32,
     /// Single-cycle IO block (GPIO, CPUID, spinlocks, FIFO, divider, etc.).
     pub sio: Sio,
     /// Three PIO blocks (PIO0, PIO1, PIO2).
@@ -647,8 +660,13 @@ impl Bus {
             last_fetch_addr: u32::MAX,
             boot_ram: Box::new([0u8; 4096]),
             xip_sram: Box::new([0u8; 16384]),
-            qmi_regs: [0u32; 28],
+            qmi: Qmi::default(),
+            flash_chip: false,
+            bootsel: false,
+            bootram: BootRam::default(),
             clk_ref_ctrl: 0,
+            aux_clocks: Default::default(),
+            fc0_src: 0,
             clk_sys_ctrl: 0,
             clk_sys_div: 0x0001_0000,
             clock_tree: post_bootrom_tree,
@@ -660,7 +678,6 @@ impl Bus {
             rosc_regs: [0u32; 9],
             xosc_regs: [0u32; 5],
             gpio_hi_noise_state: 0xA5A5_A5A5,
-            xip_cache_offset: 0,
             sio: Sio::new(),
             pio: [PioBlock::new(), PioBlock::new(), PioBlock::new()],
             gpio_in: AtomicU32::new(0),
@@ -736,6 +753,20 @@ impl Bus {
         self.clock_tree.ref_clk_hz
     }
 
+    /// The frequency of one of [`clocks::AuxClocks`]; `None`: not enabled.
+    pub(crate) fn aux_clock_hz(&self, clock: usize) -> Option<u32> {
+        let (source, div) = self.aux_clocks.source(clock)?;
+        let hz = match source {
+            clocks::Source::ClkSys => self.clock_tree.sys_clk_hz,
+            clocks::Source::PllSys => pll_output_hz(&self.pll_sys_regs),
+            clocks::Source::PllUsb => pll_output_hz(&self.pll_usb_regs),
+            clocks::Source::Rosc => ROSC_FREQ_HZ,
+            clocks::Source::Xosc => XOSC_FREQ_HZ,
+            clocks::Source::None => 0,
+        };
+        Some(hz / div)
+    }
+
     /// Recompute `clock_tree.sys_clk_hz` / `ref_clk_hz` from the
     /// current CLOCKS and PLL register state. Called after any write
     /// to CLK_REF_CTRL / CLK_SYS_CTRL / CLK_SYS_DIV or any PLL_SYS /
@@ -772,6 +803,10 @@ impl Bus {
 
         self.clock_tree.ref_clk_hz = ref_hz;
         self.clock_tree.sys_clk_hz = sys_hz;
+        // Until firmware starts clk_peri itself it is what the seed says
+        if let Some(hz) = self.aux_clock_hz(clocks::CLK_PERI) {
+            self.clock_tree.peri_clk_hz = hz;
+        }
 
         debug!(
             sys_clk_hz = sys_hz,
@@ -781,32 +816,32 @@ impl Bus {
         );
     }
 
-    // --- XIP SRAM helpers (0x1C00_0000..0x1C00_3FFF) ---
+    // --- XIP SRAM helpers (0x13FF_C000..0x13FF_FFFF) ---
 
     fn is_xip_sram(addr: u32) -> bool {
-        (0x1C00_0000..0x1C00_4000).contains(&addr)
+        (XIP_SRAM_BASE..XIP_SRAM_BASE + 0x4000).contains(&addr)
     }
 
     fn xip_sram_read8(&self, addr: u32) -> u8 {
-        self.xip_sram[(addr - 0x1C00_0000) as usize]
+        self.xip_sram[(addr - XIP_SRAM_BASE) as usize]
     }
 
     fn xip_sram_write8(&mut self, addr: u32, val: u8) {
-        self.xip_sram[(addr - 0x1C00_0000) as usize] = val;
+        self.xip_sram[(addr - XIP_SRAM_BASE) as usize] = val;
     }
 
     fn xip_sram_read16(&self, addr: u32) -> u16 {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr - XIP_SRAM_BASE) as usize;
         u16::from_le_bytes([self.xip_sram[off], self.xip_sram[off + 1]])
     }
 
     fn xip_sram_write16(&mut self, addr: u32, val: u16) {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr - XIP_SRAM_BASE) as usize;
         self.xip_sram[off..off + 2].copy_from_slice(&val.to_le_bytes());
     }
 
     fn xip_sram_read32(&self, addr: u32) -> u32 {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr - XIP_SRAM_BASE) as usize;
         u32::from_le_bytes([
             self.xip_sram[off],
             self.xip_sram[off + 1],
@@ -816,7 +851,7 @@ impl Bus {
     }
 
     fn xip_sram_write32(&mut self, addr: u32, val: u32) {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr - XIP_SRAM_BASE) as usize;
         self.xip_sram[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
 
@@ -842,14 +877,13 @@ impl Bus {
     ///
     /// Covers GPIO_OUT (0x010), GPIO_OUT_SET/CLR/XOR (0x018/0x020/
     /// 0x028) and the OE mirrors GPIO_OE / GPIO_OE_SET/CLR/XOR
-    /// (0x030/0x038/0x040/0x048). GPIO_HI_OUT mirrors are not
-    /// modelled on rp2350_emu (see wrk_docs Phase 5 LLD §Known
-    /// Limitations) so this helper does not include their offsets.
+    /// (0x030/0x038/0x040/0x048), and the registers of the pins from 32 on
+    /// 4 above each.
     #[inline]
     pub fn is_sio_gpio_out_replicating_reg(reg_offset: u32) -> bool {
         matches!(
             reg_offset,
-            0x010 | 0x018 | 0x020 | 0x028 | 0x030 | 0x038 | 0x040 | 0x048
+            0x010..=0x04C
         )
     }
 
@@ -1135,7 +1169,7 @@ impl Bus {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
-        self.ticks.advance_all(sys_clks);
+        self.ticks.advance_sys(sys_clks, &self.clock_tree);
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks
@@ -1177,6 +1211,10 @@ impl Bus {
         if !self.is_held_in_reset_bit(RESET_UART1) {
             self.uart[1].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }
+        // An output that is not driven is pulled up
+        let pins = self.sio.gpio_out | !self.sio.gpio_oe;
+        self.spi[0].set_pins(pins);
+        self.spi[1].set_pins(pins);
         if !self.is_held_in_reset_bit(RESET_SPI0) {
             self.spi[0].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }
@@ -1217,11 +1255,11 @@ impl Bus {
         // `true` if any channel is BUSY or any timer's `X != 0 && Y
         // != 0` — the latter must keep ticking so a future channel
         // arming with that timer pace observes a running accumulator.
+        let wraps = self.pwm.take_wraps();
         if !self.is_held_in_reset_bit(RESET_DMA) {
+            self.dma.pwm_wrapped(&wraps);
             if self.dma.needs_tick() {
-                for _ in 0..sys_clks {
-                    self.tick_dma();
-                }
+                self.tick_dma_n(sys_clks);
             }
             // HLD §4.5 follow-up: IRQ routing must run every quantum
             // regardless of whether channels/timers needed advancement.
@@ -1392,7 +1430,13 @@ impl Bus {
     /// firmware-visible word stays at SIO offset 0x008 (the
     /// `GPIO_HI_IN` register).
     fn read_gpio_hi_in(&mut self) -> u32 {
-        let qspi_noise = if self.flash_loaded {
+        let qspi_noise = if self.flash_chip {
+            // Nobody drives the lines when software may look: SD3, SD2 and
+            // CSn have pull-ups, SD1, SD0 and SCK pull-downs. The bootrom
+            // takes a low CSn for the BOOTSEL button, a high SD1 for the
+            // UART boot strap.
+            if self.bootsel { 0xC000_0000 } else { 0xC800_0000 }
+        } else if self.flash_loaded {
             // Advance simple LFSR for variation, then force bit 29 on
             // most reads. Real QSPI lines are noisy — bias toward "alive".
             let s = self.gpio_hi_noise_state;
@@ -1419,6 +1463,24 @@ impl Bus {
         self.memory.load_flash(data);
         self.flash_loaded = true;
         self.xip_cache.flush_all();
+        self.pending_invalidation_regions |= invalidation_regions::XIP;
+    }
+
+    /// A flash chip on CS0, erased: `size_bytes`, a power of two up to
+    /// 16 MiB. The addresses past its end start again at 0, as on a chip,
+    /// and firmware can erase and program it.
+    pub fn attach_flash(&mut self, size_bytes: usize) {
+        self.memory.attach_flash(size_bytes.clamp(4096, xip::QMI_WINDOW_SIZE).next_power_of_two());
+        self.flash_chip = true;
+        self.flash_loaded = true;
+        self.xip_cache.flush_all();
+        self.pending_invalidation_regions |= invalidation_regions::XIP;
+    }
+
+    /// Put `data` into the attached flash at `offset`, as a programmer does.
+    pub fn program_flash(&mut self, offset: u32, data: &[u8]) {
+        let at = offset as usize;
+        self.memory.flash_mut()[at..at + data.len()].copy_from_slice(data);
         self.pending_invalidation_regions |= invalidation_regions::XIP;
     }
 
@@ -1455,7 +1517,7 @@ impl Bus {
     /// `M0_TIMING` (`0x00C`) and `M1_TIMING` (`0x020`) registers.
     pub fn sync_xip_timing_from_qmi(&mut self) {
         let auto = self.xip_cache.timing.auto_qmi_timing;
-        let mut cfg = XipTimingConfig::from_qmi_timing(self.qmi_regs[3], self.qmi_regs[8]);
+        let mut cfg = XipTimingConfig::from_qmi_timing(self.qmi.read32(M0_TIMING), self.qmi.read32(M1_TIMING));
         cfg.auto_qmi_timing = auto;
         self.xip_cache.timing = cfg;
     }
@@ -1488,8 +1550,37 @@ impl Bus {
         wait
     }
 
+    /// Where in the chip a memory-mapped access goes; `None`: a bus error.
+    #[inline]
+    fn qmi_offset(&self, offset: u32, is_cs1: bool, translated: bool) -> Option<u32> {
+        if self.qmi.is_direct() {
+            return None;
+        }
+        if !translated {
+            return Some(offset);
+        }
+        self.qmi.translate(offset, is_cs1)
+    }
+
+    /// A PSRAM chip does not look at the address bits past its size either.
+    #[inline]
+    fn psram_at(&self, offset: u32) -> usize {
+        match self.psram.len() {
+            size if size.is_power_of_two() => offset as usize & (size - 1),
+            _ => offset as usize,
+        }
+    }
+
     #[inline]
     fn read_flash_width(&self, offset: u32, width: u32) -> u32 {
+        let offset = if self.flash_chip {
+            if self.qmi.flash_busy(self.master_cycle) {
+                return u32::MAX;
+            }
+            offset & (self.memory.flash_size() as u32 - 1)
+        } else {
+            offset
+        };
         match width {
             1 => self.memory.xip_read8(offset) as u32,
             2 => self.memory.xip_read16(offset) as u32,
@@ -1498,9 +1589,15 @@ impl Bus {
     }
 
     fn xip_read_word(&mut self, addr: u32, width: u32, core: u8) -> Option<u32> {
-        if let Some((off, is_cs1, cached)) = xip::decode_xip_region(addr).and_then(|r| r.access()) {
+        let region = xip::decode_xip_region(addr);
+        if let Some((off, is_cs1, cached)) = region.and_then(|r| r.access()) {
+            let translated = region.is_some_and(|r| r.is_translated());
+            let Some(off) = self.qmi_offset(off, is_cs1, translated) else {
+                self.atomics.set_bus_fault(core as usize, addr);
+                return None;
+            };
             if is_cs1 && !self.psram.is_empty() {
-                let p = off as usize;
+                let p = self.psram_at(off);
                 let w = width as usize;
                 if p + w > self.psram.len() {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -1535,7 +1632,11 @@ impl Bus {
         match xip::decode_xip_region(addr) {
             Some(r) if r.access().is_some_and(|(_, is_cs1, _)| is_cs1) && !self.psram.is_empty() => {
                 let (off, _, cached) = r.access().unwrap();
-                let p = off as usize;
+                let Some(off) = self.qmi_offset(off, true, r.is_translated()) else {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                    return;
+                };
+                let p = self.psram_at(off);
                 let w = width as usize;
                 if p + w > self.psram.len() {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -1700,9 +1801,6 @@ impl Bus {
         };
         let val = match region {
             0x0 if offset < 0x8000 => self.memory.rom_read8(offset),
-            0x1 if Self::is_xip_sram(addr) && self.flash_loaded => self
-                .memory
-                .xip_read8((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read8(addr),
             0x1 => match self.xip_read_word(addr, 1, core) {
                 Some(v) => v as u8,
@@ -1791,7 +1889,8 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi_read(offset),
+                        0x400D_0000 => self.qmi.read32(offset),
+                        BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -2014,15 +2113,18 @@ impl Bus {
                         0x4000_0000 => {
                             // SYSINFO: read-only, ignore byte writes
                         }
+                        BOOTRAM_BASE => {
+                            self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
+                        }
                         0x400D_0000 => {
                             // QMI: do RMW on the word
                             let word_addr = canonical & !3;
                             let byte_idx = (canonical & 3) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = self.qmi_read(reg_offset);
+                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
                             let mut bytes = old_word.to_le_bytes();
                             bytes[byte_idx] = val;
-                            self.qmi_write(reg_offset, u32::from_le_bytes(bytes));
+                            self.qmi_write(reg_offset, u32::from_le_bytes(bytes), alias);
                         }
                         0x4001_0000 | 0x4005_0000 | 0x4005_8000 | 0x4004_8000 | 0x400E_8000 => {
                             // CLOCKS / PLL_SYS / PLL_USB / XOSC / ROSC:
@@ -2171,6 +2273,10 @@ impl Bus {
                             let word_addr = canonical & !3;
                             let byte_idx = (canonical & 3) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
+                            if base == SHA256_BASE && reg_offset == 4 {
+                                self.sha256.write_narrow_data(val as u32, 1);
+                                return;
+                            }
                             let (word_val, pass_alias) = if alias == 0 {
                                 let old_word = match base {
                                     TRNG_BASE => self.trng.read32(reg_offset),
@@ -2466,9 +2572,6 @@ impl Bus {
         };
         let val = match region {
             0x0 if offset + 1 < 0x8000 => self.memory.rom_read16(offset),
-            0x1 if Self::is_xip_sram(addr) && self.flash_loaded => self
-                .memory
-                .xip_read16((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read16(addr),
             0x1 => match self.xip_read_word(addr, 2, core) {
                 Some(v) => v as u16,
@@ -2555,7 +2658,8 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi_read(offset),
+                        0x400D_0000 => self.qmi.read32(offset),
+                        BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -2784,17 +2888,21 @@ impl Bus {
                         0x4000_0000 => {
                             // SYSINFO: read-only, ignore halfword writes
                         }
+                        BOOTRAM_BASE => {
+                            self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
+                        }
                         0x400D_0000 => {
                             // QMI: do RMW on the word
                             let word_addr = canonical & !3;
                             let half_idx = ((canonical >> 1) & 1) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = self.qmi_read(reg_offset);
+                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
                             let mut halves: [u16; 2] = [old_word as u16, (old_word >> 16) as u16];
                             halves[half_idx] = val;
                             self.qmi_write(
                                 reg_offset,
                                 (halves[0] as u32) | ((halves[1] as u32) << 16),
+                                alias,
                             );
                         }
                         0x4001_0000 | 0x4005_0000 | 0x4005_8000 | 0x4004_8000 | 0x400E_8000 => {
@@ -2930,6 +3038,10 @@ impl Bus {
                             let word_addr = canonical & !3;
                             let half_idx = ((canonical >> 1) & 1) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
+                            if base == SHA256_BASE && reg_offset == 4 {
+                                self.sha256.write_narrow_data(val as u32, 2);
+                                return;
+                            }
                             let (word_val, pass_alias) = if alias == 0 {
                                 let old_word = match base {
                                     TRNG_BASE => self.trng.read32(reg_offset),
@@ -3151,13 +3263,6 @@ impl Bus {
         };
         let val = match region {
             0x0 if offset + 3 < 0x8000 => self.memory.rom_read32(offset),
-            0x1 if Self::is_xip_sram(addr) && self.flash_loaded => {
-                // XIP SRAM (0x1C00_0000): when flash is loaded, the bootrom
-                // reads flash through this window. Map reads to flash content
-                // using the current window offset tracked by QMI configuration.
-                let xip_offset = (addr - 0x1C00_0000) + self.xip_cache_offset;
-                self.memory.xip_read32(xip_offset)
-            }
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read32(addr),
             0x1 => match self.xip_read_word(addr, 4, core) {
                 Some(v) => v,
@@ -3191,7 +3296,8 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi_read(offset),
+                        0x400D_0000 => self.qmi.read32(offset),
+                        BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -3331,7 +3437,8 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
-                        0x400D_0000 => self.qmi_write(offset, val),
+                        0x400D_0000 => self.qmi_write(offset, val, alias),
+                        BOOTRAM_BASE => self.bootram.write32(offset, val, alias),
                         XIP_CTRL_BASE => self.xip_cache.write_ctrl(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),
@@ -3545,7 +3652,7 @@ impl Bus {
             bits |= 1u64 << DREQ_UART1_RX;
         }
 
-        // PWM wrap DREQs (32..43) — one-shot-per-wrap, not modelled in V1.
+        // PWM wrap DREQs (32..43) are no levels: `Dma::pwm_wrapped`.
 
         // I2C0/1 TX/RX (DREQ 44..47).
         if self.i2c[0].tx_dreq() {
@@ -3582,9 +3689,14 @@ impl Bus {
     /// Per HLD V5 §5.6 ordering contract: peripherals tick first (to
     /// produce DREQ), then `tick_dma` consumes the snapshot.
     pub fn tick_dma(&mut self) {
+        self.tick_dma_n(1);
+    }
+
+    /// The same for `clocks` system clocks.
+    pub(crate) fn tick_dma_n(&mut self, clocks: u32) {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
-        dma.tick(self);
+        dma.tick_n(clocks, self);
         dma.route_irqs(&self.atomics);
         self.dma = dma;
         self.extra_wait_states = saved_wait;
@@ -3619,7 +3731,7 @@ impl Default for Bus {
 // `Bus`. Stage 5 adds `WorkerBus`.
 // ===================================================================
 
-use crate::core::bus_trait::CoreBus;
+use crate::core::bus_trait::{CoreBus, GpioOp};
 
 impl CoreBus for Bus {
     #[inline(always)]
@@ -3698,50 +3810,28 @@ impl CoreBus for Bus {
     // `bus.sio.gpio_out = x` accesses the call sites used before.
 
     #[inline(always)]
-    fn gpio_read_out(&self) -> u32 {
-        self.sio.gpio_out
-    }
-    #[inline(always)]
-    fn gpio_write_out(&mut self, val: u32) {
-        self.sio.gpio_out = val;
-    }
-    #[inline(always)]
-    fn gpio_set_out(&mut self, mask: u32) {
-        self.sio.gpio_out |= mask;
-    }
-    #[inline(always)]
-    fn gpio_clear_out(&mut self, mask: u32) {
-        self.sio.gpio_out &= !mask;
-    }
-    #[inline(always)]
-    fn gpio_xor_out(&mut self, mask: u32) {
-        self.sio.gpio_out ^= mask;
+    fn gpio_read(&self, oe: bool, bank: usize) -> u32 {
+        *self.sio.gpio_register(oe, bank)
     }
 
     #[inline(always)]
-    fn gpio_read_oe(&self) -> u32 {
-        self.sio.gpio_oe
-    }
-    #[inline(always)]
-    fn gpio_write_oe(&mut self, val: u32) {
-        self.sio.gpio_oe = val;
-    }
-    #[inline(always)]
-    fn gpio_set_oe(&mut self, mask: u32) {
-        self.sio.gpio_oe |= mask;
-    }
-    #[inline(always)]
-    fn gpio_clear_oe(&mut self, mask: u32) {
-        self.sio.gpio_oe &= !mask;
-    }
-    #[inline(always)]
-    fn gpio_xor_oe(&mut self, mask: u32) {
-        self.sio.gpio_oe ^= mask;
+    fn gpio_write(&mut self, oe: bool, bank: usize, op: GpioOp, value: u32) {
+        let register = self.sio.gpio_register_mut(oe, bank);
+        match op {
+            GpioOp::Put => *register = value,
+            GpioOp::Xor => *register ^= value,
+            GpioOp::Set => *register |= value,
+            GpioOp::Clear => *register &= !value,
+        }
     }
 
     #[inline(always)]
-    fn gpio_read_in(&self) -> u32 {
-        self.gpio_in.load(Ordering::Relaxed)
+    fn gpio_read_in(&self, bank: usize) -> u32 {
+        if bank == 0 {
+            self.gpio_in.load(Ordering::Relaxed)
+        } else {
+            self.gpio_in_hi.load(Ordering::Relaxed)
+        }
     }
 
     #[inline(always)]
@@ -3823,17 +3913,9 @@ mod corebus_trait_tests {
         // `core/bus_trait.rs` for the teardown schedule).
         let _atomics: &Arc<CoreAtomics> = bus_dyn.atomics();
         // GPIO OUT/OE/IN typed accessors (Phase 3 Stage 6a).
-        let _ = bus_dyn.gpio_read_out();
-        bus_dyn.gpio_write_out(0);
-        bus_dyn.gpio_set_out(0);
-        bus_dyn.gpio_clear_out(0);
-        bus_dyn.gpio_xor_out(0);
-        let _ = bus_dyn.gpio_read_oe();
-        bus_dyn.gpio_write_oe(0);
-        bus_dyn.gpio_set_oe(0);
-        bus_dyn.gpio_clear_oe(0);
-        bus_dyn.gpio_xor_oe(0);
-        let _ = bus_dyn.gpio_read_in();
+        let _ = bus_dyn.gpio_read(false, 0);
+        bus_dyn.gpio_write(true, 1, GpioOp::Set, 0);
+        let _ = bus_dyn.gpio_read_in(0);
         let _ = bus_dyn.extra_wait_states();
         bus_dyn.reset_extra_wait_states();
         let _ = bus_dyn.mmio_trace_enabled();

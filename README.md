@@ -31,8 +31,8 @@ RISC-V cores on RP2350 are out of scope:
 | Dual-core + SIO (spinlocks, FIFOs, interpolators) | Working | Working (+ hardware divider) |
 | Bus fabric | Working; some timing edge cases open | Working; simplifications open (see `tech_debt.md`) |
 | Clock tree (ROSC / XOSC / PLL / dividers) | Working | Working |
-| Exceptions / NVIC / fault delivery | Working | Working |
-| Memory | 32 KB ROM, 520 KB SRAM, XIP flash, opt-in QMI CS1 PSRAM & 16 KB XIP cache timing | 16 KB ROM, 264 KB SRAM (no onboard flash) |
+| Exceptions / NVIC / fault delivery | Working; MPU enforced | Working |
+| Memory | 32 KB ROM, 520 KB SRAM, XIP flash with erase and program, opt-in QMI CS1 PSRAM & 16 KB XIP cache timing | 16 KB ROM, 264 KB SRAM (no onboard flash) |
 | PIO blocks | Working | Working |
 | Pacer (wall-clock real-time pacing) | Working | Working |
 | UART / SPI / I2C / DMA / timers | Stubs | Stubs |
@@ -83,17 +83,18 @@ Bundled ROMs under `roms/rp2350/` (`blinky.bin`, `benchmark.bin`, `lcd_demo.bin`
 
 ## Workspace Layout
 
-Seven crates under `crates/`:
+Eight crates under `crates/`:
 
 - **`picoem-common`** — shared primitives: `Memory`, `ClockTree`, `Pacer`, PIO primitive types (`PioBlock` / `StateMachine`), divider/FIFO, `Peripheral` trait. Both chip crates depend on this.
 - **`rp2350-emu`** — the RP2350 / RP2354 emulator core library (CPUs, bus, memory, clocks, SIO, PIO, FPU, coprocessors, pacer).
 - **`rp2350-emu-tui`** — interactive TUI (ratatui + crossterm) for `rp2350-emu`, with panels and a device frontend (LCD, benchmark).
+- **`rp2350-run`** — runs a firmware image from the boot ROM on, with its UART on the console; flash, PSRAM and an SD card are switched on by keys. See its [README](crates/rp2350-run/README.md).
 - **`rp2040-emu`** — the RP2040 emulator core library (dual Cortex-M0+, bus, memory, clocks, SIO, PIO).
 - **`rp2040-emu-tui`** — interactive TUI for `rp2040-emu`.
 - **`picoem-harness`** — all differential and hardware-in-the-loop test binaries. Binaries are chip-suffixed (`qemu_diff_m33` / `qemu_diff_m0plus`, `probe_diff_rp2350` / `probe_diff_rp2040`, etc.).
 - **`picoem-debug`** — GDB RSP server and trace tooling. Stubbed.
 
-The real UIs are `rp2350-emu-tui` and `rp2040-emu-tui`; run them with `cargo run -p rp2350-emu-tui` or `cargo run -p rp2040-emu-tui`. The workspace has no top-level binary.
+`rp2350-run` runs firmware without a UI. The real UIs are `rp2350-emu-tui` and `rp2040-emu-tui`; run them with `cargo run -p rp2350-emu-tui` or `cargo run -p rp2040-emu-tui`. The workspace has no top-level binary.
 
 ## Testing
 

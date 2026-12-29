@@ -152,6 +152,8 @@ pub struct UartRegs {
     // -- FIFOs --------------------------------------------------------
     tx_fifo: VecDeque<u8>,
     rx_fifo: VecDeque<u8>,
+    /// What has left the TX pin, if the host listens ([`Self::listen`]).
+    heard: Option<Vec<u8>>,
     /// Accumulated sysclk cycles since the last byte was popped from
     /// the TX FIFO. When `>= sysclks_per_byte`, one byte drains.
     tx_cycle_accum: u64,
@@ -183,6 +185,7 @@ impl UartRegs {
             dmacr: 0,
             tx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
             rx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
+            heard: None,
             tx_cycle_accum: 0,
             nvic_irq,
             dreq_tx,
@@ -195,7 +198,32 @@ impl UartRegs {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let heard = self.heard.take();
         *self = Self::new(irq, dtx, drx);
+        self.heard = heard;
+    }
+
+    /// A host at the TX pin: from now on [`Self::take_heard`] gives what is
+    /// sent. Survives a reset, as a cable does.
+    pub fn listen(&mut self) {
+        self.heard.get_or_insert_default();
+    }
+
+    /// The bytes sent since the last call.
+    pub fn take_heard(&mut self) -> Vec<u8> {
+        self.heard.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// A byte arrives at the RX pin. `false`: the FIFO is full, or the UART
+    /// is off, and the host keeps the byte. Firmware that polls UARTFR sees
+    /// it; the RX interrupts are not modelled.
+    pub fn receive(&mut self, byte: u8) -> bool {
+        let room = self.rx_fifo.len() < self.tx_capacity();
+        if !self.is_enabled() || !room {
+            return false;
+        }
+        self.rx_fifo.push_back(byte);
+        true
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -503,6 +531,9 @@ impl UartRegs {
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
+            if let Some(heard) = &mut self.heard {
+                heard.push(byte);
+            }
             if loopback && self.rx_fifo.len() < rx_cap {
                 self.rx_fifo.push_back(byte);
             }

@@ -38,11 +38,15 @@
 //! data phases, but no corpus scenario distinguishes.
 
 use crate::bus::Bus;
-use crate::dreq::{DREQ_FORCE, DREQ_TIMER0, DREQ_TIMER3};
+use crate::dreq::{DREQ_FORCE, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
+use crate::peripherals::pwm::PWM_SLICE_COUNT;
 
 /// Total number of DMA channels on RP2350 (datasheet §12.6.1).
 pub const NUM_CHANNELS: usize = 16;
+
+/// What a channel's DREQ counter holds, 6 bits.
+const MOST_CREDITS: u8 = 63;
 
 /// DMA base address (AHB-Lite, not APB).
 pub const DMA_BASE: u32 = 0x5000_0000;
@@ -319,6 +323,9 @@ pub struct Dma {
     /// One-cycle assertion flags set by the timer accumulator overflow.
     /// Consumed by the DREQ readiness check during the same `tick()`.
     timer_dreq_asserted: [bool; 4],
+    /// Requests that a channel has got from a wrapping PWM slice and not yet
+    /// used. The other DREQs are levels.
+    credits: [u8; NUM_CHANNELS],
     sniff_ctrl: u32,
     sniff_data: u32,
     /// Warn-once latch for `CHn_CTRL.BSWAP` bit set on a channel
@@ -366,6 +373,7 @@ impl Dma {
             timer: [0; 4],
             timer_accum: [0; 4],
             timer_dreq_asserted: [false; 4],
+            credits: [0; NUM_CHANNELS],
             sniff_ctrl: 0,
             sniff_data: 0,
             warned_bswap: [false; NUM_CHANNELS],
@@ -685,6 +693,20 @@ impl Dma {
         }
         ch.trans_count = ch.trans_count_reload;
         ch.busy = true;
+        self.credits[ch_idx] = 0;
+    }
+
+    /// The PWM slices have wrapped so many times: a request each for every
+    /// channel that waits for that.
+    pub(crate) fn pwm_wrapped(&mut self, wraps: &[u8; PWM_SLICE_COUNT]) {
+        for (ch, credits) in self.channels.iter().zip(&mut self.credits) {
+            if let Some(slice) = ch.treq_sel().checked_sub(DREQ_PWM_WRAP0)
+                && let Some(&n) = wraps.get(slice as usize)
+                && ch.busy
+            {
+                *credits = credits.saturating_add(n).min(MOST_CREDITS);
+            }
+        }
     }
 
     // -------------------------------------------------------------
@@ -717,7 +739,9 @@ impl Dma {
     /// Rationale: `wrk_journals/2026.05.06 - JRN - DMA Pacing Within
     /// Step Quantum Implementation.md` § "Phase 2 — silicon
     /// validation".
-    pub fn tick(&mut self, bus: &mut Bus) {
+    ///
+    /// Returns whether any channel transferred.
+    pub fn tick(&mut self, bus: &mut Bus) -> bool {
         // DMA-internal timers (TREQ 59–62). Format: X[31:16]:Y[15:0],
         // rate = X/Y of sys_clk. Accumulator fires when accum >= Y.
         for i in 0..4 {
@@ -742,9 +766,10 @@ impl Dma {
         // Timers above must still tick because a future trigger arms a
         // channel observing the running accumulator.
         if self.channels.iter().all(|ch| !ch.busy) {
-            return;
+            return false;
         }
 
+        let mut transferred = false;
         let dreqs = bus.collect_dreqs();
         for i in 0..NUM_CHANNELS {
             // Re-fetch `busy` each iteration: an earlier channel's
@@ -759,10 +784,65 @@ impl Dma {
             let ready = treq == DREQ_FORCE
                 || ((DREQ_TIMER0..=DREQ_TIMER3).contains(&treq)
                     && self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize])
+                || self.credits[i] != 0
                 || (treq < 64 && (dreqs >> treq) & 1 != 0);
             if ready {
+                self.credits[i] = self.credits[i].saturating_sub(1);
                 self.issue_transfer(i, bus);
+                transferred = true;
             }
+        }
+        transferred
+    }
+
+    /// `clocks` system clocks. Within them only the DMA itself changes a
+    /// DREQ, so after a clock without a transfer the next one is where one
+    /// of its own timers fires for a channel that waits for that, if at all.
+    pub(crate) fn tick_n(&mut self, clocks: u32, bus: &mut Bus) {
+        let mut left = clocks;
+        while left > 0 {
+            left -= 1;
+            if !self.tick(bus) {
+                let idle = self.clocks_to_timer().min(left);
+                self.pass(idle);
+                left -= idle;
+            }
+        }
+    }
+
+    /// Clocks before the one in which a timer fires that a channel waits for.
+    fn clocks_to_timer(&self) -> u32 {
+        let mut clocks = u32::MAX;
+        for ch in self.channels.iter().filter(|ch| ch.busy) {
+            let Some(i) = ch.treq_sel().checked_sub(DREQ_TIMER0).filter(|&i| i < 4) else {
+                continue;
+            };
+            let (x, y) = (self.timer[i as usize] >> 16, self.timer[i as usize] & 0xFFFF);
+            if x != 0 && y != 0 {
+                let due = y.saturating_sub(self.timer_accum[i as usize]).div_ceil(x);
+                clocks = clocks.min(due.saturating_sub(1));
+            }
+        }
+        clocks
+    }
+
+    /// `clocks` system clocks in which no channel transfers.
+    fn pass(&mut self, clocks: u32) {
+        for i in 0..4 {
+            let (x, y) = (self.timer[i] >> 16, self.timer[i] & 0xFFFF);
+            if x == 0 || y == 0 {
+                continue;
+            }
+            // Each clock adds X and takes away one Y if that is there
+            let sum = self.timer_accum[i] as u64 + x as u64 * clocks as u64;
+            self.timer_accum[i] = if x <= y && self.timer_accum[i] < y {
+                (sum % y as u64) as u32
+            } else {
+                (0..clocks).fold(self.timer_accum[i], |a, _| {
+                    let a = a.wrapping_add(x);
+                    if a >= y { a - y } else { a }
+                })
+            };
         }
     }
 
