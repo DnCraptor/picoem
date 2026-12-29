@@ -146,7 +146,7 @@ mod pio_tests;
 #[cfg(test)]
 mod tests_narrow;
 
-pub use self::bus::Bus;
+pub use self::bus::{Bus, XipCache, XipTimingConfig};
 pub use self::core::CoreCounters;
 pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
@@ -644,6 +644,23 @@ impl Emulator {
             }
         }
         self.bus.pending_invalidation_regions = 0;
+    }
+
+    /// Attach a QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
+    pub fn attach_psram(&mut self, size_bytes: usize) {
+        self.bus.attach_psram(size_bytes);
+        let regions = self.bus.pending_invalidation_regions;
+        if let Cores::Arm(arm) = &mut self.cores {
+            for core in arm.iter_mut() {
+                core.invalidate_decode_cache_regions(regions);
+            }
+        }
+        self.bus.pending_invalidation_regions = 0;
+    }
+
+    /// Configure opt-in XIP/CS1 wait-state timing model.
+    pub fn set_xip_timing(&mut self, cfg: XipTimingConfig) {
+        self.bus.set_xip_timing(cfg);
     }
 
     /// Advance the system by one quantum. Each core runs atomically —

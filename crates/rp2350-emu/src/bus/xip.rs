@@ -1,0 +1,430 @@
+//! RP2350 XIP cache, QMI CS1 PSRAM aperture, and configurable wait-state model.
+//!
+//! Models the RP2350 16 KiB 2-way set-associative XIP cache (1024 sets x 2 ways x
+//! 8-byte lines, datasheet §4.4) across CS0 flash (`0x10..` cached / `0x14..`
+//! uncached) and CS1 PSRAM (`0x11..` cached / `0x15..` uncached), plus XIP_CTRL
+//! (`0x400C_8000`) hit/access counters and `0x18..0x1B` cache maintenance.
+//!
+//! Timing penalties are opt-in via [`XipTimingConfig`] (disabled by default) so
+//! existing single-cycle oracle tests keep identical cycle counts until a caller
+//! enables external-memory latency modeling.
+
+/// XIP_CTRL peripheral base address (RP2350 datasheet §4.4.5).
+pub const XIP_CTRL_BASE: u32 = 0x400C_8000;
+
+/// Maximum QMI CS0/CS1 window size (16 MiB each).
+pub const QMI_WINDOW_SIZE: usize = 16 * 1024 * 1024;
+
+const XIP_CACHE_SETS: usize = 1024;
+const XIP_LINE_SHIFT: u32 = 3; // 8-byte cache lines
+const XIP_SET_MASK: usize = XIP_CACHE_SETS - 1;
+const INVALID_TAG: u32 = u32::MAX;
+
+/// Configurable extra wait states (beyond the 1-cycle baseline) for RP2350 QMI
+/// CS0 (flash) and CS1 (PSRAM) transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XipTimingConfig {
+    /// Master enable. When `false`, all XIP/CS1 accesses incur 0 extra wait states.
+    pub enabled: bool,
+    /// Extra cycles for a CS0 flash 8-byte cache-line fill.
+    pub cs0_read_miss_cycles: u32,
+    /// Extra cycles for a CS1 PSRAM 8-byte cache-line fill.
+    pub cs1_read_miss_cycles: u32,
+    /// Extra cycles when evicting a dirty CS1 PSRAM cache line (write-back).
+    pub cs1_writeback_cycles: u32,
+    /// Extra cycles for an uncached CS0 flash read (`0x14..`).
+    pub cs0_uncached_read_cycles: u32,
+    /// Extra cycles for an uncached CS1 PSRAM read (`0x15..`).
+    pub cs1_uncached_read_cycles: u32,
+    /// Extra cycles for an uncached CS1 PSRAM write (`0x15..`).
+    pub cs1_uncached_write_cycles: u32,
+}
+
+impl XipTimingConfig {
+    /// Derive baseline wait states from RP2350 QMI `M0_TIMING` and `M1_TIMING`
+    /// register values (`CLKDIV` in bits [7:0], where 0 encodes 256).
+    ///
+    /// QSPI transfers 4 bits per SCK edge (2 cycles/byte on SDR QSPI). An 8-byte
+    /// line fill needs command + address + dummy + 16 data nibbles (~28 SCK
+    /// cycles on flash, ~30 SCK cycles on QPI PSRAM including CE turnaround).
+    /// Calibrate the returned fields against physical board benchmarks for exact
+    /// cycle accuracy.
+    pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
+        let div = |reg: u32| -> u32 {
+            let d = reg & 0xFF;
+            if d == 0 { 256 } else { d }
+        };
+        let d0 = div(m0_timing);
+        let d1 = div(m1_timing);
+        Self {
+            enabled: true,
+            cs0_read_miss_cycles: 28 * d0,
+            cs1_read_miss_cycles: 30 * d1,
+            cs1_writeback_cycles: 24 * d1,
+            cs0_uncached_read_cycles: 20 * d0,
+            cs1_uncached_read_cycles: 22 * d1,
+            cs1_uncached_write_cycles: 16 * d1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CacheWay {
+    tag: u32,
+    dirty: bool,
+    is_cs1: bool,
+}
+
+impl CacheWay {
+    const EMPTY: Self = Self {
+        tag: INVALID_TAG,
+        dirty: false,
+        is_cs1: false,
+    };
+}
+
+/// Decoded sub-region inside the `0x1000_0000..0x1FFF_FFFF` XIP address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XipRegion {
+    /// `0x1000_0000..0x10FF_FFFF` — CS0 flash, cached.
+    Cs0Cached(u32),
+    /// `0x1100_0000..0x11FF_FFFF` — CS1 PSRAM, cached.
+    Cs1Cached(u32),
+    /// `0x1400_0000..0x14FF_FFFF` — CS0 flash, uncached (no-alloc).
+    Cs0Uncached(u32),
+    /// `0x1500_0000..0x15FF_FFFF` — CS1 PSRAM, uncached (no-alloc).
+    Cs1Uncached(u32),
+    /// `0x1800_0000..0x1BFF_FFFF` — Cache maintenance aperture.
+    Maintenance(u32),
+}
+
+/// Classify a non-XIP-SRAM address in region `0x1`.
+#[inline]
+pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
+    let sub = (addr >> 24) & 0xF;
+    let offset = addr & 0x00FF_FFFF;
+    match sub {
+        0x0 => Some(XipRegion::Cs0Cached(offset)),
+        0x1 => Some(XipRegion::Cs1Cached(offset)),
+        0x4 => Some(XipRegion::Cs0Uncached(offset)),
+        0x5 => Some(XipRegion::Cs1Uncached(offset)),
+        0x8..=0xB => Some(XipRegion::Maintenance(addr & 0x03FF_FFFF)),
+        _ => None,
+    }
+}
+
+/// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
+pub struct XipCache {
+    ways: Box<[[CacheWay; 2]; XIP_CACHE_SETS]>,
+    next_way: Box<[u8; XIP_CACHE_SETS]>,
+    /// `XIP_CTRL.CTRL` register (bits 0..1 enable caching, bit 11 enables CS1 writes).
+    ctrl: u32,
+    ctr_hit: u32,
+    ctr_acc: u32,
+    dirty_evictions: u64,
+    pub timing: XipTimingConfig,
+}
+
+impl XipCache {
+    pub fn new() -> Self {
+        Self {
+            ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            next_way: vec![0u8; XIP_CACHE_SETS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            // Default post-bootrom: EN_SECURE | EN_NONSECURE | WRITABLE_M1.
+            ctrl: (1 << 0) | (1 << 1) | (1 << 11),
+            ctr_hit: 0,
+            ctr_acc: 0,
+            dirty_evictions: 0,
+            timing: XipTimingConfig::default(),
+        }
+    }
+
+    #[inline]
+    pub fn cache_enabled(&self) -> bool {
+        (self.ctrl & 0x3) != 0
+    }
+
+    #[inline]
+    pub fn ctr_hit(&self) -> u32 {
+        self.ctr_hit
+    }
+
+    #[inline]
+    pub fn ctr_acc(&self) -> u32 {
+        self.ctr_acc
+    }
+
+    #[inline]
+    pub fn dirty_evictions(&self) -> u64 {
+        self.dirty_evictions
+    }
+
+    pub fn reset_counters(&mut self) {
+        self.ctr_hit = 0;
+        self.ctr_acc = 0;
+        self.dirty_evictions = 0;
+    }
+
+    pub fn flush_all(&mut self) {
+        for set in self.ways.iter_mut() {
+            *set = [CacheWay::EMPTY; 2];
+        }
+        self.next_way.fill(0);
+    }
+
+    /// Account for a read access and return extra wait states beyond 1 cycle.
+    pub fn access_read(&mut self, offset: u32, is_cs1: bool, cached: bool) -> u32 {
+        if !self.timing.enabled {
+            return 0;
+        }
+        if !cached || !self.cache_enabled() {
+            return if is_cs1 {
+                self.timing.cs1_uncached_read_cycles
+            } else {
+                self.timing.cs0_uncached_read_cycles
+            };
+        }
+        self.lookup_or_fill(offset, is_cs1, false)
+    }
+
+    /// Account for a CS1 PSRAM write access and return extra wait states beyond 1 cycle.
+    pub fn access_write_cs1(&mut self, offset: u32, cached: bool) -> u32 {
+        if !self.timing.enabled {
+            return 0;
+        }
+        if !cached || !self.cache_enabled() {
+            return self.timing.cs1_uncached_write_cycles;
+        }
+        self.lookup_or_fill(offset, true, true)
+    }
+
+    fn lookup_or_fill(&mut self, offset: u32, is_cs1: bool, is_write: bool) -> u32 {
+        self.ctr_acc = self.ctr_acc.wrapping_add(1);
+        let (set_idx, tag) = Self::index_and_tag(offset, is_cs1);
+        let set = &mut self.ways[set_idx];
+        for way in 0..2 {
+            if set[way].tag == tag {
+                self.ctr_hit = self.ctr_hit.wrapping_add(1);
+                if is_write {
+                    set[way].dirty = true;
+                }
+                self.next_way[set_idx] = (1 - way) as u8;
+                return 0;
+            }
+        }
+        let victim = self.next_way[set_idx] as usize;
+        let mut wait = if is_cs1 {
+            self.timing.cs1_read_miss_cycles
+        } else {
+            self.timing.cs0_read_miss_cycles
+        };
+        if set[victim].tag != INVALID_TAG && set[victim].dirty && set[victim].is_cs1 {
+            wait += self.timing.cs1_writeback_cycles;
+            self.dirty_evictions += 1;
+        }
+        set[victim] = CacheWay {
+            tag,
+            dirty: is_write,
+            is_cs1,
+        };
+        self.next_way[set_idx] = (1 - victim) as u8;
+        wait
+    }
+
+    /// Handle writes to the `0x1800_0000..0x1BFF_FFFF` XIP maintenance aperture.
+    /// Returns any dirty write-back latency incurred by a clean operation.
+    pub fn maintenance_write(&mut self, maint_offset: u32) -> u32 {
+        let op = maint_offset & 0x7;
+        let set_idx = ((maint_offset >> XIP_LINE_SHIFT) as usize) & XIP_SET_MASK;
+        let is_cs1 = ((maint_offset >> 24) & 1) != 0;
+        let tag = Self::make_tag(maint_offset & 0x00FF_FFFF, is_cs1);
+        let mut wait = 0u32;
+        match op {
+            // 0 = invalidate by set/way, 1 = clean by set/way
+            0 | 1 => {
+                let way = ((maint_offset >> 13) & 1) as usize;
+                let entry = &mut self.ways[set_idx][way];
+                if entry.tag != INVALID_TAG {
+                    if op == 1 && entry.dirty && entry.is_cs1 && self.timing.enabled {
+                        wait += self.timing.cs1_writeback_cycles;
+                        self.dirty_evictions += 1;
+                    }
+                    if op == 0 {
+                        *entry = CacheWay::EMPTY;
+                    } else {
+                        entry.dirty = false;
+                    }
+                }
+            }
+            // 2 = invalidate by address, 3 = clean by address, 7 = pin
+            2 | 3 => {
+                for entry in &mut self.ways[set_idx] {
+                    if entry.tag == tag {
+                        if op == 3 && entry.dirty && entry.is_cs1 && self.timing.enabled {
+                            wait += self.timing.cs1_writeback_cycles;
+                            self.dirty_evictions += 1;
+                        }
+                        if op == 2 {
+                            *entry = CacheWay::EMPTY;
+                        } else {
+                            entry.dirty = false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        wait
+    }
+
+    /// Read `XIP_CTRL` register at `offset` (relative to `0x400C_8000`).
+    pub fn read_ctrl(&self, offset: u32) -> u32 {
+        match offset {
+            0x00 => self.ctrl,
+            0x04 => 0x03, // FLUSH_READY | FIFO_EMPTY
+            0x0C => self.ctr_hit,
+            0x10 => self.ctr_acc,
+            _ => 0,
+        }
+    }
+
+    /// Write `XIP_CTRL` register at `offset` (relative to `0x400C_8000`).
+    pub fn write_ctrl(&mut self, offset: u32, val: u32, alias: u32) {
+        match offset {
+            0x00 => super::super::peripherals::apply_alias_rmw(&mut self.ctrl, val, alias),
+            // Writing any value clears CTR_HIT / CTR_ACC (RP2350 §4.4.5).
+            0x0C => self.ctr_hit = 0,
+            0x10 => self.ctr_acc = 0,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn make_tag(offset: u32, is_cs1: bool) -> u32 {
+        (offset >> 13) | ((is_cs1 as u32) << 12)
+    }
+
+    #[inline]
+    fn index_and_tag(offset: u32, is_cs1: bool) -> (usize, u32) {
+        let set_idx = ((offset >> XIP_LINE_SHIFT) as usize) & XIP_SET_MASK;
+        (set_idx, Self::make_tag(offset, is_cs1))
+    }
+}
+
+impl Default for XipCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_timing_charges_zero_wait() {
+        let mut cache = XipCache::new();
+        assert!(!cache.timing.enabled);
+        assert_eq!(cache.access_read(0x0000, false, true), 0);
+        assert_eq!(cache.access_read(0x0000, true, true), 0);
+        assert_eq!(cache.access_write_cs1(0x0000, true), 0);
+        assert_eq!(cache.ctr_acc(), 0);
+    }
+
+    #[test]
+    fn two_way_cache_hit_miss_and_dirty_eviction() {
+        let mut cache = XipCache::new();
+        cache.timing = XipTimingConfig {
+            enabled: true,
+            cs0_read_miss_cycles: 20,
+            cs1_read_miss_cycles: 30,
+            cs1_writeback_cycles: 24,
+            cs0_uncached_read_cycles: 18,
+            cs1_uncached_read_cycles: 22,
+            cs1_uncached_write_cycles: 16,
+        };
+
+        // Line 0 in set 0 (CS1): write-allocate miss -> 30 cycles, marks dirty.
+        assert_eq!(cache.access_write_cs1(0x0000, true), 30);
+        // Same 8-byte line read -> hit (0 extra cycles).
+        assert_eq!(cache.access_read(0x0004, true, true), 0);
+        // Second line in same set 0 (stride 8 KiB = 0x2000): fills way 1 -> 30 cycles.
+        assert_eq!(cache.access_read(0x2000, true, true), 30);
+        // Third line in same set 0 (0x4000): evicts dirty way 0 -> miss + writeback.
+        assert_eq!(cache.access_read(0x4000, true, true), 30 + 24);
+        assert_eq!(cache.dirty_evictions(), 1);
+        assert_eq!(cache.ctr_acc(), 4);
+        assert_eq!(cache.ctr_hit(), 1);
+    }
+
+    #[test]
+    fn uncached_aliases_bypass_cache_and_charge_direct_latency() {
+        let mut cache = XipCache::new();
+        cache.timing = XipTimingConfig::from_qmi_timing(2, 2);
+        assert_eq!(
+            cache.access_read(0x0000, true, false),
+            cache.timing.cs1_uncached_read_cycles
+        );
+        assert_eq!(
+            cache.access_write_cs1(0x0000, false),
+            cache.timing.cs1_uncached_write_cycles
+        );
+        assert_eq!(cache.ctr_acc(), 0);
+    }
+
+    #[test]
+    fn maintenance_clean_charges_writeback_and_clears_dirty() {
+        let mut cache = XipCache::new();
+        cache.timing = XipTimingConfig::from_qmi_timing(2, 2);
+        assert_eq!(
+            cache.access_write_cs1(0x0100, true),
+            cache.timing.cs1_read_miss_cycles
+        );
+        // Clean by address (op = 3, CS1 bit 24 = 1).
+        let maint = (1 << 24) | 0x0100 | 3;
+        assert_eq!(
+            cache.maintenance_write(maint),
+            cache.timing.cs1_writeback_cycles
+        );
+        // Cleaning again charges 0 because dirty bit was cleared.
+        assert_eq!(cache.maintenance_write(maint), 0);
+    }
+
+    #[test]
+    fn bus_psram_cached_and_uncached_round_trip_with_timing() {
+        let mut bus = crate::Bus::new();
+        bus.attach_psram(8 * 1024 * 1024);
+        let cfg = XipTimingConfig::from_qmi_timing(2, 2);
+        bus.set_xip_timing(cfg);
+
+        // Cached CS1 32-bit write -> miss (write-allocate), marks dirty.
+        bus.reset_extra_wait_states();
+        bus.write32(0x1100_0100, 0xCAFE_BABE, 0);
+        assert_eq!(bus.extra_wait_states(), cfg.cs1_read_miss_cycles);
+
+        // Cached CS1 16-bit and 8-bit reads on same 8-byte line -> cache hits (0 extra wait).
+        bus.reset_extra_wait_states();
+        assert_eq!(bus.read16(0x1100_0100, 0), 0xBABE);
+        assert_eq!(bus.read8(0x1100_0103, 0), 0xCA);
+        assert_eq!(bus.extra_wait_states(), 0);
+
+        // Uncached CS1 read (0x1500_0100) observes the same PSRAM bytes and charges uncached wait.
+        bus.reset_extra_wait_states();
+        assert_eq!(bus.read32(0x1500_0100, 0), 0xCAFE_BABE);
+        assert_eq!(bus.extra_wait_states(), cfg.cs1_uncached_read_cycles);
+
+        // XIP_CTRL CTR_ACC = 3 (1 write + 2 reads), CTR_HIT = 2; writing clears counters.
+        assert_eq!(bus.read32(XIP_CTRL_BASE + 0x0C, 0), 2);
+        assert_eq!(bus.read32(XIP_CTRL_BASE + 0x10, 0), 3);
+        bus.write32(XIP_CTRL_BASE + 0x0C, 1, 0);
+        bus.write32(XIP_CTRL_BASE + 0x10, 1, 0);
+        assert_eq!(bus.read32(XIP_CTRL_BASE + 0x0C, 0), 0);
+        assert_eq!(bus.read32(XIP_CTRL_BASE + 0x10, 0), 0);
+    }
+}

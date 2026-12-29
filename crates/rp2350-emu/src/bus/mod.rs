@@ -1,6 +1,9 @@
 pub mod clocks;
 pub mod peripherals;
 pub mod ppb;
+pub mod xip;
+
+pub use self::xip::{XIP_CTRL_BASE, XipCache, XipTimingConfig};
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -289,6 +292,10 @@ pub(crate) fn reset_bit_for_base(base: u32) -> Option<u8> {
 /// Phase 2 adds AHB5 arbitration, APB bridge latency, bus contention.
 pub struct Bus {
     pub memory: Memory,
+    /// Optional QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
+    pub(crate) psram: Vec<u8>,
+    /// 16 KiB 2-way set-associative XIP cache and opt-in CS0/CS1 latency model.
+    pub(crate) xip_cache: XipCache,
     /// Total cycles of the most recent bus access (for testing/debug).
     pub(crate) last_access_cycles: u32,
     /// Accumulated extra wait states beyond 1-cycle baseline during current instruction.
@@ -594,6 +601,8 @@ impl Bus {
         };
         Self {
             memory: Memory::new(),
+            psram: Vec::new(),
+            xip_cache: XipCache::new(),
             last_access_cycles: 0,
             extra_wait_states: 0,
             peripheral_regs: HashMap::new(),
@@ -1409,7 +1418,132 @@ impl Bus {
     pub fn load_flash(&mut self, data: &[u8]) {
         self.memory.load_flash(data);
         self.flash_loaded = true;
+        self.xip_cache.flush_all();
         self.pending_invalidation_regions |= invalidation_regions::XIP;
+    }
+
+    /// Attach a QMI CS1 PSRAM backing store mapped at `0x1100_0000` (cached)
+    /// and `0x1500_0000` (uncached). Size is clamped to 16 MiB.
+    pub fn attach_psram(&mut self, size_bytes: usize) {
+        self.psram.clear();
+        self.psram.resize(size_bytes.min(xip::QMI_WINDOW_SIZE), 0);
+        self.xip_cache.flush_all();
+        self.pending_invalidation_regions |= invalidation_regions::XIP;
+    }
+
+    /// Read-only slice of attached QMI CS1 PSRAM (empty if not attached).
+    pub fn psram(&self) -> &[u8] {
+        &self.psram
+    }
+
+    /// Mutable slice of attached QMI CS1 PSRAM (empty if not attached).
+    pub fn psram_mut(&mut self) -> &mut [u8] {
+        &mut self.psram
+    }
+
+    /// Configure opt-in XIP/CS1 wait-state timing model.
+    pub fn set_xip_timing(&mut self, cfg: XipTimingConfig) {
+        self.xip_cache.timing = cfg;
+    }
+
+    /// Read-only access to XIP cache state and hit/miss counters.
+    pub fn xip_cache(&self) -> &XipCache {
+        &self.xip_cache
+    }
+
+    /// Mutable access to XIP cache state (e.g. flush or counter reset).
+    pub fn xip_cache_mut(&mut self) -> &mut XipCache {
+        &mut self.xip_cache
+    }
+
+    fn xip_read_word(&mut self, addr: u32, width: u32, core: u8) -> Option<u32> {
+        let decoded = xip::decode_xip_region(addr);
+        match decoded {
+            Some(xip::XipRegion::Cs1Cached(off)) | Some(xip::XipRegion::Cs1Uncached(off))
+                if !self.psram.is_empty() =>
+            {
+                let cached = matches!(decoded, Some(xip::XipRegion::Cs1Cached(_)));
+                let p = off as usize;
+                let w = width as usize;
+                if p + w > self.psram.len() {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                    return None;
+                }
+                let wait = self.xip_cache.access_read(off, true, cached);
+                self.last_access_cycles += wait;
+                self.extra_wait_states += wait;
+                let val = match width {
+                    1 => self.psram[p] as u32,
+                    2 => u16::from_le_bytes([self.psram[p], self.psram[p + 1]]) as u32,
+                    _ => u32::from_le_bytes([
+                        self.psram[p],
+                        self.psram[p + 1],
+                        self.psram[p + 2],
+                        self.psram[p + 3],
+                    ]),
+                };
+                Some(val)
+            }
+            Some(xip::XipRegion::Cs0Cached(off)) | Some(xip::XipRegion::Cs0Uncached(off)) => {
+                if !self.flash_loaded {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                    return None;
+                }
+                let cached = matches!(decoded, Some(xip::XipRegion::Cs0Cached(_)));
+                let wait = self.xip_cache.access_read(off, false, cached);
+                self.last_access_cycles += wait;
+                self.extra_wait_states += wait;
+                let val = match width {
+                    1 => self.memory.xip_read8(off) as u32,
+                    2 => self.memory.xip_read16(off) as u32,
+                    _ => self.memory.xip_read32(off),
+                };
+                Some(val)
+            }
+            _ => {
+                if !self.flash_loaded {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                    return None;
+                }
+                let off = addr & 0x0FFF_FFFF;
+                let val = match width {
+                    1 => self.memory.xip_read8(off) as u32,
+                    2 => self.memory.xip_read16(off) as u32,
+                    _ => self.memory.xip_read32(off),
+                };
+                Some(val)
+            }
+        }
+    }
+
+    fn xip_write_word(&mut self, addr: u32, val: u32, width: u32, core: u8) {
+        let decoded = xip::decode_xip_region(addr);
+        match decoded {
+            Some(xip::XipRegion::Cs1Cached(off)) | Some(xip::XipRegion::Cs1Uncached(off))
+                if !self.psram.is_empty() =>
+            {
+                let cached = matches!(decoded, Some(xip::XipRegion::Cs1Cached(_)));
+                let p = off as usize;
+                let w = width as usize;
+                if p + w > self.psram.len() {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                    return;
+                }
+                self.psram[p..p + w].copy_from_slice(&val.to_le_bytes()[..w]);
+                let wait = self.xip_cache.access_write_cs1(off, cached);
+                self.last_access_cycles += wait;
+                self.extra_wait_states += wait;
+                self.invalidate_pc_range(addr, width as u8);
+            }
+            Some(xip::XipRegion::Maintenance(off)) => {
+                let wait = self.xip_cache.maintenance_write(off);
+                self.last_access_cycles += wait;
+                self.extra_wait_states += wait;
+            }
+            _ => {
+                self.atomics.set_bus_fault(core as usize, addr);
+            }
+        }
     }
 
     // --- Latency accounting ---
@@ -1558,16 +1692,15 @@ impl Bus {
                 .memory
                 .xip_read8((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read8(addr),
-            0x1 => {
-                if !self.flash_loaded {
-                    self.atomics.set_bus_fault(core as usize, addr);
+            0x1 => match self.xip_read_word(addr, 1, core) {
+                Some(v) => v as u8,
+                None => {
                     if self.mmio_trace_enabled {
                         self.emit_mmio_trace('R', 1, addr, 0, core);
                     }
                     return 0;
                 }
-                self.memory.xip_read8(offset)
-            }
+            },
             0x2 if offset < SRAM_SIZE as u32 => {
                 // sram_bank_wait removed: bank 2/6 penalty is modeled on
                 // instruction fetch only (in decode.rs), not data accesses.
@@ -1647,6 +1780,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -1756,6 +1890,9 @@ impl Bus {
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write8(addr, val);
                 self.invalidate_pc_range(addr, 1);
+            }
+            0x1 => {
+                self.xip_write_word(addr, val as u32, 1, core);
             }
             0x2 if offset < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
@@ -2321,16 +2458,15 @@ impl Bus {
                 .memory
                 .xip_read16((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read16(addr),
-            0x1 => {
-                if !self.flash_loaded {
-                    self.atomics.set_bus_fault(core as usize, addr);
+            0x1 => match self.xip_read_word(addr, 2, core) {
+                Some(v) => v as u16,
+                None => {
                     if self.mmio_trace_enabled {
                         self.emit_mmio_trace('R', 2, addr, 0, core);
                     }
                     return 0;
                 }
-                self.memory.xip_read16(offset)
-            }
+            },
             0x2 if (offset + 1) < SRAM_SIZE as u32 => {
                 // sram_bank_wait removed: bank penalty on instruction fetch only.
                 self.memory.sram_read16(offset)
@@ -2408,6 +2544,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -2534,6 +2671,9 @@ impl Bus {
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write16(addr, val);
                 self.invalidate_pc_range(addr, 2);
+            }
+            0x1 => {
+                self.xip_write_word(addr, val as u32, 2, core);
             }
             0x2 if (offset + 1) < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
@@ -3007,16 +3147,15 @@ impl Bus {
                 self.memory.xip_read32(xip_offset)
             }
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read32(addr),
-            0x1 => {
-                if !self.flash_loaded {
-                    self.atomics.set_bus_fault(core as usize, addr);
+            0x1 => match self.xip_read_word(addr, 4, core) {
+                Some(v) => v,
+                None => {
                     if self.mmio_trace_enabled {
                         self.emit_mmio_trace('R', 4, addr, 0, core);
                     }
                     return 0;
                 }
-                self.memory.xip_read32(offset)
-            }
+            },
             0x2 if (offset + 3) < SRAM_SIZE as u32 => {
                 // sram_bank_wait removed: bank penalty on instruction fetch only.
                 self.memory.sram_read32(offset)
@@ -3041,6 +3180,7 @@ impl Bus {
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi_read(offset),
+                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -3148,6 +3288,9 @@ impl Bus {
                 self.xip_sram_write32(addr, val);
                 self.invalidate_pc_range(addr, 4);
             }
+            0x1 => {
+                self.xip_write_word(addr, val, 4, core);
+            }
             0x2 if (offset + 3) < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
                 if sram_alias == 0 {
@@ -3177,6 +3320,7 @@ impl Bus {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
                         0x400D_0000 => self.qmi_write(offset, val),
+                        XIP_CTRL_BASE => self.xip_cache.write_ctrl(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),
                         0x4005_8000 => self.pll_usb_write(offset, val, alias),
