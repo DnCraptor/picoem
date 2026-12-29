@@ -564,8 +564,9 @@ impl CortexM33 {
     /// coproc is 10 or 11.
     pub(crate) fn fpu_execute<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let coproc = ((hw1 >> 8) & 0xF) as u8;
-        if coproc == 11 {
-            // Double-precision not present on RP2350
+        let is_vmov_two_reg = (hw0 & 0xFFE0) == 0xEC40 && (hw1 & 0x00D0) == 0x0010;
+        if coproc == 11 && !is_vmov_two_reg {
+            // Double-precision not present on RP2350 (except D0..D15 register-pair VMOV)
             return self.thumb32_undefined(hw0, hw1, bus);
         }
 
@@ -600,6 +601,11 @@ impl CortexM33 {
         let hw0_15_8 = (hw0 >> 8) & 0xFF;
         if hw0_15_8 == 0xFE && hw1 & 0x10 == 0 {
             return self.fpu_v8m_dp(hw0, hw1);
+        }
+
+        // Two-register VMOV between two ARM registers and S_m:S_{m+1} (cp10) or D_m (cp11).
+        if is_vmov_two_reg {
+            return self.fpu_vmov_two_reg(hw0, hw1, coproc, bus);
         }
 
         // Distinguish data-processing / register-transfer from load/store
@@ -1100,6 +1106,38 @@ impl CortexM33 {
             self.regs.r[rt] = self.regs.s[sn].to_bits();
         }
         1
+    }
+
+    /// Two-register VMOV (ARMv8-M T1):
+    /// - cp10: `VMOV Sm, Sm+1, Rt, Rt2` (op=0) / `VMOV Rt, Rt2, Sm, Sm+1` (op=1)
+    /// - cp11: `VMOV Dm, Rt, Rt2` (op=0) / `VMOV Rt, Rt2, Dm` (op=1), D0..D15 = S[2m]:S[2m+1]
+    fn fpu_vmov_two_reg<B: CoreBus>(&mut self, hw0: u16, hw1: u16, coproc: u8, bus: &mut B) -> u32 {
+        let to_arm = (hw0 >> 4) & 1 != 0;
+        let rt2 = (hw0 & 0xF) as usize;
+        let rt = ((hw1 >> 12) & 0xF) as usize;
+        let m_bit = ((hw1 >> 5) & 1) as usize;
+        let vm = (hw1 & 0xF) as usize;
+        let sm = if coproc == 11 {
+            let dm = (m_bit << 4) | vm;
+            if dm >= 16 {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            dm * 2
+        } else {
+            let s = (vm << 1) | m_bit;
+            if s >= 31 {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            s
+        };
+        if to_arm {
+            self.regs.r[rt] = self.regs.s[sm].to_bits();
+            self.regs.r[rt2] = self.regs.s[sm + 1].to_bits();
+        } else {
+            self.regs.s[sm] = f32::from_bits(self.regs.r[rt]);
+            self.regs.s[sm + 1] = f32::from_bits(self.regs.r[rt2]);
+        }
+        2
     }
 
     // -- Load/store (VLDR, VSTR, VLDM, VSTM, VPUSH, VPOP) ------------------
@@ -1710,4 +1748,56 @@ pub(crate) fn f16_bits_to_f32_for_test(h: u16, fpscr_in: u32) -> (f32, u32) {
 #[cfg(test)]
 pub(crate) fn f32_to_f16_bits_for_test(v: f32, fpscr_in: u32) -> (u16, u32) {
     f32_to_f16_bits(v, fpscr_in)
+}
+
+#[cfg(test)]
+mod vmov_two_reg_tests {
+    use super::*;
+
+    #[test]
+    fn vmov_two_single_precision_round_trip() {
+        let mut cpu = CortexM33::for_test(0);
+        cpu.regs.r[4] = 0x1122_3344;
+        cpu.regs.r[5] = 0x5566_7788;
+        // VMOV s1, s2, r4, r5: hw0=0xEC45 (op=0, Rt2=5), hw1=0x4A30 (Rt=4, cp10, M=1, Vm=0 -> s1)
+        assert_eq!(cpu.execute_one_wide(0xEC45, 0x4A30), 2);
+        assert_eq!(cpu.regs.s[1].to_bits(), 0x1122_3344);
+        assert_eq!(cpu.regs.s[2].to_bits(), 0x5566_7788);
+
+        // VMOV r6, r7, s1, s2: hw0=0xEC57 (op=1, Rt2=7), hw1=0x6A30 (Rt=6, cp10, M=1, Vm=0 -> s1)
+        assert_eq!(cpu.execute_one_wide(0xEC57, 0x6A30), 2);
+        assert_eq!(cpu.regs.r[6], 0x1122_3344);
+        assert_eq!(cpu.regs.r[7], 0x5566_7788);
+        assert!(!cpu.has_pending_fault());
+    }
+
+    #[test]
+    fn vmov_doubleword_alias_round_trip() {
+        let mut cpu = CortexM33::for_test(0);
+        cpu.regs.r[4] = 0xDEAD_BEEF;
+        cpu.regs.r[5] = 0xCAFE_BABE;
+        // VMOV d2, r4, r5: hw0=0xEC45 (op=0, Rt2=5), hw1=0x4B12 (Rt=4, cp11, M=0, Vm=2 -> d2 = s4:s5)
+        assert_eq!(cpu.execute_one_wide(0xEC45, 0x4B12), 2);
+        assert_eq!(cpu.regs.s[4].to_bits(), 0xDEAD_BEEF);
+        assert_eq!(cpu.regs.s[5].to_bits(), 0xCAFE_BABE);
+
+        // VMOV r6, r7, d2: hw0=0xEC57 (op=1, Rt2=7), hw1=0x6B12
+        assert_eq!(cpu.execute_one_wide(0xEC57, 0x6B12), 2);
+        assert_eq!(cpu.regs.r[6], 0xDEAD_BEEF);
+        assert_eq!(cpu.regs.r[7], 0xCAFE_BABE);
+        assert!(!cpu.has_pending_fault());
+    }
+
+    #[test]
+    fn vmov_two_reg_out_of_range_faults() {
+        let mut cpu = CortexM33::for_test(0);
+        // s31 (M=1, Vm=15 -> s=31) has no s32 pair -> UsageFault.
+        assert_eq!(cpu.execute_one_wide(0xEC45, 0x4A3F), 0);
+        assert!(cpu.has_pending_fault());
+
+        let mut cpu2 = CortexM33::for_test(0);
+        // d16 (M=1, Vm=0 -> dm=16) is outside FPv5-SP-D16 -> UsageFault.
+        assert_eq!(cpu2.execute_one_wide(0xEC45, 0x4B30), 0);
+        assert!(cpu2.has_pending_fault());
+    }
 }
