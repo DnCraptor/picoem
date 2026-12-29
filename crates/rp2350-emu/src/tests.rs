@@ -20573,54 +20573,96 @@ mod stage7_dma_coverage {
         assert_eq!(bus.read32(DMA_BASE + 0x14, 0), 0x1111);
         assert_eq!(bus.read32(DMA_BASE + 0x28, 0), 0x1111);
         assert_eq!(bus.read32(DMA_BASE + 0x3C, 0), 0x1111);
-        // AL1_WRITE_ADDR_TRIG (0x18) reads WRITE_ADDR (but triggers on write).
+        // AL1_WRITE_ADDR (0x18).
         assert_eq!(bus.read32(DMA_BASE + 0x18, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x2C, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x34, 0), 0x2222);
-        // AL1_TRANS_COUNT (0x1C).
+        // AL1_TRANS_COUNT_TRIG (0x1C).
         assert_eq!(bus.read32(DMA_BASE + 0x1C, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x24, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x38, 0), 5);
     }
 
+    const COPY_WORDS: u32 = 0x007e_0059;
+    const BUSY: u32 = 1 << 26;
+
     #[test]
-    fn write_al2_trans_count_trig_triggers_transfer() {
-        let mut bus = Bus::new();
-        release_dma(&mut bus);
-        bus.write32(DMA_BASE, 0x2000_0200, 0);
-        bus.write32(DMA_BASE + 0x04, 0x2000_0300, 0);
-        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR
-        // EN=1, DATA_SIZE=2, INCR_READ=1, INCR_WRITE=1, TREQ=63.
-        bus.write32(DMA_BASE + 0x30, 0x007E_0059, 0); // AL3_CTRL (won't trigger)
-        // AL2_TRANS_COUNT_TRIG (0x24) triggers.
-        bus.write32(DMA_BASE + 0x24, 1, 0);
-        let r = bus.read32(DMA_BASE + 0x0C, 0);
-        assert_ne!(r & (1 << 26), 0, "BUSY after AL2 trigger");
+    fn only_the_last_word_in_each_dma_alias_triggers() {
+        let src = 0x2000_1000;
+        let dst = 0x2000_2000;
+        let count = 320;
+        for (alias, registers) in [
+            [src, dst, count, COPY_WORDS],
+            [COPY_WORDS, src, dst, count],
+            [COPY_WORDS, count, src, dst],
+            [COPY_WORDS, dst, count, src],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bus = Bus::new();
+            release_dma(&mut bus);
+            for i in 0..count {
+                bus.write32(src + i * 4, 0x0001_0001 * (i + 1), 0);
+            }
+            // A previous nonzero count exposes premature address triggers.
+            bus.write32(DMA_BASE + 0x08, 1, 0);
+            bus.write32(DMA_BASE + 0x10, COPY_WORDS, 0);
+            for (word, value) in registers.into_iter().enumerate() {
+                let offset = (alias * 16 + word * 4) as u32;
+                bus.write32(DMA_BASE + offset, value, 0);
+                let busy = bus.read32(DMA_BASE + 0x0c, 0) & BUSY != 0;
+                assert_eq!(busy, word == 3, "trigger at offset {offset:#04x}");
+            }
+            for _ in 0..count {
+                bus.tick_dma();
+            }
+            assert_eq!(bus.read32(DMA_BASE + 0x0c, 0) & BUSY, 0);
+            for i in 0..count {
+                assert_eq!(bus.read32(dst + i * 4, 0), 0x0001_0001 * (i + 1));
+            }
+        }
     }
 
     #[test]
-    fn write_al3_read_addr_trig_triggers() {
+    fn dma_retrigger_uses_the_programmed_count() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
-        bus.write32(DMA_BASE + 0x04, 0x2000_0300, 0);
-        bus.write32(DMA_BASE + 0x08, 1, 0);
-        bus.write32(DMA_BASE + 0x10, 0x007E_0059, 0); // AL1_CTRL
-        // AL3_READ_ADDR_TRIG (0x3C).
-        bus.write32(DMA_BASE + 0x3C, 0x2000_0200, 0);
-        let r = bus.read32(DMA_BASE + 0x0C, 0);
-        assert_ne!(r & (1 << 26), 0);
+        let src = 0x2000_1000;
+        let dst = 0x2000_2000;
+        bus.write32(DMA_BASE, src, 0);
+        bus.write32(DMA_BASE + 4, dst, 0);
+        bus.write32(DMA_BASE + 8, 2, 0);
+        bus.write32(DMA_BASE + 0x0c, COPY_WORDS, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + 8, 0), 1);
+        assert_eq!(bus.read32(DMA_BASE + 0x804, 0), 2);
+        // Preparing the next block must not shorten or extend the active block.
+        bus.write32(DMA_BASE + 0x24, 3, 0);
+        assert_eq!(bus.read32(DMA_BASE + 8, 0), 1);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + 8, 0), 0);
+        bus.write32(DMA_BASE + 0x2c, dst + 8, 0);
+        assert_eq!(bus.read32(DMA_BASE + 8, 0), 3);
+        for _ in 0..3 {
+            bus.tick_dma();
+        }
+        assert_eq!(bus.read32(DMA_BASE + 4, 0), dst + 20);
+        assert_eq!(bus.read32(DMA_BASE + 0x804, 0), 3);
     }
 
     #[test]
-    fn al1_write_addr_trig_triggers() {
-        let mut bus = Bus::new();
-        release_dma(&mut bus);
-        bus.write32(DMA_BASE, 0x2000_0200, 0);
-        bus.write32(DMA_BASE + 0x08, 1, 0);
-        bus.write32(DMA_BASE + 0x10, 0x007E_0059, 0);
-        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR_TRIG
-        let r = bus.read32(DMA_BASE + 0x0C, 0);
-        assert_ne!(r & (1 << 26), 0);
+    fn null_dma_address_ends_a_quiet_chain() {
+        let irq_quiet = 1 << 23;
+        for trigger in [0x1c, 0x2c, 0x3c] {
+            let mut bus = Bus::new();
+            release_dma(&mut bus);
+            bus.write32(DMA_BASE + 0x10, COPY_WORDS | irq_quiet, 0);
+            bus.write32(DMA_BASE + 8, 1, 0);
+            bus.write32(DMA_BASE + trigger, 0, 0);
+            assert_eq!(bus.read32(DMA_BASE + 0x0c, 0) & BUSY, 0);
+            assert_eq!(bus.read32(DMA_BASE + 0x400, 0) & 1, 1);
+        }
     }
 
     #[test]

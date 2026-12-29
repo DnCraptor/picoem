@@ -62,12 +62,12 @@ const CH_TRANS_COUNT: u32 = 0x08;
 const CH_CTRL_TRIG: u32 = 0x0C;
 const CH_AL1_CTRL: u32 = 0x10;
 const CH_AL1_READ_ADDR: u32 = 0x14;
-const CH_AL1_WRITE_ADDR_TRIG: u32 = 0x18;
-const CH_AL1_TRANS_COUNT: u32 = 0x1C;
+const CH_AL1_WRITE_ADDR: u32 = 0x18;
+const CH_AL1_TRANS_COUNT_TRIG: u32 = 0x1C;
 const CH_AL2_CTRL: u32 = 0x20;
-const CH_AL2_TRANS_COUNT_TRIG: u32 = 0x24;
+const CH_AL2_TRANS_COUNT: u32 = 0x24;
 const CH_AL2_READ_ADDR: u32 = 0x28;
-const CH_AL2_WRITE_ADDR: u32 = 0x2C;
+const CH_AL2_WRITE_ADDR_TRIG: u32 = 0x2C;
 const CH_AL3_CTRL: u32 = 0x30;
 const CH_AL3_WRITE_ADDR: u32 = 0x34;
 const CH_AL3_TRANS_COUNT: u32 = 0x38;
@@ -195,9 +195,7 @@ pub struct DmaChannel {
     pub read_addr: u32,
     /// Current destination address.
     pub write_addr: u32,
-    /// Remaining transfers. Latches to `trans_count_reload` when the
-    /// channel fires and decrements toward 0. `BUSY` clears when this
-    /// hits 0.
+    /// Live transfer count. Each trigger copies the programmed count here.
     pub trans_count: u32,
     /// Original count written by firmware — used to reload after chain
     /// or multi-trigger.
@@ -509,7 +507,7 @@ impl Dma {
                     let inner = (offset - CH_DBG_CTDREQ_OFFSET) % 0x40;
                     match inner {
                         0 => 0, // CTDREQ — not modelled
-                        4 => self.channels[ch].trans_count,
+                        4 => self.channels[ch].trans_count_reload,
                         _ => 0,
                     }
                 } else {
@@ -613,10 +611,10 @@ impl Dma {
             CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR | CH_AL3_READ_ADDR_TRIG => {
                 ch.read_addr
             }
-            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR_TRIG | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL2_WRITE_ADDR_TRIG | CH_AL3_WRITE_ADDR => {
                 ch.write_addr
             }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL2_TRANS_COUNT_TRIG | CH_AL3_TRANS_COUNT => {
+            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 ch.trans_count
             }
             CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => ctrl_image,
@@ -625,48 +623,35 @@ impl Dma {
     }
 
     fn channel_write32(&mut self, ch_idx: usize, inner: u32, value: u32, alias: u32) {
+        let ch = &mut self.channels[ch_idx];
         match inner {
-            CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR => {
-                let new = apply_alias(self.channels[ch_idx].read_addr, value, alias);
-                self.channels[ch_idx].read_addr = new;
+            CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR | CH_AL3_READ_ADDR_TRIG => {
+                ch.read_addr = apply_alias(ch.read_addr, value, alias);
             }
-            CH_AL3_READ_ADDR_TRIG => {
-                let new = apply_alias(self.channels[ch_idx].read_addr, value, alias);
-                self.channels[ch_idx].read_addr = new;
-                self.trigger_channel(ch_idx);
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL2_WRITE_ADDR_TRIG | CH_AL3_WRITE_ADDR => {
+                ch.write_addr = apply_alias(ch.write_addr, value, alias);
             }
-            CH_WRITE_ADDR | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
-                let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
-                self.channels[ch_idx].write_addr = new;
+            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
+                ch.trans_count_reload = apply_alias(ch.trans_count_reload, value, alias);
+                if !ch.busy {
+                    ch.trans_count = ch.trans_count_reload;
+                }
             }
-            CH_AL1_WRITE_ADDR_TRIG => {
-                let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
-                self.channels[ch_idx].write_addr = new;
-                self.trigger_channel(ch_idx);
-            }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
-                let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
-                self.channels[ch_idx].trans_count = new;
-                self.channels[ch_idx].trans_count_reload = new;
-            }
-            CH_AL2_TRANS_COUNT_TRIG => {
-                let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
-                self.channels[ch_idx].trans_count = new;
-                self.channels[ch_idx].trans_count_reload = new;
-                self.trigger_channel(ch_idx);
-            }
-            CH_CTRL_TRIG => {
-                let new = apply_alias(self.channels[ch_idx].ctrl, value, alias);
-                self.channels[ch_idx].ctrl = new & CTRL_WRITABLE_MASK;
-                self.check_inert_ctrl_bits(ch_idx, new);
-                self.trigger_channel(ch_idx);
-            }
-            CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => {
-                let new = apply_alias(self.channels[ch_idx].ctrl, value, alias);
-                self.channels[ch_idx].ctrl = new & CTRL_WRITABLE_MASK;
+            CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => {
+                let new = apply_alias(ch.ctrl, value, alias);
+                ch.ctrl = new & CTRL_WRITABLE_MASK;
                 self.check_inert_ctrl_bits(ch_idx, new);
             }
-            _ => {}
+            _ => return,
+        }
+
+        // The last word of each four-register control block is the trigger.
+        if inner & 0x0f == CH_CTRL_TRIG {
+            if value != 0 {
+                self.trigger_channel(ch_idx);
+            } else if self.channels[ch_idx].ctrl & CTRL_IRQ_QUIET != 0 {
+                self.intr |= 1 << ch_idx;
+            }
         }
     }
 
@@ -693,17 +678,12 @@ impl Dma {
         }
     }
 
-    /// Arm a channel: if `CTRL.EN` is set and `TRANS_COUNT > 0`, mark
-    /// `BUSY`. Otherwise no-op.
     fn trigger_channel(&mut self, ch_idx: usize) {
         let ch = &mut self.channels[ch_idx];
-        if (ch.ctrl & CTRL_EN) == 0 {
+        if ch.busy || ch.ctrl & CTRL_EN == 0 || ch.trans_count_reload == 0 {
             return;
         }
-        if ch.trans_count == 0 {
-            return;
-        }
-        ch.trans_count_reload = ch.trans_count;
+        ch.trans_count = ch.trans_count_reload;
         ch.busy = true;
     }
 
@@ -857,10 +837,6 @@ impl Dma {
             }
             let chain_to = ch.chain_to() as usize;
             if chain_to != ch_idx && chain_to < NUM_CHANNELS {
-                let reload = self.channels[chain_to].trans_count_reload;
-                if reload > 0 {
-                    self.channels[chain_to].trans_count = reload;
-                }
                 self.trigger_channel(chain_to);
             }
         }
