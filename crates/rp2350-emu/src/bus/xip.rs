@@ -58,6 +58,9 @@ pub struct XipTimingConfig {
     pub cs1_uncached_read_cycles: u32,
     /// Extra cycles for an uncached CS1 PSRAM write (`0x15..`).
     pub cs1_uncached_write_cycles: u32,
+    /// Extra cycles for each byte of a sequential DMA access to uncached CS1 PSRAM.
+    /// The first access of a run pays the full command cost above.
+    pub cs1_uncached_dma_seq_cycles_per_byte: u32,
     /// CS0 QMI PAGEBREAK boundary in bytes (0 = no page break; 256, 1024, or 4096).
     pub cs0_pagebreak_bytes: u32,
     /// CS1 QMI PAGEBREAK boundary in bytes (0 = no page break; 256, 1024, or 4096).
@@ -120,6 +123,8 @@ impl XipTimingConfig {
                 + desel1
                 + XIP_BUS_OVERHEAD,
             cs1_uncached_write_cycles: PSRAM_UNCACHED_WRITE_CYCLES * d1 + desel1,
+            // One byte takes 8 bits on a 4-bit QPI bus, so 2 QMI clocks.
+            cs1_uncached_dma_seq_cycles_per_byte: 2 * d1,
             cs0_pagebreak_bytes: pb0,
             cs1_pagebreak_bytes: pb1,
         }
@@ -467,6 +472,7 @@ mod tests {
             cs0_uncached_read_cycles: 18,
             cs1_uncached_read_cycles: 22,
             cs1_uncached_write_cycles: 16,
+            cs1_uncached_dma_seq_cycles_per_byte: 0,
             cs0_pagebreak_bytes: 0,
             cs1_pagebreak_bytes: 0,
         };
@@ -573,6 +579,7 @@ mod tests {
             cs0_uncached_read_cycles: 30,
             cs1_uncached_read_cycles: 22,
             cs1_uncached_write_cycles: 16,
+            cs1_uncached_dma_seq_cycles_per_byte: 0,
             cs0_pagebreak_bytes: 0,
             cs1_pagebreak_bytes: 0,
         };
@@ -663,5 +670,64 @@ mod tests {
         assert_eq!(div6.cs1_writeback_cycles, 156);
         assert_eq!(div6.cs1_uncached_read_cycles, 147);
         assert_eq!(div6.cs1_uncached_write_cycles, 105);
+    }
+
+    #[test]
+    fn dma_cs1_bursts_pay_one_command_then_data_cycles() {
+        use crate::Bus;
+        use crate::bus::RESET_DMA;
+        use crate::dma::DMA_BASE;
+        const WORDS: u32 = 64;
+        const SOURCE: u32 = 0x2000_1000;
+        const TARGET: u32 = 0x2000_2000;
+        // Enabled, word size, read and write increment, always ready.
+        const CONTROL: u32 = 1 | (2 << 2) | (1 << 4) | (1 << 6) | (63 << 17);
+        // Each byte of a continued burst takes 2 QMI clocks of 4 system clocks.
+        const DATA: u32 = 4 * 8;
+        let transfer = |bus: &mut Bus, source: u32, target: u32| {
+            bus.write32(DMA_BASE, source, 0);
+            bus.write32(DMA_BASE + 0x04, target, 0);
+            bus.write32(DMA_BASE + 0x08, WORDS, 0);
+            bus.write32(DMA_BASE + 0x0C, CONTROL, 0);
+            for _ in 0..WORDS {
+                bus.tick_dma();
+            }
+            bus.take_dma_wait_cycles()
+        };
+
+        let mut bus = Bus::new();
+        bus.attach_psram(8 * 1024 * 1024);
+        bus.set_xip_timing(XipTimingConfig::from_qmi_timing(0x6381_970B, 0x607E_8604));
+        bus.write32(0x4002_0000 + 0x3000, 1u32 << RESET_DMA, 0);
+        for i in 0..WORDS {
+            bus.write32(SOURCE + 4 * i, i, 0);
+        }
+
+        // SRAM to uncached PSRAM: only the first word pays for the write command.
+        assert_eq!(
+            transfer(&mut bus, SOURCE, 0x1500_0000),
+            u64::from(73 + (WORDS - 1) * DATA)
+        );
+        assert_eq!(bus.read32(0x1100_0000 + 4 * (WORDS - 1), 0), WORDS - 1);
+
+        // A step without a DMA access deselects the PSRAM, so a continued address pays the command again.
+        assert_eq!(bus.take_dma_wait_cycles(), 0);
+        assert_eq!(
+            transfer(&mut bus, SOURCE, 0x1500_0100),
+            u64::from(73 + (WORDS - 1) * DATA)
+        );
+
+        // Uncached PSRAM to SRAM reads the same way.
+        assert_eq!(
+            transfer(&mut bus, 0x1500_0000, TARGET),
+            u64::from(103 + (WORDS - 1) * DATA)
+        );
+        assert_eq!(bus.read32(TARGET + 4 * (WORDS - 1), 0), WORDS - 1);
+
+        // PSRAM to PSRAM changes the direction after every access, so each access pays its command.
+        assert_eq!(
+            transfer(&mut bus, 0x1500_0000, 0x1500_0200),
+            u64::from(WORDS * (103 + 73))
+        );
     }
 }

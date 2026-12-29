@@ -102,6 +102,14 @@ constants were calibrated against DWT `CYCCNT` measurements on a physical
 RP2350 A2 board at 504 MHz (QSPI `0xEB` flash at `CLKDIV=11`, QPI
 `0xEB`/`0x38` PSRAM at `CLKDIV=4` and `CLKDIV=6`).
 
+DMA transfers through the uncached CS1 window also take QMI cycles. The
+first access of a run pays the uncached command cost, and sequential accesses
+in one direction inside a `PAGEBREAK` page pay only the data cycles. A step
+without a DMA access ends the run. The cores keep running during these
+waits. One RP2350 A2 run at 504 MHz with 126 MHz PSRAM anchors this model:
+16 MiB in 2 KiB bursts between SRAM and PSRAM took 183,288,168 cycles on the
+board and 160,286,718 cycles in the emulator.
+
 ## Execution models
 
 `rp2350-emu` ships two interchangeable execution backends, selectable per

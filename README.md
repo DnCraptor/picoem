@@ -32,7 +32,7 @@ RISC-V cores on RP2350 are out of scope:
 | Bus fabric | Working; some timing edge cases open | Working; simplifications open (see `tech_debt.md`) |
 | Clock tree (ROSC / XOSC / PLL / dividers) | Working | Working |
 | Exceptions / NVIC / fault delivery | Working | Working |
-| Memory | 32 KB ROM, 520 KB SRAM, XIP flash, opt-in QMI CS1 PSRAM & 16 KB XIP cache timing | 16 KB ROM, 264 KB SRAM (no onboard flash) |
+| Memory | 32 KB ROM, 520 KB SRAM, XIP flash, opt-in QMI CS1 PSRAM, 16 KB XIP cache and DMA CS1 timing | 16 KB ROM, 264 KB SRAM (no onboard flash) |
 | PIO blocks | Working | Working |
 | Pacer (wall-clock real-time pacing) | Working | Working |
 | UART / SPI / I2C / DMA / timers | Stubs | Stubs |

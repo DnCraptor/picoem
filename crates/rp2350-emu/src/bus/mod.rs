@@ -301,6 +301,12 @@ pub struct Bus {
     /// Accumulated extra wait states beyond 1-cycle baseline during current instruction.
     /// Reset by decode_execute before dispatch, added to cycle count after.
     pub(crate) extra_wait_states: u32,
+    /// Set while the DMA issues transfers through the bus.
+    pub(crate) dma_active: bool,
+    /// End offset and direction of the last DMA access to uncached CS1 PSRAM.
+    pub(crate) dma_cs1_run: Option<(u32, bool)>,
+    /// CS1 cycles the DMA has consumed since the last `take_dma_wait_cycles`.
+    pub(crate) dma_wait_cycles: u64,
     /// Backing store for the small set of MMIO registers handled by
     /// generic stub dispatch (chiefly the inert APB holes in
     /// `peripherals/inert.rs`). Keyed by canonical address (alias bits
@@ -605,6 +611,9 @@ impl Bus {
             xip_cache: XipCache::new(),
             last_access_cycles: 0,
             extra_wait_states: 0,
+            dma_active: false,
+            dma_cs1_run: None,
+            dma_wait_cycles: 0,
             peripheral_regs: HashMap::new(),
             resets_state: RESETS_POST_BOOTROM,
             ticks: TicksRegs::post_bootrom(),
@@ -1497,6 +1506,34 @@ impl Bus {
         }
     }
 
+    /// Extra wait states for a CS1 PSRAM access. Sequential DMA accesses to the uncached
+    /// window continue the QMI burst and pay only for their data. Any other transaction ends the burst.
+    fn cs1_wait(&mut self, offset: u32, width: u32, is_write: bool, cached: bool) -> u32 {
+        let command = if is_write {
+            self.xip_cache.access_write_cs1(offset, cached)
+        } else {
+            self.xip_cache.access_read(offset, true, cached)
+        };
+        if !self.dma_active {
+            if !cached || command != 0 {
+                self.dma_cs1_run = None;
+            }
+            return command;
+        }
+        if cached {
+            return command;
+        }
+        let timing = self.xip_cache.timing;
+        let page = timing.cs1_pagebreak_bytes.max(1);
+        let run = self.dma_cs1_run.replace((offset + width, is_write));
+        let sequential = run == Some((offset, is_write)) && offset / page == (offset - 1) / page;
+        if sequential {
+            width * timing.cs1_uncached_dma_seq_cycles_per_byte
+        } else {
+            command
+        }
+    }
+
     fn xip_read_word(&mut self, addr: u32, width: u32, core: u8) -> Option<u32> {
         if let Some((off, is_cs1, cached)) = xip::decode_xip_region(addr).and_then(|r| r.access()) {
             if is_cs1 && !self.psram.is_empty() {
@@ -1506,7 +1543,7 @@ impl Bus {
                     self.atomics.set_bus_fault(core as usize, addr);
                     return None;
                 }
-                let wait = self.xip_cache.access_read(off, true, cached);
+                let wait = self.cs1_wait(off, width, false, cached);
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
                 let mut buf = [0u8; 4];
@@ -1542,7 +1579,7 @@ impl Bus {
                     return;
                 }
                 self.psram[p..p + w].copy_from_slice(&val.to_le_bytes()[..w]);
-                let wait = self.xip_cache.access_write_cs1(off, cached);
+                let wait = self.cs1_wait(off, width, true, cached);
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
                 self.invalidate_pc_range(addr, width as u8);
@@ -3584,10 +3621,23 @@ impl Bus {
     pub fn tick_dma(&mut self) {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
+        self.dma_active = true;
         dma.tick(self);
+        self.dma_active = false;
         dma.route_irqs(&self.atomics);
         self.dma = dma;
+        // The cores keep running during these waits, so the clock takes them, not the current instruction.
+        self.dma_wait_cycles += u64::from(self.extra_wait_states - saved_wait);
         self.extra_wait_states = saved_wait;
+    }
+
+    /// Returns and clears the CS1 cycles of the DMA in the current step.
+    /// A step without such cycles deselects the PSRAM, so the next DMA access pays its command again.
+    pub fn take_dma_wait_cycles(&mut self) -> u64 {
+        if self.dma_wait_cycles == 0 {
+            self.dma_cs1_run = None;
+        }
+        std::mem::take(&mut self.dma_wait_cycles)
     }
 
     /// Test-only: snapshot the most recent transfer-completion event

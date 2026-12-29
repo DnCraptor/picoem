@@ -35,6 +35,18 @@ public release simply ships those current versions.
   - Calibrated QMI wait-state constants against physical RP2350 A2 DWT
     `CYCCNT` measurements at 504 MHz (flash `CLKDIV=11` with `0xEB` QSPI,
     QPI PSRAM `CLKDIV=4` at 126 MHz and `CLKDIV=6` at 84 MHz).
+- **`rp2350-emu` DMA CS1 timing**: DMA transfers through the uncached CS1
+  window (`0x1500_0000`) consume QMI cycles when the XIP timing model is
+  enabled. The first access of a run pays the uncached command cost.
+  Sequential accesses in one direction inside a `PAGEBREAK` page pay only
+  the data cycles (`XipTimingConfig::cs1_uncached_dma_seq_cycles_per_byte`).
+  A change of direction, another CS1 transaction or a step without a DMA
+  access ends the run. The cores keep running during these waits, so the
+  waits advance the master clock instead of the current instruction. One
+  RP2350 A2 run anchors the model: 16 MiB in 2 KiB bursts between SRAM and
+  PSRAM took 183,288,168 cycles at 504 MHz with 126 MHz PSRAM, and the
+  emulator repeats that loop in 160,286,718 cycles. Alternating
+  PSRAM-to-PSRAM transfers and flash (CS0) DMA are not measured on silicon.
 
 ### Fixed
 

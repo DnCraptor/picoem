@@ -797,6 +797,8 @@ impl Emulator {
         // the ARMv8-M dual-core contention model is disabled here
         // (CLAUDE.md "Bank contention model").
         self.tick_peripherals(self.step_quantum);
+        // DMA transfers wait on CS1 while the cores keep running.
+        self.clock.advance(self.bus.take_dma_wait_cycles());
         // RISC-V has no SysTick — the SysTick block lives on the M33 PPB.
         if self.cores.is_arm() {
             self.tick_systick();
