@@ -139,6 +139,8 @@ impl ThreadedEmulator {
             #[cfg(feature = "testing")]
                 pending_panic_inject: _,
             bus_is_placeholder: _,
+            // (the workers step the PIO blocks without an SD card at their pins)
+            sd_at_pins: _,
             shutdown_requested,
         } = emu;
         // ThreadedEmulator currently only supports the Arm arm — RISC-V

@@ -152,7 +152,7 @@ pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
 pub use self::peripherals::hstx::{HstxSent, HstxWiring};
-pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard};
+pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard, SdPins};
 pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
@@ -334,6 +334,8 @@ pub struct Emulator {
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
     pub step_quantum: u32,
+    /// An SD card at the pins of a PIO block, see [`Self::attach_sd_pins`].
+    sd_at_pins: Option<Box<peripherals::sdcard::SdAtPins>>,
     /// Execution model chosen at build time; cannot change
     /// post-construction. Dispatch for [`Self::step`] / [`Self::run`] /
     /// [`Self::run_quantum`] branches on this.
@@ -678,6 +680,15 @@ impl Emulator {
     /// modelled by the threaded runtime: there the slot is empty.
     pub fn attach_sd(&mut self, n: usize, cs_pin: u8, store: Box<dyn SdBlockStore>) {
         self.bus.spi[n].attach(Box::new(SdCard::new(store)), cs_pin);
+    }
+
+    /// Puts an SD card at GPIOs that a PIO block's SPI program drives. Not
+    /// modelled by the threaded runtime.
+    pub fn attach_sd_pins(&mut self, pins: SdPins, store: Box<dyn SdBlockStore>) {
+        self.sd_at_pins = Some(Box::new(peripherals::sdcard::SdAtPins::new(
+            SdCard::new(store),
+            pins,
+        )));
     }
 
     /// A host at UART `n`'s TX pin, from now on.
@@ -1125,6 +1136,7 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            sd_at_pins: None,
             execution_model: ExecutionModel::Serial,
             threaded: None,
             panic_info: None,
@@ -1218,6 +1230,10 @@ impl Emulator {
         let gpio_pins = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
             | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
         let resets = self.bus.resets_state;
+        let mut card = self
+            .sd_at_pins
+            .as_deref_mut()
+            .and_then(|card| card.select(gpio_pins as u32).then_some(card));
         // PIO0/1/2 are gated by their RESETS bits — real hardware holds
         // PIO inert while its reset line is asserted. RESET_PIO0..2 are
         // contiguous (11, 12, 13), so `RESET_PIO0 + i` gives the bit
@@ -1225,7 +1241,20 @@ impl Emulator {
         for (i, pio) in self.bus.pio.iter_mut().enumerate() {
             let bit = crate::bus::RESET_PIO0 + i as u8;
             if (resets & (1u32 << bit)) == 0 {
-                pio.step_n_with_pins(cycles, gpio_pins);
+                let sck = card.as_ref().map_or(0, |c| 1u32 << c.pins.sck);
+                if let Some(card) = &mut card
+                    && pio.local_to_physical_pins(pio.pad_oe).0 & sck != 0
+                {
+                    let base = pio.gpio_base();
+                    let others = gpio_pins & !(1 << card.pins.miso);
+                    let first = others | u64::from(card.level());
+                    pio.step_n_with_outside(cycles, first, |out, _| {
+                        card.see(out << base);
+                        others | u64::from(card.level())
+                    });
+                } else {
+                    pio.step_n_with_pins(cycles, gpio_pins);
+                }
             }
         }
         self.route_pio_irqs();
@@ -1768,6 +1797,7 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            sd_at_pins: None,
             execution_model: self.execution,
             #[cfg(all(
                 feature = "threading",

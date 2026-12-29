@@ -2427,8 +2427,8 @@ impl Bus {
                             self.hstx.write_fifo(word_offset_for_narrow, word_val);
                         }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
-                            // PIO narrow writes — silicon AHB5 widens to
-                            // 32-bit with byte strobes. Only TXF
+                            // PIO narrow writes — silicon widens to 32-bit
+                            // with the byte in every lane. Only TXF
                             // (offsets 0x010..=0x01C) is a meaningful
                             // narrow-write target in firmware: DMA
                             // byte-mode pacing pushes one byte per
@@ -2454,12 +2454,8 @@ impl Bus {
                             //     drop FIFO contents on change.
                             // Drop narrow writes to non-TXF PIO
                             // registers — matches the rp2040-emu sibling
-                            // crate's design philosophy (per chip's bus
-                            // generation: AHB-Lite replicates, AHB5
-                            // strobes — same outcome for the bottom byte
-                            // that PIO's `OUT PINS, 8` cares about).
+                            // crate's design philosophy.
                             let word_addr = canonical & !3;
-                            let byte_idx = (canonical & 3) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
                             if (0x010..=0x01C).contains(&reg_offset) {
                                 let pio_idx = match base {
@@ -2467,7 +2463,10 @@ impl Bus {
                                     0x5030_0000 => 1,
                                     _ => 2,
                                 };
-                                let word_val = (val as u32) << (byte_idx * 8);
+                                // The bus has the byte in all four lanes, and the FIFO
+                                // takes the word: pico-examples' SPI program shifts a
+                                // byte out from bit 31 on
+                                let word_val = u32::from(val) * 0x0101_0101;
                                 self.pio[pio_idx].write32(reg_offset, word_val, alias);
                             }
                         }
@@ -3207,7 +3206,6 @@ impl Bus {
                             // SM_RESTART, SHIFTCTRL byte 3 FJOIN, RXF
                             // destructive read).
                             let word_addr = canonical & !3;
-                            let half_idx = ((canonical >> 1) & 1) as usize;
                             let reg_offset = word_addr & 0x0000_0FFF;
                             if (0x010..=0x01C).contains(&reg_offset) {
                                 let pio_idx = match base {
@@ -3215,7 +3213,7 @@ impl Bus {
                                     0x5030_0000 => 1,
                                     _ => 2,
                                 };
-                                let word_val = (val as u32) << (half_idx * 16);
+                                let word_val = u32::from(val) * 0x0001_0001;
                                 self.pio[pio_idx].write32(reg_offset, word_val, alias);
                             }
                         }

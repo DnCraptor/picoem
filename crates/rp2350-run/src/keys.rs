@@ -51,6 +51,10 @@ pub struct Keys {
     pub psram: usize,
     pub sd: Option<String>,
     pub sd_cs: u8,
+    /// Wait states of the flash and the PSRAM, by the QMI registers.
+    pub timing: bool,
+    /// The card is at the pins of a PIO program, not at SPI0.
+    pub sd_pio: bool,
     pub screen: Option<Screen>,
     pub sound: Option<Sound>,
     pub keyboard: bool,
@@ -113,6 +117,8 @@ impl Keys {
             psram: 0,
             sd: None,
             sd_cs: 5,
+            sd_pio: false,
+            timing: false,
             screen: None,
             sound: None,
             keyboard: false,
@@ -146,6 +152,11 @@ impl Keys {
                         n @ 0..32 => n as u8,
                         _ => return Err(format!("{key}={value}: a GPIO from 0 to 31")),
                     }
+                }
+                "TIMING" => keys.timing = on(key, value)?,
+                "SD_BUS" => {
+                    keys.sd_pio =
+                        one_of(key, value, &[("SPI", false), ("PIO", true)])?.unwrap_or(false)
                 }
                 "SCREEN" => {
                     keys.screen =

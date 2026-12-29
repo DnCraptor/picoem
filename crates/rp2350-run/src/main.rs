@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use keys::Keys;
 use outside::Outside;
-use rp2350_emu::{Config, CortexM33, Emulator, EmulatorBuilder};
+use rp2350_emu::{Config, CortexM33, Emulator, EmulatorBuilder, XipTimingConfig};
 use script::Script;
 
 const MB: usize = 1 << 20;
@@ -102,10 +102,29 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
         emu.program_flash(addr - image::FLASH, data);
     }
     if let Some(path) = &keys.sd {
-        emu.attach_sd(0, keys.sd_cs, card::open(path)?);
+        let store = card::open(path)?;
+        if keys.sd_pio {
+            // the Murmulator 2.0's pins, as with SPI0
+            let pins = rp2350_emu::SdPins {
+                sck: 6,
+                mosi: 7,
+                miso: 4,
+                cs: keys.sd_cs,
+            };
+            emu.attach_sd_pins(pins, store);
+        } else {
+            emu.attach_sd(0, keys.sd_cs, store);
+        }
     }
     emu.uart_listen(0);
     emu.reset();
+    if keys.timing {
+        emu.bus.set_xip_timing(XipTimingConfig {
+            auto_qmi_timing: true,
+            ..Default::default()
+        });
+        emu.bus.sync_xip_timing_from_qmi();
+    }
     Ok(emu)
 }
 

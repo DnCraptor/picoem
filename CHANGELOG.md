@@ -16,6 +16,10 @@ public release simply ships those current versions.
 
 ### Added
 
+- **`rp2350-emu` SD card at a PIO block's pins** (`Emulator::attach_sd_pins`,
+  `SdPins`): SPI mode 0 by the edges of SCK, stepped along with the block that
+  drives it. `rp2350-run` has it as `SD_BUS=PIO`, and the wait states of the
+  flash and the PSRAM as `TIMING=1`.
 - **`rp2350-emu` QMI CS1 PSRAM and opt-in XIP cache wait-state model**:
   - Added `Bus::attach_psram` / `Emulator::attach_psram` for the QMI CS1
     window (`0x1100_0000` cached, `0x1500_0000` uncached), CS0 uncached
@@ -90,6 +94,12 @@ public release simply ships those current versions.
 
 ### Fixed
 
+- **PIO autopush with the RX FIFO full**: the IN that reaches the threshold
+  stalls until there is room. It left the push to the next IN, so the last
+  byte of a transfer never came if the program was slow to take the others.
+- **`rp2350-emu` narrow writes to a PIO TX FIFO**: the byte or halfword is in
+  every lane of the word, as on the chip. It was in its own lane only, so a
+  program that shifts out to the left, as pico-examples' SPI does, sent zeros.
 - **SIO FIFO interrupt**: a word in the FIFO between the cores raises the
   receiver's own line, IRQ 25 of the RP2350, 15 or 16 of the RP2040, as a
   level of `FIFO_ST`'s VLD, WOF and ROE. The serial runtimes and the threaded
