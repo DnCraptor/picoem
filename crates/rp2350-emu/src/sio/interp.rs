@@ -92,30 +92,25 @@ impl Interp {
             0x08 => self.base[0],
             0x0C => self.base[1],
             0x10 => self.base[2],
-            0x14 => self.pop_lane(0, is_interp1),
-            0x18 => self.pop_lane(1, is_interp1),
+            0x14 => {
+                let v = self.compute_lane(0, is_interp1);
+                self.commit_pop(is_interp1);
+                v
+            }
+            0x18 => {
+                let v = self.compute_lane(1, is_interp1);
+                self.commit_pop(is_interp1);
+                v
+            }
             0x1C => {
-                // POP_FULL — compute both lanes' results with side effects.
-                // In BLEND mode (INTERP0 only) POP_FULL returns the blend.
-                let r0 = self.pop_lane(0, is_interp1);
-                let r1 = self.pop_lane(1, is_interp1);
-                if !is_interp1 && (self.ctrl_lane[1] & CTRL_BLEND) != 0 {
-                    self.blend_result()
-                } else {
-                    r0 | r1
-                }
+                // POP_FULL: compute FULL result, then update both accumulators once.
+                let v = self.compute_full(is_interp1);
+                self.commit_pop(is_interp1);
+                v
             }
             0x20 => self.compute_lane(0, is_interp1),
             0x24 => self.compute_lane(1, is_interp1),
-            0x28 => {
-                if !is_interp1 && (self.ctrl_lane[1] & CTRL_BLEND) != 0 {
-                    self.blend_result()
-                } else {
-                    let r0 = self.compute_lane(0, is_interp1);
-                    let r1 = self.compute_lane(1, is_interp1);
-                    r0 | r1
-                }
-            }
+            0x28 => self.compute_full(is_interp1),
             0x2C => self.ctrl_lane[0] & CTRL_BITS_MASK,
             0x30 => (self.ctrl_lane[1] & CTRL_BITS_MASK) & !CTRL_OVERF_MASK,
             // ACCUM*_ADD and BASE_1AND0 are W-only; reads return 0.
@@ -184,53 +179,37 @@ impl Interp {
 
     // --- Internals ---
 
-    /// POP_LANE<n>: return the computed result, then update ACCUM per
-    /// ADD_RAW semantics and latch any sticky OVERF bits.
-    fn pop_lane(&mut self, lane: usize, is_interp1: bool) -> u32 {
-        let result = self.compute_lane(lane, is_interp1);
-        // Update both accumulators every POP (hardware writes back
-        // base + (raw or shifted+masked) into BOTH ACCUM0 and ACCUM1).
-        //
-        // The datasheet describes this as: "After a POP, each accumulator
-        // is updated by the addition of (BASE + lane result)." We follow
-        // the most natural interpretation: both lanes' accumulators are
-        // updated, each using its own CTRL's ADD_RAW bit and its own
-        // arithmetic pipeline. The §9 datasheet checklist will confirm.
-        let new_accum0 = self.accum_update(0, is_interp1);
-        let new_accum1 = self.accum_update(1, is_interp1);
-        // Collect overflow flags from each lane's shift_and_mask before
-        // we commit the new accumulators.
-        let (_, of0) = {
-            let raw = self.lane_raw_input(0);
-            self.shift_and_mask(0, raw, is_interp1)
-        };
-        let (_, of1) = {
-            let raw = self.lane_raw_input(1);
-            self.shift_and_mask(1, raw, is_interp1)
-        };
+    /// True when INTERP0 BLEND mode is active (bit 21 of CTRL_LANE0).
+    #[inline]
+    fn is_blend(&self, is_interp1: bool) -> bool {
+        !is_interp1 && (self.ctrl_lane[0] & CTRL_BLEND) != 0
+    }
+
+    /// Commit POP side effects once for both accumulators and OVERF flags.
+    ///
+    /// Per RP2350 datasheet §3.1.9, POP writes each lane's internal result
+    /// (before FORCE_MSB) back into ACCUM0/ACCUM1, honoring CROSS_RESULT.
+    fn commit_pop(&mut self, is_interp1: bool) {
+        let r0 = self.compute_lane_internal(0, is_interp1);
+        let r1 = self.compute_lane_internal(1, is_interp1);
+        let (_, of0) = self.shift_and_mask(0, self.lane_raw_input(0), is_interp1);
+        let (_, of1) = self.shift_and_mask(1, self.lane_raw_input(1), is_interp1);
         if of0 {
             self.ctrl_lane[0] |= CTRL_OVERF0 | CTRL_OVERF;
         }
         if of1 {
             self.ctrl_lane[0] |= CTRL_OVERF1 | CTRL_OVERF;
         }
-        self.accum[0] = new_accum0;
-        self.accum[1] = new_accum1;
-        result
-    }
-
-    /// Compute the ACCUM update value for lane `n`: `BASE<n> + contrib`
-    /// where `contrib` is either the raw lane input (ADD_RAW=1) or the
-    /// shifted+masked value (ADD_RAW=0).
-    fn accum_update(&self, lane: usize, is_interp1: bool) -> u32 {
-        let ctrl = self.ctrl_lane[lane];
-        let raw = self.lane_raw_input(lane);
-        let contrib = if ctrl & CTRL_ADD_RAW != 0 {
-            raw
+        self.accum[0] = if self.ctrl_lane[0] & CTRL_CROSS_RESULT != 0 {
+            r1
         } else {
-            self.shift_and_mask(lane, raw, is_interp1).0
+            r0
         };
-        self.base[lane].wrapping_add(contrib)
+        self.accum[1] = if self.ctrl_lane[1] & CTRL_CROSS_RESULT != 0 {
+            r0
+        } else {
+            r1
+        };
     }
 
     /// Which value feeds into the shift/mask pipeline for `lane`.
@@ -246,11 +225,7 @@ impl Interp {
         }
     }
 
-    /// Apply SHIFT -> MASK -> SIGNED sign-extend. Returns the resulting
-    /// value and a flag indicating a signed-overflow condition for the
-    /// sticky OVERF bits. Overflow is defined as: if SIGNED=1, the
-    /// unmasked-but-shifted value has bits set beyond MASK_MSB that
-    /// would not agree with the sign bit of the masked result.
+    /// Apply right-rotate SHIFT -> MASK -> SIGNED sign-extend (RP2350 §3.1.9).
     fn shift_and_mask(&self, lane: usize, raw: u32, _is_interp1: bool) -> (u32, bool) {
         let ctrl = self.ctrl_lane[lane];
         let shift = (ctrl >> CTRL_SHIFT_SHIFT) & CTRL_SHIFT_MASK;
@@ -258,8 +233,8 @@ impl Interp {
         let mask_msb = (ctrl >> CTRL_MASK_MSB_SHIFT) & CTRL_MASK_MSB_MASK;
         let signed = ctrl & CTRL_SIGNED != 0;
 
-        // Shift right by `shift`.
-        let shifted = raw >> shift;
+        // RP2350 datasheet §3.1.9: right-rotate before masking.
+        let shifted = raw.rotate_right(shift);
 
         // Build mask `[mask_lsb..=mask_msb]` (inclusive both ends).
         // When mask_msb < mask_lsb the field is empty — result is 0.
@@ -294,84 +269,90 @@ impl Interp {
         (value, overflow)
     }
 
-    /// Force the top two bits of `v` to the 2-bit FORCE_MSB field.
+    /// OR the 2-bit FORCE_MSB field into bits [29:28] on bus reads (RP2350 §3.1.9).
     fn apply_force_msb(&self, lane: usize, v: u32) -> u32 {
         let ctrl = self.ctrl_lane[lane];
         let force = (ctrl >> CTRL_FORCE_MSB_SHIFT) & CTRL_FORCE_MSB_MASK;
-        if force == 0 {
-            v
-        } else {
-            (v & 0x3FFF_FFFF) | (force << 30)
-        }
+        v | (force << 28)
     }
 
-    /// Compute the arithmetic result for a single lane, honouring
-    /// CROSS_RESULT / FORCE_MSB / CLAMP (INTERP1 only). No side effects.
-    ///
-    /// `is_interp1` selects the CLAMP (INTERP1-only) and BLEND
-    /// (INTERP0-only) branches.
-    fn compute_lane(&self, lane: usize, is_interp1: bool) -> u32 {
-        // BLEND on INTERP0 lane 0 returns the blended integer value.
-        if !is_interp1 && lane == 0 && (self.ctrl_lane[1] & CTRL_BLEND) != 0 {
-            return self.blend_result();
+    /// Internal 32-bit lane result before bus-only FORCE_MSB.
+    fn compute_lane_internal(&self, lane: usize, is_interp1: bool) -> u32 {
+        if self.is_blend(is_interp1) {
+            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1), false);
+            let alpha = sm1 & 0xFF;
+            if lane == 0 {
+                return alpha;
+            }
+            return self.blend_result(alpha);
         }
 
-        // CROSS_RESULT: this lane's result comes from the OTHER lane's
-        // arithmetic (computed recursively, but cross-result is
-        // applied once — the other lane's CROSS_RESULT bit is ignored
-        // to avoid an infinite swap).
-        let source_lane = if self.ctrl_lane[lane] & CTRL_CROSS_RESULT != 0 {
-            1 - lane
-        } else {
-            lane
-        };
+        let raw = self.lane_raw_input(lane);
+        let (sm, _) = self.shift_and_mask(lane, raw, is_interp1);
 
-        let raw = self.lane_raw_input(source_lane);
-        let (sm, _overflow) = self.shift_and_mask(source_lane, raw, is_interp1);
-
-        // CLAMP on INTERP1 lane 0: the lane-0 output is the shifted+masked
-        // accumulator clamped to [BASE0, BASE1]. The BASE0 add is skipped
-        // in this mode — BASE0 is repurposed as the clamp lower limit.
-        //
-        // Ambiguity resolved (HLD §5.B.3 is silent on the BASE0-add path
-        // under CLAMP): the HLD §5.B.4 Test 7 expects ACCUM0=50 clamped
-        // to 100 with BASE0=100. That is only consistent with CLAMP
-        // bypassing the BASE0 add and using BASE0 purely as the lower
-        // limit, which is also the de facto RP2040 firmware usage.
-        // §9 datasheet check will pin the precise semantics.
+        // CLAMP on INTERP1 lane 0: clamp shifted+masked ACCUM0 to [BASE0, BASE1].
         if is_interp1 && lane == 0 && (self.ctrl_lane[0] & CTRL_CLAMP) != 0 {
             let lo = self.base[0];
             let hi = self.base[1];
-            let vi = sm as i32;
-            let li = lo as i32;
-            let hi_i = hi as i32;
-            let clamped = if vi < li {
+            let signed = (self.ctrl_lane[0] & CTRL_SIGNED) != 0;
+            return if signed {
+                let vi = sm as i32;
+                if vi < lo as i32 {
+                    lo
+                } else if vi > hi as i32 {
+                    hi
+                } else {
+                    sm
+                }
+            } else if sm < lo {
                 lo
-            } else if vi > hi_i {
+            } else if sm > hi {
                 hi
             } else {
                 sm
             };
-            return self.apply_force_msb(source_lane, clamped);
         }
 
-        let mut v = self.base[source_lane].wrapping_add(sm);
-        v = self.apply_force_msb(source_lane, v);
-        v
+        let contrib = if self.ctrl_lane[lane] & CTRL_ADD_RAW != 0 {
+            raw
+        } else {
+            sm
+        };
+        self.base[lane].wrapping_add(contrib)
     }
 
-    /// INTERP0 BLEND result: `BASE0 + ((BASE1 - BASE0) * alpha)`
-    /// where alpha = ACCUM1 interpreted as Q0.32 (`0x8000_0000` = 0.5).
-    /// Operates on signed 32-bit BASE0/BASE1.
-    fn blend_result(&self) -> u32 {
-        let base0 = self.base[0] as i32 as i64;
-        let base1 = self.base[1] as i32 as i64;
-        let alpha = self.accum[1] as u64; // Q0.32 unsigned
-        let diff = base1 - base0;
-        // diff * alpha >> 32. Use i128 to hold all cases.
-        let scaled = ((diff as i128) * (alpha as i128)) >> 32;
-        let result = base0 as i128 + scaled;
-        (result as i32) as u32
+    /// Bus-visible lane result (applies FORCE_MSB into bits [29:28]).
+    fn compute_lane(&self, lane: usize, is_interp1: bool) -> u32 {
+        let v = self.compute_lane_internal(lane, is_interp1);
+        self.apply_force_msb(lane, v)
+    }
+
+    /// FULL result (PEEK_FULL / POP_FULL): BASE2 + sm0 + sm1, or BASE2 + sm0 in BLEND mode.
+    /// ADD_RAW does not affect FULL (RP2350 §3.1.9).
+    fn compute_full(&self, is_interp1: bool) -> u32 {
+        let (sm0, _) = self.shift_and_mask(0, self.lane_raw_input(0), is_interp1);
+        if self.is_blend(is_interp1) {
+            self.base[2].wrapping_add(sm0)
+        } else {
+            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1), is_interp1);
+            self.base[2].wrapping_add(sm0).wrapping_add(sm1)
+        }
+    }
+
+    /// INTERP0 BLEND result (LANE1): BASE0 + (((BASE1 - BASE0) * alpha) >> 8),
+    /// where alpha is the 8 LSBs of lane 1 shift+mask (0..=255).
+    /// CTRL_LANE1.SIGNED selects signed vs unsigned BASE0/BASE1 interpolation.
+    fn blend_result(&self, alpha: u32) -> u32 {
+        let a = alpha as i64;
+        if (self.ctrl_lane[1] & CTRL_SIGNED) != 0 {
+            let b0 = self.base[0] as i32 as i64;
+            let b1 = self.base[1] as i32 as i64;
+            (b0 + (((b1 - b0) * a) >> 8)) as i32 as u32
+        } else {
+            let b0 = self.base[0] as i64;
+            let b1 = self.base[1] as i64;
+            (b0 + (((b1 - b0) * a) >> 8)) as u32
+        }
     }
 }
 
@@ -440,16 +421,15 @@ mod tests {
 
     // --- Eight named test vectors from HLD §5.B.4 ---
 
-    /// Test 1: SHIFT only. ACCUM0 = 0xAAAA_AAAA, SHIFT=4, MASK=[0..=31]
-    /// -> POP_LANE0 = 0x0AAA_AAAA.
+    /// Test 1: Right-rotate SHIFT + MASK (RP2350 §3.1.9).
     #[test]
     fn test1_shift_only() {
         let mut interp = Interp::new();
-        interp.accum[0] = 0xAAAA_AAAA;
-        // CTRL_LANE0: SHIFT=4, MASK_LSB=0, MASK_MSB=31
+        interp.accum[0] = 0x1234_5678;
+        // CTRL_LANE0: SHIFT=4, MASK_LSB=0, MASK_MSB=31 (full right-rotate by 4)
         let ctrl = 4u32 | (31 << 10);
         interp.write(0x2C, ctrl, 0);
-        assert_eq!(interp.read(0x14, false), 0x0AAA_AAAA);
+        assert_eq!(interp.read(0x14, false), 0x8123_4567);
     }
 
     /// Test 2: SHIFT + MASK. ACCUM0 = 0xAAAA_AAAA, SHIFT=4, MASK=[0..=7]
@@ -488,35 +468,43 @@ mod tests {
         assert_eq!(interp.read(0x24, false), 0x1234_5678);
     }
 
-    /// Test 5: ADD_RAW on POP. POP_LANE0 updates ACCUM0 with BASE0 + raw
-    /// (not BASE0 + shifted+masked).
+    /// Test 5: ADD_RAW bypasses shift+mask on LANE0 result and POP writeback,
+    /// while FULL still uses shift+mask (RP2350 §3.1.9).
     #[test]
     fn test5_add_raw_on_pop() {
         let mut interp = Interp::new();
         interp.accum[0] = 0x0000_0100;
         interp.base[0] = 0x0000_0010;
-        // SHIFT=4, MASK_LSB=0, MASK_MSB=31, ADD_RAW=1.
-        let ctrl = 4u32 | (31 << 10) | (1 << 18);
+        interp.base[2] = 0x2000_0000;
+        // SHIFT=4, MASK_LSB=0, MASK_MSB=7, ADD_RAW=1.
+        let ctrl = 4u32 | (7 << 10) | (1 << 18);
         interp.write(0x2C, ctrl, 0);
-        // Pre-POP: raw=0x100, shifted=0x10, shifted+masked=0x10.
-        // POP's returned value: BASE0 + (shifted+masked) = 0x10 + 0x10 = 0x20.
+        // PEEK_FULL ignores ADD_RAW: BASE2 + ((0x100 >> 4) & 0xff) = 0x2000_0010.
+        assert_eq!(interp.read(0x28, false), 0x2000_0010);
+        // POP_LANE0 uses ADD_RAW: BASE0 + ACCUM0 = 0x110 and writes ACCUM0 = 0x110.
         let popped = interp.read(0x14, false);
-        assert_eq!(popped, 0x0000_0020);
-        // Post-POP ACCUM0: BASE0 + raw = 0x10 + 0x100 = 0x110 (ADD_RAW).
+        assert_eq!(popped, 0x0000_0110);
         assert_eq!(interp.accum[0], 0x0000_0110);
     }
 
-    /// Test 6: INTERP0 BLEND. BASE0=100, BASE1=200, ACCUM1=0x8000_0000
-    /// -> PEEK_FULL = 150.
+    /// Test 6: INTERP0 BLEND (CTRL_LANE0 bit 21). BASE0=100, BASE1=200,
+    /// lane 1 shift+mask = 128 (0.5 in 1/256ths) -> PEEK_LANE1 = 150,
+    /// PEEK_LANE0 = 128, PEEK_FULL = BASE2 + lane0_sm.
     #[test]
     fn test6_interp0_blend() {
         let mut interp = Interp::new();
         interp.base[0] = 100;
         interp.base[1] = 200;
-        interp.accum[1] = 0x8000_0000; // Q0.32 alpha = 0.5
-        // CTRL_LANE1: BLEND=1 (bit 21).
-        interp.write(0x30, 1 << 21, 0);
-        assert_eq!(interp.read(0x28, false), 150);
+        interp.base[2] = 0x1000;
+        interp.accum[0] = 0x23;
+        interp.accum[1] = 128; // alpha = 128/256 = 0.5
+        // CTRL_LANE0: BLEND=1 (bit 21), MASK=[0..=7].
+        interp.write(0x2C, (7 << 10) | CTRL_BLEND, 0);
+        // CTRL_LANE1: MASK=[0..=7].
+        interp.write(0x30, 7 << 10, 0);
+        assert_eq!(interp.read(0x20, false), 128);
+        assert_eq!(interp.read(0x24, false), 150);
+        assert_eq!(interp.read(0x28, false), 0x1023);
     }
 
     /// Test 7: INTERP1 CLAMP. BASE0=100, BASE1=200, ACCUM0=50 -> PEEK_LANE0
@@ -542,22 +530,24 @@ mod tests {
         assert_eq!(interp.read(0x20, true), 150);
     }
 
-    /// Test 8: CROSS_RESULT. Lane 0 CTRL has CROSS_RESULT=1; PEEK_LANE0
-    /// returns lane 1's arithmetic.
+    /// Test 8: CROSS_RESULT feeds the opposite lane's result into this lane's
+    /// accumulator on POP (RP2350 §3.1.9).
     #[test]
     fn test8_cross_result() {
         let mut interp = Interp::new();
-        // Lane 0 normally reads ACCUM0 = 0xAAAA.
         interp.accum[0] = 0xAAAA;
         interp.accum[1] = 0xBBBB;
-        interp.base[0] = 0;
-        interp.base[1] = 0;
-        // CTRL_LANE0: CROSS_RESULT=1 (bit 17). Everything else minimal.
-        interp.write(0x2C, (31u32 << 10) | (1 << 17), 0);
-        // CTRL_LANE1: SHIFT=0, MASK=[0..=31].
+        interp.base[0] = 1;
+        interp.base[1] = 2;
+        // CTRL_LANE0: CROSS_RESULT=1 (bit 17), MASK=[0..=31].
+        interp.write(0x2C, (31u32 << 10) | CTRL_CROSS_RESULT, 0);
+        // CTRL_LANE1: MASK=[0..=31].
         interp.write(0x30, 31u32 << 10, 0);
-        // PEEK_LANE0 should return lane1 arithmetic = BASE1 + ACCUM1 = 0xBBBB.
-        assert_eq!(interp.read(0x20, false), 0xBBBB);
+        // PEEK_LANE0 still returns lane 0's own result; POP writes lane 1's result into ACCUM0.
+        assert_eq!(interp.read(0x20, false), 0xAAAB);
+        let _ = interp.read(0x14, false);
+        assert_eq!(interp.accum[0], 0xBBBD);
+        assert_eq!(interp.accum[1], 0xBBBD);
     }
 
     // --- POP vs PEEK side-effect distinction ---
@@ -660,24 +650,19 @@ mod tests {
     // CROSS_RESULT, BLEND, FORCE_MSB), and SIGNED sign-extension paths.
     // ====================================================================
 
-    /// FORCE_MSB with force != 0: the top two bits of the result are
-    /// overwritten with the FORCE_MSB field. Covers `apply_force_msb`'s
-    /// non-zero arm (force != 0 path).
+    /// FORCE_MSB ORs into bits [29:28] on bus reads without affecting ACCUM (RP2350 §3.1.9).
     #[test]
     fn force_msb_overwrites_top_two_bits() {
         let mut interp = Interp::new();
         interp.accum[0] = 0x0000_0000;
         interp.base[0] = 0x0000_1234;
-        // CTRL_LANE0: SHIFT=0, MASK=[0..=31], FORCE_MSB=0b11 (bits 19..20).
+        // CTRL_LANE0: SHIFT=0, MASK=[0..=31], FORCE_MSB=0b11 (bits 20:19).
         let ctrl = (31u32 << 10) | (0b11 << CTRL_FORCE_MSB_SHIFT);
         interp.write(0x2C, ctrl, 0);
-        // PEEK_LANE0 = (BASE0 + ACCUM0) with top two bits forced to 0b11.
-        // = 0x0000_1234 with bits 31..30 forced → 0xC000_1234.
-        assert_eq!(interp.read(0x20, false), 0xC000_1234);
+        assert_eq!(interp.read(0x20, false), 0x3000_1234);
     }
 
-    /// FORCE_MSB=0b01 sets only bit 30. Covers a separate value of
-    /// `force` so the multiplication into bits 31..30 is exercised.
+    /// FORCE_MSB=0b01 ORs bit 28 on bus reads.
     #[test]
     fn force_msb_value_one_sets_bit_30_only() {
         let mut interp = Interp::new();
@@ -685,25 +670,21 @@ mod tests {
         interp.accum[0] = 0;
         let ctrl = (31u32 << 10) | (0b01 << CTRL_FORCE_MSB_SHIFT);
         interp.write(0x2C, ctrl, 0);
-        // (0 << 30) | rest stays — but force=1 means bit 30 is set, bit 31 is 0.
-        assert_eq!(interp.read(0x20, false), 0x4000_0000);
+        assert_eq!(interp.read(0x20, false), 0x1000_0000);
     }
 
-    /// CROSS_RESULT on lane 1 (existing test only covers lane 0). The
-    /// lane 1 result reads from lane 0's arithmetic.
+    /// CROSS_RESULT on lane 1 feeds lane 0's result into ACCUM1 on POP.
     #[test]
     fn cross_result_lane1_uses_lane0_arithmetic() {
         let mut interp = Interp::new();
         interp.accum[0] = 0xAA;
         interp.accum[1] = 0xBB;
-        interp.base[0] = 1; // lane 0 arithmetic = BASE0 + ACCUM0 = 1 + 0xAA = 0xAB
+        interp.base[0] = 1;
         interp.base[1] = 0;
-        // CTRL_LANE0: SHIFT=0, MASK=[0..=31].
         interp.write(0x2C, 31u32 << 10, 0);
-        // CTRL_LANE1: CROSS_RESULT=1, MASK=[0..=31].
-        interp.write(0x30, (31u32 << 10) | (1 << 17), 0);
-        // PEEK_LANE1 should return lane 0 arithmetic = 0xAB.
-        assert_eq!(interp.read(0x24, false), 0xAB);
+        interp.write(0x30, (31u32 << 10) | CTRL_CROSS_RESULT, 0);
+        let _ = interp.read(0x18, false);
+        assert_eq!(interp.accum[1], 0xAB);
     }
 
     /// `shift_and_mask` with `mask_msb < mask_lsb` produces zero result
@@ -826,34 +807,42 @@ mod tests {
         assert_eq!(interp.read(0x28, false), 0xFF0);
     }
 
-    /// POP_FULL with BLEND on returns the blended value (INTERP0 only).
-    /// Covers the BLEND arm of the POP_FULL dispatcher (line ~102 true
-    /// branch). Note: POP_FULL has side effects — the pop_lane calls
-    /// mutate ACCUM0/ACCUM1 *before* `blend_result()` is read. So the
-    /// returned value is the blend computed on the post-pop accumulators,
-    /// not the pre-pop ones. We pick an initial state where the post-pop
-    /// blend is deterministically distinguishable from `r0 | r1`.
-    ///
-    /// Setup: BASE0=BASE1=0, ACCUM0=ACCUM1=0, CTRL_LANE1=BLEND. After
-    /// the two POP side effects, accum stays [0, 0]; blend_result =
-    /// BASE0 + ((BASE1 - BASE0) * alpha) = 0. The OR of r0 and r1 is
-    /// also 0 here, but the blend branch is the one taken — covered.
+    /// POP_FULL computes BASE2 + sm0 + sm1 and advances ACCUM0/ACCUM1 exactly once
+    /// (RP2350 §3.1.9 affine texture mapping pattern with ADD_RAW=1).
+    #[test]
+    fn pop_full_affine_texture_single_step_with_base2() {
+        let mut interp = Interp::new();
+        // 8-bit u: (u >> 12) & 0xff, ADD_RAW=1
+        interp.write(0x2C, 0x0004_1C0C, 0);
+        // v row: ((v >> 12) & 0xff) << 11 via shift=1, mask=11..18, ADD_RAW=1
+        interp.write(0x30, 0x0004_4961, 0);
+        interp.write(0x00, 3u32 << 12, 0); // u = 3.0
+        interp.write(0x04, 5u32 << 12, 0); // v = 5.0
+        interp.write(0x08, 1u32 << 12, 0); // du = +1.0
+        interp.write(0x0C, 2u32 << 12, 0); // dv = +2.0
+        interp.write(0x10, 0x1100_0040, 0); // BASE2 (unaligned base address)
+
+        // First POP_FULL: BASE2 + (5 << 11) + 3, then u=4.0, v=7.0 (single step!)
+        assert_eq!(interp.read(0x1C, false), 0x1100_0040 + (5 << 11) + 3);
+        assert_eq!(interp.accum[0], 4u32 << 12);
+        assert_eq!(interp.accum[1], 7u32 << 12);
+
+        // Second POP_FULL: BASE2 + (7 << 11) + 4, then u=5.0, v=9.0
+        assert_eq!(interp.read(0x1C, false), 0x1100_0040 + (7 << 11) + 4);
+        assert_eq!(interp.accum[0], 5u32 << 12);
+        assert_eq!(interp.accum[1], 9u32 << 12);
+    }
+
+    /// POP_FULL with INTERP0 BLEND active returns BASE2 + lane0_sm and pops once.
     #[test]
     fn pop_full_with_blend_takes_blend_branch() {
         let mut interp = Interp::new();
-        interp.write(0x30, CTRL_BLEND, 0);
-        // BLEND branch returns blend_result(); without side effects on
-        // accum we know blend = BASE0 + 0 = 0.
-        assert_eq!(interp.read(0x1C, false), 0);
-        // Verify the branch was taken: with BLEND off, r0 | r1 OR-folds
-        // both lane results — different state path. Toggle BLEND off and
-        // confirm a different code path is exercised when the lane
-        // computations would have been non-zero.
-        interp.write(0x30, 0, 0);
-        // With BLEND off and default CTRL, r0|r1 = 0|0 = 0 — same value
-        // here, but the branch decision was different. Coverage tools
-        // count the branch, not the value, so this is sufficient.
-        assert_eq!(interp.read(0x1C, false), 0);
+        interp.base[2] = 0x2000;
+        interp.accum[0] = 0x15;
+        interp.accum[1] = 0x80;
+        interp.write(0x2C, (7u32 << 10) | CTRL_BLEND, 0);
+        interp.write(0x30, 7u32 << 10, 0);
+        assert_eq!(interp.read(0x1C, false), 0x2015);
     }
 
     /// CROSS_INPUT on lane 0 (test4 covers lane 1 only). Lane 0's raw

@@ -19023,21 +19023,18 @@ mod stage7_interp_coverage {
 
     #[test]
     fn ctrl_lane1_blend_pop_full_returns_blend() {
-        // POP_FULL with BLEND hits the blend-result arm at line 102-104.
-        // Must use MASK=[0..=31] so the side-effect pop_lane ops preserve
-        // enough ACCUM state to get a deterministic POP output. The test
-        // only checks we reached the branch — BLEND returns blend_result
-        // regardless of the intermediate r0|r1 accumulator side-effects.
+        // INTERP0 BLEND (CTRL_LANE0 bit 21): LANE1 returns blended value,
+        // FULL returns BASE2 + lane0_sm (RP2350 §3.1.9).
         let mut interp = Interp::new();
         interp.base[0] = 0;
         interp.base[1] = 1000;
-        interp.accum[1] = 0x8000_0000;
-        // CTRL_LANE1: BLEND=1 (bit 21) + MASK=[0..=31].
-        interp.write(0x30, (1u32 << 21) | (31 << 10), 0);
-        interp.write(0x2C, 31u32 << 10, 0);
-        // PEEK_FULL (0x28) hits BLEND without side effects.
-        let v = interp.read(0x28, false);
-        assert_eq!(v, 500);
+        interp.base[2] = 0x100;
+        interp.accum[0] = 0x20;
+        interp.accum[1] = 128; // alpha = 128/256 = 0.5
+        interp.write(0x2C, (1u32 << 21) | (7 << 10), 0);
+        interp.write(0x30, 7u32 << 10, 0);
+        assert_eq!(interp.read(0x24, false), 500);
+        assert_eq!(interp.read(0x28, false), 0x120);
     }
 
     #[test]
@@ -19116,12 +19113,11 @@ mod stage7_interp_coverage {
         let passthrough = interp.read(0x20, false);
         assert_eq!(passthrough, 0xFF);
 
-        // Second test: force_msb=3 (overwrite branch).
-        // CTRL: MASK_LSB=0, MASK_MSB=31, FORCE_MSB=3 (bits 19:20 = 0b11)
+        // Second test: force_msb=3 ORs bits 29:28 (RP2350 §3.1.9).
         let ctrl = (31u32 << 10) | (3 << 19);
         interp.write(0x2C, ctrl, 0);
         let forced = interp.read(0x20, false);
-        assert_eq!(forced & 0xC000_0000, 0xC000_0000);
+        assert_eq!(forced & 0x3000_0000, 0x3000_0000);
     }
 
     #[test]
@@ -19138,18 +19134,15 @@ mod stage7_interp_coverage {
     #[test]
     fn cross_result_on_lane_swaps_source() {
         let mut interp = Interp::new();
-        // CTRL_LANE0 has CROSS_RESULT=1 → source = lane 1.
+        // CTRL_LANE0 has CROSS_RESULT=1: POP writes lane 1's result into ACCUM0.
         interp.accum[0] = 0;
         interp.accum[1] = 0xDEAD;
         interp.base[0] = 0;
         interp.base[1] = 0;
-        // CTRL_LANE0: CROSS_RESULT=1 (bit 17), MASK_MSB=31.
         interp.write(0x2C, (31u32 << 10) | (1 << 17), 0);
-        // CTRL_LANE1: passthrough.
         interp.write(0x30, 31u32 << 10, 0);
-        // PEEK_LANE0 now returns lane1's arithmetic.
-        let v = interp.read(0x20, false);
-        assert_eq!(v, 0xDEAD);
+        let _ = interp.read(0x14, false);
+        assert_eq!(interp.accum[0], 0xDEAD);
     }
 }
 
