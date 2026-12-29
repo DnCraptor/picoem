@@ -1451,11 +1451,6 @@ impl Bus {
         &self.xip_cache
     }
 
-    /// Mutable access to XIP cache state (e.g. flush or counter reset).
-    pub fn xip_cache_mut(&mut self) -> &mut XipCache {
-        &mut self.xip_cache
-    }
-
     /// Recompute `XipTimingConfig` wait states from the current QMI
     /// `M0_TIMING` (`0x00C`) and `M1_TIMING` (`0x020`) registers.
     pub fn sync_xip_timing_from_qmi(&mut self) {
@@ -1480,13 +1475,9 @@ impl Bus {
         if !self.xip_cache.timing.enabled || (pc >> 28) != 0x1 || Self::is_xip_sram(pc) {
             return 0;
         }
-        let decoded = xip::decode_xip_region(pc);
-        let (off, is_cs1, cached) = match decoded {
-            Some(xip::XipRegion::Cs0Cached(off)) => (off, false, true),
-            Some(xip::XipRegion::Cs1Cached(off)) => (off, true, true),
-            Some(xip::XipRegion::Cs0Uncached(off)) => (off, false, false),
-            Some(xip::XipRegion::Cs1Uncached(off)) => (off, true, false),
-            _ => return 0,
+        let Some((off, is_cs1, cached)) = xip::decode_xip_region(pc).and_then(|r| r.access())
+        else {
+            return 0;
         };
         let mut wait = self.xip_cache.access_read(off, is_cs1, cached);
         if is_wide && (off & 7) == 6 {
@@ -1497,13 +1488,18 @@ impl Bus {
         wait
     }
 
+    #[inline]
+    fn read_flash_width(&self, offset: u32, width: u32) -> u32 {
+        match width {
+            1 => self.memory.xip_read8(offset) as u32,
+            2 => self.memory.xip_read16(offset) as u32,
+            _ => self.memory.xip_read32(offset),
+        }
+    }
+
     fn xip_read_word(&mut self, addr: u32, width: u32, core: u8) -> Option<u32> {
-        let decoded = xip::decode_xip_region(addr);
-        match decoded {
-            Some(xip::XipRegion::Cs1Cached(off)) | Some(xip::XipRegion::Cs1Uncached(off))
-                if !self.psram.is_empty() =>
-            {
-                let cached = matches!(decoded, Some(xip::XipRegion::Cs1Cached(_)));
+        if let Some((off, is_cs1, cached)) = xip::decode_xip_region(addr).and_then(|r| r.access()) {
+            if is_cs1 && !self.psram.is_empty() {
                 let p = off as usize;
                 let w = width as usize;
                 if p + w > self.psram.len() {
@@ -1513,57 +1509,32 @@ impl Bus {
                 let wait = self.xip_cache.access_read(off, true, cached);
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
-                let val = match width {
-                    1 => self.psram[p] as u32,
-                    2 => u16::from_le_bytes([self.psram[p], self.psram[p + 1]]) as u32,
-                    _ => u32::from_le_bytes([
-                        self.psram[p],
-                        self.psram[p + 1],
-                        self.psram[p + 2],
-                        self.psram[p + 3],
-                    ]),
-                };
-                Some(val)
+                let mut buf = [0u8; 4];
+                buf[..w].copy_from_slice(&self.psram[p..p + w]);
+                return Some(u32::from_le_bytes(buf));
             }
-            Some(xip::XipRegion::Cs0Cached(off)) | Some(xip::XipRegion::Cs0Uncached(off)) => {
+            if !is_cs1 {
                 if !self.flash_loaded {
                     self.atomics.set_bus_fault(core as usize, addr);
                     return None;
                 }
-                let cached = matches!(decoded, Some(xip::XipRegion::Cs0Cached(_)));
                 let wait = self.xip_cache.access_read(off, false, cached);
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
-                let val = match width {
-                    1 => self.memory.xip_read8(off) as u32,
-                    2 => self.memory.xip_read16(off) as u32,
-                    _ => self.memory.xip_read32(off),
-                };
-                Some(val)
-            }
-            _ => {
-                if !self.flash_loaded {
-                    self.atomics.set_bus_fault(core as usize, addr);
-                    return None;
-                }
-                let off = addr & 0x0FFF_FFFF;
-                let val = match width {
-                    1 => self.memory.xip_read8(off) as u32,
-                    2 => self.memory.xip_read16(off) as u32,
-                    _ => self.memory.xip_read32(off),
-                };
-                Some(val)
+                return Some(self.read_flash_width(off, width));
             }
         }
+        if !self.flash_loaded {
+            self.atomics.set_bus_fault(core as usize, addr);
+            return None;
+        }
+        Some(self.read_flash_width(addr & 0x0FFF_FFFF, width))
     }
 
     fn xip_write_word(&mut self, addr: u32, val: u32, width: u32, core: u8) {
-        let decoded = xip::decode_xip_region(addr);
-        match decoded {
-            Some(xip::XipRegion::Cs1Cached(off)) | Some(xip::XipRegion::Cs1Uncached(off))
-                if !self.psram.is_empty() =>
-            {
-                let cached = matches!(decoded, Some(xip::XipRegion::Cs1Cached(_)));
+        match xip::decode_xip_region(addr) {
+            Some(r) if r.access().is_some_and(|(_, is_cs1, _)| is_cs1) && !self.psram.is_empty() => {
+                let (off, _, cached) = r.access().unwrap();
                 let p = off as usize;
                 let w = width as usize;
                 if p + w > self.psram.len() {

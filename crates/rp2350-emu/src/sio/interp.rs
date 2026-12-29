@@ -192,8 +192,8 @@ impl Interp {
     fn commit_pop(&mut self, is_interp1: bool) {
         let r0 = self.compute_lane_internal(0, is_interp1);
         let r1 = self.compute_lane_internal(1, is_interp1);
-        let (_, of0) = self.shift_and_mask(0, self.lane_raw_input(0), is_interp1);
-        let (_, of1) = self.shift_and_mask(1, self.lane_raw_input(1), is_interp1);
+        let (_, of0) = self.shift_and_mask(0, self.lane_raw_input(0));
+        let (_, of1) = self.shift_and_mask(1, self.lane_raw_input(1));
         if of0 {
             self.ctrl_lane[0] |= CTRL_OVERF0 | CTRL_OVERF;
         }
@@ -226,7 +226,7 @@ impl Interp {
     }
 
     /// Apply right-rotate SHIFT -> MASK -> SIGNED sign-extend (RP2350 §3.1.9).
-    fn shift_and_mask(&self, lane: usize, raw: u32, _is_interp1: bool) -> (u32, bool) {
+    fn shift_and_mask(&self, lane: usize, raw: u32) -> (u32, bool) {
         let ctrl = self.ctrl_lane[lane];
         let shift = (ctrl >> CTRL_SHIFT_SHIFT) & CTRL_SHIFT_MASK;
         let mask_lsb = (ctrl >> CTRL_MASK_LSB_SHIFT) & CTRL_MASK_LSB_MASK;
@@ -279,7 +279,7 @@ impl Interp {
     /// Internal 32-bit lane result before bus-only FORCE_MSB.
     fn compute_lane_internal(&self, lane: usize, is_interp1: bool) -> u32 {
         if self.is_blend(is_interp1) {
-            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1), false);
+            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1));
             let alpha = sm1 & 0xFF;
             if lane == 0 {
                 return alpha;
@@ -288,7 +288,7 @@ impl Interp {
         }
 
         let raw = self.lane_raw_input(lane);
-        let (sm, _) = self.shift_and_mask(lane, raw, is_interp1);
+        let (sm, _) = self.shift_and_mask(lane, raw);
 
         // CLAMP on INTERP1 lane 0: clamp shifted+masked ACCUM0 to [BASE0, BASE1].
         if is_interp1 && lane == 0 && (self.ctrl_lane[0] & CTRL_CLAMP) != 0 {
@@ -330,11 +330,11 @@ impl Interp {
     /// FULL result (PEEK_FULL / POP_FULL): BASE2 + sm0 + sm1, or BASE2 + sm0 in BLEND mode.
     /// ADD_RAW does not affect FULL (RP2350 §3.1.9).
     fn compute_full(&self, is_interp1: bool) -> u32 {
-        let (sm0, _) = self.shift_and_mask(0, self.lane_raw_input(0), is_interp1);
+        let (sm0, _) = self.shift_and_mask(0, self.lane_raw_input(0));
         if self.is_blend(is_interp1) {
             self.base[2].wrapping_add(sm0)
         } else {
-            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1), is_interp1);
+            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1));
             self.base[2].wrapping_add(sm0).wrapping_add(sm1)
         }
     }

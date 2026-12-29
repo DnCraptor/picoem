@@ -637,8 +637,7 @@ impl Emulator {
     /// ROM slots stay hot, so firmware that reloads flash then runs
     /// SRAM code doesn't pay a cold-cache repopulate tax on the next
     /// quantum.
-    pub fn load_flash(&mut self, data: &[u8]) {
-        self.bus.load_flash(data);
+    fn drain_region_invalidations(&mut self) {
         let regions = self.bus.pending_invalidation_regions;
         if let Cores::Arm(arm) = &mut self.cores {
             for core in arm.iter_mut() {
@@ -648,16 +647,15 @@ impl Emulator {
         self.bus.pending_invalidation_regions = 0;
     }
 
+    pub fn load_flash(&mut self, data: &[u8]) {
+        self.bus.load_flash(data);
+        self.drain_region_invalidations();
+    }
+
     /// Attach a QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
     pub fn attach_psram(&mut self, size_bytes: usize) {
         self.bus.attach_psram(size_bytes);
-        let regions = self.bus.pending_invalidation_regions;
-        if let Cores::Arm(arm) = &mut self.cores {
-            for core in arm.iter_mut() {
-                core.invalidate_decode_cache_regions(regions);
-            }
-        }
-        self.bus.pending_invalidation_regions = 0;
+        self.drain_region_invalidations();
     }
 
     /// Configure opt-in XIP/CS1 wait-state timing model.

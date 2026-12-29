@@ -20,6 +20,16 @@ const XIP_LINE_SHIFT: u32 = 3; // 8-byte cache lines
 const XIP_SET_MASK: usize = XIP_CACHE_SETS - 1;
 const INVALID_TAG: u32 = u32::MAX;
 
+// QMI SCK cycles per transfer (4 bits/SCK on QSPI/QPI, 8-byte cache line = 16 data nibbles).
+const XIP_BUS_OVERHEAD: u32 = 4;
+const LINE_DATA_CYCLES: u32 = 16;
+const FLASH_LINE_CYCLES: u32 = 28;
+const PSRAM_READ_LINE_CYCLES: u32 = 30;
+const PSRAM_WRITE_LINE_CYCLES: u32 = 24;
+const FLASH_UNCACHED_READ_CYCLES: u32 = 20;
+const PSRAM_UNCACHED_READ_CYCLES: u32 = 22;
+const PSRAM_UNCACHED_WRITE_CYCLES: u32 = 16;
+
 /// Configurable extra wait states (beyond the 1-cycle baseline) for RP2350 QMI
 /// CS0 (flash) and CS1 (PSRAM) transfers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,14 +89,18 @@ impl XipTimingConfig {
         };
         let (d0, rx0, desel0, pb0, cd0) = decode(m0_timing);
         let (d1, rx1, desel1, pb1, cd1) = decode(m1_timing);
-        // XIP + AHB synchronization overhead (~4 sys_clk cycles).
-        const XIP_OVERHEAD: u32 = 4;
-        // Cold 8-byte QSPI/QPI fills: cmd + addr + dummy + 16 data nibbles.
-        let cs0_cold = 28 * d0 + rx0 + desel0 + XIP_OVERHEAD;
-        let cs1_cold = 30 * d1 + rx1 + desel1 + XIP_OVERHEAD;
-        // Sequential continuation inside PAGEBREAK (when COOLDOWN > 0): 16 data nibbles only.
-        let cs0_seq = if cd0 { 16 * d0 + XIP_OVERHEAD } else { cs0_cold };
-        let cs1_seq = if cd1 { 16 * d1 + XIP_OVERHEAD } else { cs1_cold };
+        let cs0_cold = FLASH_LINE_CYCLES * d0 + rx0 + desel0 + XIP_BUS_OVERHEAD;
+        let cs1_cold = PSRAM_READ_LINE_CYCLES * d1 + rx1 + desel1 + XIP_BUS_OVERHEAD;
+        let cs0_seq = if cd0 {
+            LINE_DATA_CYCLES * d0 + XIP_BUS_OVERHEAD
+        } else {
+            cs0_cold
+        };
+        let cs1_seq = if cd1 {
+            LINE_DATA_CYCLES * d1 + XIP_BUS_OVERHEAD
+        } else {
+            cs1_cold
+        };
         Self {
             enabled: true,
             auto_qmi_timing: false,
@@ -94,10 +108,16 @@ impl XipTimingConfig {
             cs0_seq_read_miss_cycles: cs0_seq,
             cs1_read_miss_cycles: cs1_cold,
             cs1_seq_read_miss_cycles: cs1_seq,
-            cs1_writeback_cycles: 24 * d1 + desel1 + XIP_OVERHEAD,
-            cs0_uncached_read_cycles: 20 * d0 + rx0 + desel0 + XIP_OVERHEAD,
-            cs1_uncached_read_cycles: 22 * d1 + rx1 + desel1 + XIP_OVERHEAD,
-            cs1_uncached_write_cycles: 16 * d1 + desel1 + XIP_OVERHEAD,
+            cs1_writeback_cycles: PSRAM_WRITE_LINE_CYCLES * d1 + desel1 + XIP_BUS_OVERHEAD,
+            cs0_uncached_read_cycles: FLASH_UNCACHED_READ_CYCLES * d0
+                + rx0
+                + desel0
+                + XIP_BUS_OVERHEAD,
+            cs1_uncached_read_cycles: PSRAM_UNCACHED_READ_CYCLES * d1
+                + rx1
+                + desel1
+                + XIP_BUS_OVERHEAD,
+            cs1_uncached_write_cycles: PSRAM_UNCACHED_WRITE_CYCLES * d1 + desel1 + XIP_BUS_OVERHEAD,
             cs0_pagebreak_bytes: pb0,
             cs1_pagebreak_bytes: pb1,
         }
@@ -105,32 +125,25 @@ impl XipTimingConfig {
 
     /// Derive baseline wait states directly from CPU (`sys_clk_hz`) and target
     /// external QSPI flash (`flash_hz`) and QPI PSRAM (`psram_hz`) clock rates.
-    ///
-    /// Models overclocking accurately: raising `sys_clk_hz` while keeping flash
-    /// and PSRAM clocks bounded increases `CLKDIV` and the per-miss CPU cycle
-    /// penalty proportionally (e.g. 504 MHz / 84 MHz PSRAM -> `clkdiv = 6`).
     pub fn from_clocks(sys_clk_hz: u32, flash_hz: u32, psram_hz: u32) -> Self {
         let sys = sys_clk_hz.max(1);
         let d0 = sys.div_ceil(flash_hz.max(1)).clamp(1, 256);
         let d1 = sys.div_ceil(psram_hz.max(1)).clamp(1, 256);
-        // 18 ns minimum CSn deselect time (APS6404L / standard QPI PSRAM),
-        // minus half a QMI clock period as in RP2350 QMI timing calculation.
-        let min_desel_18ns = ((18u64 * sys as u64).div_ceil(1_000_000_000) as u32)
-            .saturating_sub(d1.div_ceil(2))
-            .clamp(1, 32)
-            - 1;
-        // ~6 ns round-trip RXDELAY scaled in half-cycles of sys_clk (clamped to 0..=7).
-        let rxdelay = (((12u64 * sys as u64) / 1_000_000_000) as u32).min(7);
-        let pack = |div: u32, rx: u32, min_desel: u32, pagebreak_code: u32| -> u32 {
-            (div & 0xFF)
-                | ((rx & 0x7) << 8)
-                | ((min_desel & 0x1F) << 12)
-                | ((pagebreak_code & 0x3) << 28)
-                | (1u32 << 30) // COOLDOWN = 1
+        let desel_18ns = |div: u32| -> u32 {
+            ((18u64 * sys as u64).div_ceil(1_000_000_000) as u32)
+                .saturating_sub(div.div_ceil(2))
+                .clamp(1, 32)
+                - 1
         };
-        let m0 = pack(d0, rxdelay, min_desel_18ns, 0);
-        let m1 = pack(d1, rxdelay, min_desel_18ns, 2); // 1024-byte PSRAM page break
-        Self::from_qmi_timing(m0, m1)
+        let rxdelay = (((12u64 * sys as u64) / 1_000_000_000) as u32).min(7);
+        let pack = |div: u32, pagebreak_code: u32| -> u32 {
+            (div & 0xFF)
+                | ((rxdelay & 0x7) << 8)
+                | ((desel_18ns(div) & 0x1F) << 12)
+                | ((pagebreak_code & 0x3) << 28)
+                | (1u32 << 30)
+        };
+        Self::from_qmi_timing(pack(d0, 0), pack(d1, 2))
     }
 }
 
@@ -138,14 +151,12 @@ impl XipTimingConfig {
 struct CacheWay {
     tag: u32,
     dirty: bool,
-    is_cs1: bool,
 }
 
 impl CacheWay {
     const EMPTY: Self = Self {
         tag: INVALID_TAG,
         dirty: false,
-        is_cs1: false,
     };
 }
 
@@ -162,6 +173,20 @@ pub enum XipRegion {
     Cs1Uncached(u32),
     /// `0x1800_0000..0x1BFF_FFFF` — Cache maintenance aperture.
     Maintenance(u32),
+}
+
+impl XipRegion {
+    /// Return `(offset, is_cs1, cached)` for data/instruction XIP accesses.
+    #[inline]
+    pub fn access(self) -> Option<(u32, bool, bool)> {
+        match self {
+            Self::Cs0Cached(off) => Some((off, false, true)),
+            Self::Cs1Cached(off) => Some((off, true, true)),
+            Self::Cs0Uncached(off) => Some((off, false, false)),
+            Self::Cs1Uncached(off) => Some((off, true, false)),
+            Self::Maintenance(_) => None,
+        }
+    }
 }
 
 /// Classify a non-XIP-SRAM address in region `0x1`.
@@ -181,8 +206,8 @@ pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
 
 /// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
 pub struct XipCache {
-    ways: Box<[[CacheWay; 2]; XIP_CACHE_SETS]>,
-    next_way: Box<[u8; XIP_CACHE_SETS]>,
+    ways: Box<[[CacheWay; 2]]>,
+    next_way: Box<[u8]>,
     /// `XIP_CTRL.CTRL` register (bits 0..1 enable caching, bit 11 enables CS1 writes).
     ctrl: u32,
     ctr_hit: u32,
@@ -196,14 +221,8 @@ pub struct XipCache {
 impl XipCache {
     pub fn new() -> Self {
         Self {
-            ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-            next_way: vec![0u8; XIP_CACHE_SETS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
+            ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS].into_boxed_slice(),
+            next_way: vec![0u8; XIP_CACHE_SETS].into_boxed_slice(),
             // Default post-bootrom: EN_SECURE | EN_NONSECURE | WRITABLE_M1.
             ctrl: (1 << 0) | (1 << 1) | (1 << 11),
             ctr_hit: 0,
@@ -291,7 +310,7 @@ impl XipCache {
             }
         }
         let victim = self.next_way[set_idx] as usize;
-        let dirty_evict = set[victim].tag != INVALID_TAG && set[victim].dirty && set[victim].is_cs1;
+        let dirty_evict = set[victim].tag != INVALID_TAG && set[victim].dirty;
         let line_base = offset & !7;
         let pagebreak = if is_cs1 {
             self.timing.cs1_pagebreak_bytes
@@ -326,10 +345,28 @@ impl XipCache {
         set[victim] = CacheWay {
             tag,
             dirty: is_write,
-            is_cs1,
         };
         self.next_way[set_idx] = (1 - victim) as u8;
         self.last_read_line = Some((is_cs1, line_base));
+        wait
+    }
+
+    fn clean_or_invalidate_way(&mut self, set_idx: usize, way: usize, clean: bool) -> u32 {
+        let entry = &mut self.ways[set_idx][way];
+        if entry.tag == INVALID_TAG {
+            return 0;
+        }
+        let mut wait = 0;
+        if clean && entry.dirty && self.timing.enabled {
+            wait = self.timing.cs1_writeback_cycles;
+            self.dirty_evictions += 1;
+            self.last_read_line = None;
+        }
+        if clean {
+            entry.dirty = false;
+        } else {
+            *entry = CacheWay::EMPTY;
+        }
         wait
     }
 
@@ -338,45 +375,26 @@ impl XipCache {
     pub fn maintenance_write(&mut self, maint_offset: u32) -> u32 {
         let op = maint_offset & 0x7;
         let set_idx = ((maint_offset >> XIP_LINE_SHIFT) as usize) & XIP_SET_MASK;
-        let is_cs1 = ((maint_offset >> 24) & 1) != 0;
-        let tag = Self::make_tag(maint_offset & 0x00FF_FFFF, is_cs1);
-        let mut wait = 0u32;
         match op {
             // 0 = invalidate by set/way, 1 = clean by set/way
             0 | 1 => {
                 let way = ((maint_offset >> 13) & 1) as usize;
-                let entry = &mut self.ways[set_idx][way];
-                if entry.tag != INVALID_TAG {
-                    if op == 1 && entry.dirty && entry.is_cs1 && self.timing.enabled {
-                        wait += self.timing.cs1_writeback_cycles;
-                        self.dirty_evictions += 1;
-                    }
-                    if op == 0 {
-                        *entry = CacheWay::EMPTY;
-                    } else {
-                        entry.dirty = false;
-                    }
-                }
+                self.clean_or_invalidate_way(set_idx, way, op == 1)
             }
-            // 2 = invalidate by address, 3 = clean by address, 7 = pin
+            // 2 = invalidate by address, 3 = clean by address
             2 | 3 => {
-                for entry in &mut self.ways[set_idx] {
-                    if entry.tag == tag {
-                        if op == 3 && entry.dirty && entry.is_cs1 && self.timing.enabled {
-                            wait += self.timing.cs1_writeback_cycles;
-                            self.dirty_evictions += 1;
-                        }
-                        if op == 2 {
-                            *entry = CacheWay::EMPTY;
-                        } else {
-                            entry.dirty = false;
-                        }
+                let is_cs1 = ((maint_offset >> 24) & 1) != 0;
+                let tag = Self::make_tag(maint_offset & 0x00FF_FFFF, is_cs1);
+                let mut wait = 0;
+                for way in 0..2 {
+                    if self.ways[set_idx][way].tag == tag {
+                        wait += self.clean_or_invalidate_way(set_idx, way, op == 3);
                     }
                 }
+                wait
             }
-            _ => {}
+            _ => 0,
         }
-        wait
     }
 
     /// Read `XIP_CTRL` register at `offset` (relative to `0x400C_8000`).
