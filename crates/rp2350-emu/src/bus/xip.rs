@@ -20,13 +20,14 @@ const XIP_LINE_SHIFT: u32 = 3; // 8-byte cache lines
 const XIP_SET_MASK: usize = XIP_CACHE_SETS - 1;
 const INVALID_TAG: u32 = u32::MAX;
 
-// QMI SCK cycles per transfer (4 bits/SCK on QSPI/QPI, 8-byte cache line = 16 data nibbles).
-const XIP_BUS_OVERHEAD: u32 = 4;
+// Calibrated against RP2350 A2 at 504 MHz (flash CLKDIV=11 with 0xEB QSPI
+// m0_rfmt=0x000492A8, and QPI PSRAM CLKDIV=4 and 6 with 0xEB/0x38, 6 dummy cycles).
+const XIP_BUS_OVERHEAD: u32 = 3;
 const LINE_DATA_CYCLES: u32 = 16;
-const FLASH_LINE_CYCLES: u32 = 28;
+const FLASH_LINE_CYCLES: u32 = 36;
 const PSRAM_READ_LINE_CYCLES: u32 = 30;
 const PSRAM_WRITE_LINE_CYCLES: u32 = 24;
-const FLASH_UNCACHED_READ_CYCLES: u32 = 20;
+const FLASH_UNCACHED_READ_CYCLES: u32 = 28;
 const PSRAM_UNCACHED_READ_CYCLES: u32 = 22;
 const PSRAM_UNCACHED_WRITE_CYCLES: u32 = 16;
 
@@ -68,8 +69,9 @@ impl XipTimingConfig {
     /// `CLKDIV` [7:0], `RXDELAY` [10:8], `MIN_DESELECT` [16:12],
     /// `PAGEBREAK` [29:28], and `COOLDOWN` [31:30].
     ///
-    /// Calibrate the returned fields against physical board benchmarks for exact
-    /// cycle accuracy at a given board voltage and overclock.
+    /// Wait states match RP2350 A2 silicon DWT measurements for standard QSPI
+    /// flash (`0xEB`, 1-bit prefix, 4 dummy cycles) and QPI PSRAM (`0xEB`/`0x38`,
+    /// 6 dummy cycles).
     pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
         let decode = |reg: u32| -> (u32, u32, u32, u32, bool) {
             let clkdiv = match reg & 0xFF {
@@ -117,7 +119,7 @@ impl XipTimingConfig {
                 + rx1
                 + desel1
                 + XIP_BUS_OVERHEAD,
-            cs1_uncached_write_cycles: PSRAM_UNCACHED_WRITE_CYCLES * d1 + desel1 + XIP_BUS_OVERHEAD,
+            cs1_uncached_write_cycles: PSRAM_UNCACHED_WRITE_CYCLES * d1 + desel1,
             cs0_pagebreak_bytes: pb0,
             cs1_pagebreak_bytes: pb1,
         }
@@ -640,5 +642,26 @@ mod tests {
         assert_eq!(cache.access_read(0x03F0, true, true), oc_84.cs1_read_miss_cycles);
         assert_eq!(cache.access_read(0x03F8, true, true), oc_84.cs1_seq_read_miss_cycles);
         assert_eq!(cache.access_read(0x0400, true, true), oc_84.cs1_read_miss_cycles);
+    }
+
+    #[test]
+    fn qmi_timing_matches_rp2350_silicon_calibration() {
+        // Captured on RP2350 A2 at 504 MHz: flash CLKDIV=11, PSRAM CLKDIV=4 and CLKDIV=6.
+        let div4 = XipTimingConfig::from_qmi_timing(0x6381_970B, 0x607E_8604);
+        assert_eq!(div4.cs0_read_miss_cycles, 429);
+        assert_eq!(div4.cs0_seq_read_miss_cycles, 179);
+        assert_eq!(div4.cs0_uncached_read_cycles, 341);
+        assert_eq!(div4.cs1_read_miss_cycles, 135);
+        assert_eq!(div4.cs1_seq_read_miss_cycles, 67);
+        assert_eq!(div4.cs1_writeback_cycles, 108);
+        assert_eq!(div4.cs1_uncached_read_cycles, 103);
+        assert_eq!(div4.cs1_uncached_write_cycles, 73);
+
+        let div6 = XipTimingConfig::from_qmi_timing(0x6381_970B, 0x607E_8606);
+        assert_eq!(div6.cs1_read_miss_cycles, 195);
+        assert_eq!(div6.cs1_seq_read_miss_cycles, 99);
+        assert_eq!(div6.cs1_writeback_cycles, 156);
+        assert_eq!(div6.cs1_uncached_read_cycles, 147);
+        assert_eq!(div6.cs1_uncached_write_cycles, 105);
     }
 }
