@@ -5,12 +5,17 @@
 mod card;
 mod image;
 mod keys;
+mod outside;
+mod png;
+mod script;
 
 use std::io::Write;
 use std::process::ExitCode;
 
 use keys::Keys;
+use outside::Outside;
 use rp2350_emu::{Config, Emulator, EmulatorBuilder};
+use script::Script;
 
 const MB: usize = 1 << 20;
 
@@ -105,17 +110,32 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
 }
 
 fn run(keys: &Keys) -> Result<bool, String> {
+    let mut script = match &keys.script {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            Some(Script::parse(path, &text, keys)?)
+        }
+        None => None,
+    };
     let mut emu = board(keys)?;
+    let mut outside = Outside::new(keys, &mut emu);
     let mut out = std::io::stdout();
     let mut said: Vec<u8> = Vec::new();
-    let mut input = keys.input.iter().copied().peekable();
+    let mut input = keys.input.clone();
     let started = std::time::Instant::now();
     let mut us = 0.0;
     let mut found = keys.until.is_none();
+    let mut good = true;
     while us < keys.ms as f64 * 1000.0 {
-        let hz = emu.sys_clk_hz() as f64;
-        emu.run(SLICE).map_err(|e| format!("{e:?}"))?;
-        us += SLICE as f64 / hz * 1e6;
+        let us_per_cycle = 1e6 / emu.sys_clk_hz() as f64;
+        let begun = emu.cycles();
+        while emu.cycles() - begun < SLICE {
+            emu.step().map_err(|e| format!("{e:?}"))?;
+            let now = us + (emu.cycles() - begun) as f64 * us_per_cycle;
+            outside.step(&mut emu, (now * 1000.0) as u64);
+        }
+        us += (emu.cycles() - begun) as f64 * us_per_cycle;
+        outside.collect(&mut emu);
         let heard = emu.uart_take_heard(0);
         out.write_all(&heard)
             .and_then(|_| out.flush())
@@ -127,12 +147,22 @@ fn run(keys: &Keys) -> Result<bool, String> {
             found = true;
             break;
         }
-        while let Some(&b) = input.peek() {
-            if !emu.uart_receive(0, b) {
+        if let Some(script) = &mut script {
+            let now = (us * 1000.0) as u64;
+            if let Err(e) = script.go(now, &mut emu, &mut outside, &said, &mut input) {
+                eprintln!("\nrp2350-run: {e}");
+                good = false;
                 break;
             }
-            input.next();
+            if script.line().is_none() && keys.until.is_none() {
+                break;
+            }
         }
+        let taken = input
+            .iter()
+            .take_while(|&&b| emu.uart_receive(0, b))
+            .count();
+        input.drain(..taken);
         if emu.core(0).is_halted() && emu.core(1).is_halted() {
             eprintln!("\nrp2350-run: both cores are halted");
             break;
@@ -155,6 +185,18 @@ fn run(keys: &Keys) -> Result<bool, String> {
             ""
         },
     );
+    if good && let Some(line) = script.as_ref().and_then(Script::line) {
+        eprintln!("rp2350-run: the script got to its line {line}");
+        good = false;
+    }
+    let saved = [
+        keys.picture.as_ref().map(|p| outside.save_picture(p)),
+        keys.record.as_ref().map(|p| outside.save_sound(p)),
+    ];
+    for e in saved.into_iter().flatten().filter_map(Result::err) {
+        eprintln!("rp2350-run: {e}");
+        good = false;
+    }
     if let Some(path) = &keys.flash_file {
         std::fs::write(path, emu.flash()).map_err(|e| format!("{path}: {e}"))?;
     }
@@ -165,5 +207,5 @@ fn run(keys: &Keys) -> Result<bool, String> {
             .collect();
         std::fs::write(path, sram).map_err(|e| format!("{path}: {e}"))?;
     }
-    Ok(found)
+    Ok(found && good)
 }

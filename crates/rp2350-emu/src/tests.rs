@@ -14233,6 +14233,67 @@ mod stage2_bus_coverage {
         assert_ne!(bits & (1u64 << DREQ_I2C1_TX), 0);
     }
 
+    // ----- Pins that nothing drives: pull-ups, wires -----
+
+    #[test]
+    fn a_pin_that_nothing_drives_has_the_level_of_its_pull_or_wire() {
+        use crate::peripherals::pads_bank0::PADS_BANK0_BASE;
+        let mut emu = crate::Emulator::new(crate::Config::default());
+        emu.bus.write32(RESETS_CLR, u32::MAX, 0);
+        let pad = |pin: u32| PADS_BANK0_BASE + 4 + pin * 4;
+        let pin = |emu: &mut crate::Emulator, n: u32| {
+            emu.update_gpio();
+            let base = if n < 32 { 0xD000_0004 } else { 0xD000_0008 };
+            emu.bus.read32(base, 0) >> (n % 32) & 1
+        };
+        for n in [5, 40] {
+            assert_eq!(pin(&mut emu, n), 0, "GPIO {n} is pulled down after a reset");
+            emu.bus.write32(pad(n), 0x5A, 0); // IE, PUE
+            assert_eq!(pin(&mut emu, n), 1, "pull-up of GPIO {n}");
+            emu.gpio_wire(1 << n, 0);
+            assert_eq!(pin(&mut emu, n), 0, "a wire is stronger");
+            emu.gpio_wire(1 << n, 1 << n);
+            emu.bus.write32(pad(n), 0x56, 0); // IE, PDE
+            assert_eq!(pin(&mut emu, n), 1, "a wire is stronger");
+            emu.gpio_wire(0, 0);
+            assert_eq!(pin(&mut emu, n), 0, "pull-down of GPIO {n}");
+        }
+        // An output is stronger than all
+        emu.bus.write32(pad(5), 0x5A, 0);
+        emu.gpio_wire(1 << 5, 1 << 5);
+        emu.bus.write32(0xD000_0038, 1 << 5, 0); // GPIO_OE_SET
+        assert_eq!(pin(&mut emu, 5), 0);
+        emu.bus.write32(0xD000_0018, 1 << 5, 0); // GPIO_OUT_SET
+        emu.gpio_wire(1 << 5, 0);
+        assert_eq!(pin(&mut emu, 5), 1);
+    }
+
+    // ----- HSTX: narrow stores, the block's reset -----
+
+    #[test]
+    fn hstx_fifo_takes_narrow_stores_repeated() {
+        use crate::bus::RESET_HSTX;
+        use crate::peripherals::hstx::{HSTX_CTRL_BASE, HSTX_FIFO_BASE};
+        let mut bus = Bus::new();
+        bus.write32(RESETS_CLR, 1 << RESET_HSTX, 0);
+        bus.hstx.listen();
+        bus.write32(HSTX_CTRL_BASE, 1, 0);
+        bus.write16(HSTX_FIFO_BASE + 4, 0x1234, 0);
+        bus.write8(HSTX_FIFO_BASE + 4, 0x56, 0);
+        bus.write32(HSTX_FIFO_BASE + 4, 0x789A_BCDE, 0);
+        assert_eq!(bus.read32(HSTX_FIFO_BASE, 0), 3);
+        bus.hstx.tick(1000, 1, 1);
+        let sent = bus.hstx.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].words, [0x1234_1234, 0x5656_5656, 0x789A_BCDE]);
+        // The reset empties the FIFO and puts the registers back
+        bus.write32(HSTX_FIFO_BASE + 4, 1, 0);
+        bus.write32(RESETS_SET, 1 << RESET_HSTX, 0);
+        bus.write32(RESETS_CLR, 1 << RESET_HSTX, 0);
+        assert_eq!(bus.read32(HSTX_FIFO_BASE, 0), 1 << 9);
+        assert_eq!(bus.read32(HSTX_CTRL_BASE, 0), 0x1005_0600);
+    }
+
     // ----- SIO fifo event flag pending (write32 SIO arm) -----
 
     #[test]
@@ -19765,31 +19826,28 @@ mod stage7_exceptions_coverage {
     #[test]
     fn it_state_encode_decode_roundtrip() {
         // Exercise the public static decoder directly.
-        let encoded = ((0xABu32 & 0xC0) << 19) | ((0xABu32 & 0x3F) << 10);
-        let decoded = CortexM33::decode_it_from_xpsr(encoded);
-        assert_eq!(decoded, 0xAB);
+        assert_eq!(CortexM33::decode_it_from_xpsr(0x0600_A800), 0xAB);
+        // The rest of the xPSR is not of its concern
+        assert_eq!(CortexM33::decode_it_from_xpsr(!0x0600_FC00), 0);
     }
 
     /// Direct test of `encode_it_to_xpsr` across IT state values that
-    /// independently exercise the two output bit groups: bits[26:25]
-    /// (from `it & 0xC0`) and bits[15:10] (from `it & 0x3F`). Catches
-    /// the `| → ^/&`, `<< → >>`, and `& → |/^` mutations on the two
-    /// shift-and-or expressions in the encoder.
+    /// independently exercise the two output bit groups: bits[15:10]
+    /// (IT[7:2]) and bits[26:25] (IT[1:0]). The expected words are the
+    /// architecture's layout written out, not the encoder's formula.
     #[test]
     fn it_state_encode_to_xpsr_bit_groups() {
         let mut cpu = CortexM33::for_test(0);
-        // Each test case exercises a different bit pattern across both
-        // groups. The expected encoding mirrors the source formula:
-        //   ((it & 0xC0) << 19) | ((it & 0x3F) << 10)
-        let cases: [(u8, u32); 8] = [
+        let cases: [(u8, u32); 9] = [
             (0x00, 0x0000_0000),
-            (0xFF, ((0xFFu32 & 0xC0) << 19) | ((0xFFu32 & 0x3F) << 10)),
-            (0xC0, (0xC0u32 & 0xC0) << 19), // top bits only
-            (0x3F, (0x3Fu32 & 0x3F) << 10), // bottom bits only
-            (0x80, (0x80u32 & 0xC0) << 19), // bit 7 only
-            (0x40, (0x40u32 & 0xC0) << 19), // bit 6 only
-            (0x01, (0x01u32 & 0x3F) << 10), // bit 0 only
-            (0xAB, ((0xABu32 & 0xC0) << 19) | ((0xABu32 & 0x3F) << 10)),
+            (0xFF, 0x0600_FC00),
+            (0xFC, 0x0000_FC00), // bits 15:10 only
+            (0x03, 0x0600_0000), // bits 26:25 only
+            (0x80, 0x0000_8000),
+            (0x04, 0x0000_0400),
+            (0x02, 0x0400_0000),
+            (0x01, 0x0200_0000),
+            (0xAB, 0x0600_A800),
         ];
         for (it, expected) in cases {
             cpu.it_state = it;

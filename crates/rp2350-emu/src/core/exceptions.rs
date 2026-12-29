@@ -33,14 +33,16 @@ impl CortexM33 {
     }
 
     // --- IT state encode/decode for exception stacking ---
+    // EPSR.IT (Armv8-M ARM, D1.2 EPSR): IT[7:2] in bits 15:10, IT[1:0] in 26:25.
+    // Fault handlers that step over an instruction read and write them.
 
     pub(crate) fn encode_it_to_xpsr(&self) -> u32 {
         let it = self.it_state as u32;
-        ((it & 0xC0) << 19) | ((it & 0x3F) << 10) // bits [26:25] | [15:10]
+        ((it & 0x03) << 25) | ((it & 0xFC) << 8)
     }
 
     pub(crate) fn decode_it_from_xpsr(xpsr: u32) -> u8 {
-        (((xpsr >> 19) & 0xC0) | ((xpsr >> 10) & 0x3F)) as u8
+        (((xpsr >> 25) & 0x03) | ((xpsr >> 8) & 0xFC)) as u8
     }
 
     // --- Return address selection ---

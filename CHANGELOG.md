@@ -37,8 +37,19 @@ public release simply ships those current versions.
     QPI PSRAM `CLKDIV=4` at 126 MHz and `CLKDIV=6` at 84 MHz).
 
 - **`rp2350-run`**, a new crate: a firmware image from the boot ROM on, its
-  UART on the console. Flash, PSRAM and an SD card are off unless switched
-  on by keys (`FLASH=4 PSRAM=8 SD=card`).
+  UART on the console. Flash, PSRAM, an SD card, a monitor, a listener, a
+  PS/2 keyboard, a PS/2 mouse and an NES pad are off unless switched on by
+  keys (`FLASH=4 PSRAM=8 SD=card SCREEN=HDMI SOUND=I2S KEYBOARD=1 MOUSE=1
+  PAD=1`). A script types, moves the mouse and takes pictures; the sound goes
+  to a WAV.
+- **`rp2350-emu` HSTX**: its registers, the FIFO, the command expander with
+  TMDS, the pins' crossbar. A host hears the words with the wiring they are
+  sent with (`hstx_listen`, `hstx_take_sent`). Not there: the coupled mode.
+- **`rp2350-emu` pins**: the pads' pull-ups, and `gpio_wire` for what is
+  wired to a pin on the board. `pwm_listen`, `pwm_take_heard`, `pwm_period`
+  for a host that listens to a PWM slice.
+- **`picoem-devices`**: a DVI, HDMI and VGA monitor that makes pictures, a
+  PS/2 keyboard, a PS/2 mouse with a wheel, an NES pad.
 - **`rp2350-emu` MPU**: the regions count for fetches, reads, writes,
   stacking and the lazy flush of the FPU. A stopped instruction leaves the
   registers and the IT state as they were.
@@ -72,6 +83,12 @@ public release simply ships those current versions.
   that sleeps goes on.
 - **`rp2350-emu` SysTick**: one that reached 0 at the end of a quantum was
   lost.
+- **`rp2350-emu` xPSR**: the IT state on the stack had its bits in the wrong
+  places: IT[7:2] are bits 15:10, IT[1:0] are bits 26:25. A handler that
+  steps over an instruction in an IT block came back to another condition.
+- **`rp2350-emu` DMA**: a channel that is started by the end of another one
+  used the same request for its first word, in the same clock, so that a FIFO
+  of one free place got two words.
 - **`rp2350-emu` exceptions**: a return from a nested interrupt faulted while
   the thread's FPU state was still to be saved. `INVPC` is bit 18 of the
   CFSR. `LDM.W` and `LDR.W` with an `EXC_RETURN` write their base back first.

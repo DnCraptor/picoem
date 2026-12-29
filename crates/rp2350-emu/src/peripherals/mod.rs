@@ -25,6 +25,7 @@
 pub mod adc;
 pub mod bootram;
 pub mod coresight_trace;
+pub mod hstx;
 pub mod i2c;
 pub mod inert;
 pub mod io_bank0;

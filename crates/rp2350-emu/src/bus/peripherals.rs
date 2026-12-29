@@ -122,6 +122,9 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            if self.is_held_in_reset_bit(super::RESET_HSTX) {
+                self.hstx.reset();
+            }
         }
     }
 

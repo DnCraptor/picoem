@@ -229,6 +229,34 @@ mod tests {
         assert_eq!(CortexM33::decode_it_from_xpsr(xpsr), it);
     }
 
+    /// What a handler does that carries out the stopped load itself: the
+    /// return address and the IT state go on by one instruction.
+    #[test]
+    fn a_handler_can_step_over_an_instruction_of_an_it_block() {
+        let (mut cpu, mut bus) = protected();
+        // ITTT LS; LDRLS r1, [r0]; MOVLS r2, #5; MOVLS r3, #6; MOVS r4, #7
+        put(&mut bus, &[0xBF9E, 0x6801, 0x2205, 0x2306, 0x2407]);
+        bus.write16(RAM + 0x840, 0x4770, 0); // the handler: BX lr
+        cpu.regs.xpsr &= 0x0FFF_FFFF; // C clear: LS holds
+        cpu.regs.r[0] = 0x0001_0000;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.pc(), RAM + 0x840);
+        let frame = cpu.regs.msp;
+        let xpsr = bus.read32(frame + 28, 0);
+        assert_eq!(xpsr & 0x0600_FC00, 0x0400_9C00, "IT[7:2], IT[1:0] of 0x9E");
+        let it = (xpsr >> 8 & 0xFC) | (xpsr >> 25 & 3);
+        let it = (it & 0xE0) | (it << 1 & 0x1F);
+        let xpsr = (xpsr & !0x0600_FC00) | (it & 0xFC) << 8 | (it & 3) << 25;
+        bus.write32(frame + 28, xpsr, 0);
+        bus.write32(frame + 24, RAM + 4, 0);
+        for _ in 0..4 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.regs.r[2..5], [5, 6, 7]);
+        assert_eq!(cpu.it_state, 0);
+    }
+
     #[test]
     fn stores_to_a_read_only_region_are_stopped() {
         let (mut cpu, mut bus) = protected();

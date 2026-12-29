@@ -2254,6 +2254,8 @@ dependencies = [
 name = "rp2350-run"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "picoem-devices",
  "rp2350-emu",
  "tracing",
  "tracing-subscriber",

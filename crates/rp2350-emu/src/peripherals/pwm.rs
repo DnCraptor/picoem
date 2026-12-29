@@ -154,6 +154,8 @@ pub struct PwmRegs {
     nvic_irq_wrap1: u32,
     /// Wraps of each slice that the DMA has not seen yet: its DREQs 32..=43.
     wraps: [u8; PWM_SLICE_COUNT],
+    /// The levels of each period, for a host that listens.
+    heard: [Option<Vec<[u16; 2]>>; PWM_SLICE_COUNT],
 }
 
 impl PwmRegs {
@@ -166,7 +168,29 @@ impl PwmRegs {
             nvic_irq_wrap0,
             nvic_irq_wrap1,
             wraps: [0; PWM_SLICE_COUNT],
+            heard: [const { None }; PWM_SLICE_COUNT],
         }
+    }
+
+    /// From now on the levels of `slice` are kept for [`Self::take_heard`].
+    pub(crate) fn listen(&mut self, slice: usize) {
+        self.heard[slice].get_or_insert_default();
+    }
+
+    /// CC's two halves in each period of `slice` that has begun since the last
+    /// call.
+    pub(crate) fn take_heard(&mut self, slice: usize) -> Vec<[u16; 2]> {
+        self.heard[slice]
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// The counts of a period of `slice`, and how many periods a second has.
+    pub(crate) fn period(&self, slice: usize, sys_hz: u32) -> (u32, f64) {
+        let PwmSlice { top, div, .. } = self.slices[slice];
+        let counts = top as u32 + 1;
+        (counts, sys_hz as f64 * 16.0 / (div.max(1) * counts) as f64)
     }
 
     /// How often each slice has wrapped since the last call.
@@ -181,7 +205,11 @@ impl PwmRegs {
 
     pub fn reset(&mut self) {
         let (i0, i1) = (self.nvic_irq_wrap0, self.nvic_irq_wrap1);
-        *self = Self::new(i0, i1);
+        let heard = std::mem::take(&mut self.heard);
+        *self = Self {
+            heard,
+            ..Self::new(i0, i1)
+        };
     }
 
     pub fn is_idle(&self) -> bool {
@@ -367,6 +395,12 @@ impl PwmRegs {
             if wraps != 0 {
                 self.wraps[slice_idx] = self.wraps[slice_idx].saturating_add(wraps.min(255) as u8);
                 self.latch_wrap(slice_idx);
+                // CC is latched when the counter wraps
+                if let Some(heard) = &mut self.heard[slice_idx] {
+                    let cc = self.slices[slice_idx].cc;
+                    let level = [cc as u16, (cc >> 16) as u16];
+                    heard.extend(std::iter::repeat_n(level, wraps as usize));
+                }
             }
         }
         self.route_irq(irqs);
@@ -393,6 +427,33 @@ mod tests {
 
     fn new_pwm() -> PwmRegs {
         PwmRegs::new(IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1)
+    }
+
+    #[test]
+    fn a_listener_hears_the_level_of_every_period() {
+        let mut pwm = new_pwm();
+        let mut nvic = 0;
+        pwm.listen(5);
+        let slice = 5 * 0x14;
+        pwm.write32(slice + 0x10, 99, 0, &mut nvic); // TOP
+        pwm.write32(slice + 0x04, 2 << 4, 0, &mut nvic); // DIV
+        pwm.write32(slice + 0x0C, 30 << 16 | 20, 0, &mut nvic); // CC
+        assert_eq!(pwm.period(5, 20_000_000), (100, 100_000.0));
+        pwm.write32(slice, 1, 0, &mut nvic); // CSR: EN
+        pwm.tick(200 * 3, &default_tree(), &mut nvic);
+        pwm.write32(slice + 0x0C, 31 << 16 | 21, 0, &mut nvic);
+        pwm.tick(200, &default_tree(), &mut nvic);
+        let heard = pwm.take_heard(5);
+        assert_eq!(heard[..3], [[20, 30]; 3]);
+        assert_eq!(heard[3..], [[21, 31]]);
+        assert!(pwm.take_heard(5).is_empty());
+        assert!(pwm.take_heard(4).is_empty(), "nobody listens there");
+        // One who listens does so over a reset too
+        pwm.reset();
+        pwm.write32(slice + 0x10, 99, 0, &mut nvic);
+        pwm.write32(slice, 1, 0, &mut nvic);
+        pwm.tick(100, &default_tree(), &mut nvic);
+        assert_eq!(pwm.take_heard(5), [[0, 0]]);
     }
 
     #[test]

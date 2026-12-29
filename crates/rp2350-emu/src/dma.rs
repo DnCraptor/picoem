@@ -33,12 +33,12 @@
 //! ### Ordering contract
 //!
 //! Per V5 §5.6: peripherals tick first (produce DREQ), then `tick_dma`
-//! consumes the DREQ snapshot via [`Bus::collect_dreqs`]. DMA writes
+//! looks at the DREQs (`Bus::dreq`) of the channels at work. DMA writes
 //! take effect the cycle they issue — real AHB is N+1 due to address /
 //! data phases, but no corpus scenario distinguishes.
 
 use crate::bus::Bus;
-use crate::dreq::{DREQ_FORCE, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
+use crate::dreq::{DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
 use crate::peripherals::pwm::PWM_SLICE_COUNT;
 
@@ -727,14 +727,16 @@ impl Dma {
     /// regression by aborting both channels every cycle and pumping
     /// CH1 manually; deleting GlueDma in Stage 5 exposed the bug.
     ///
-    /// DREQ snapshot semantics: `bus.collect_dreqs()` is taken **once**
-    /// at tick start. Every channel decides "ready" against this
-    /// start-of-tick state, even if an earlier channel's bus access
-    /// in the same tick would have changed the underlying peripheral
-    /// (e.g. CH0 draining an RX FIFO that CH1 is also paced on).
-    /// `busy` is re-fetched per iteration so a chain-fired channel
+    /// DREQ snapshot semantics: the DREQs are looked at **once**, at
+    /// tick start. Every channel that is busy then decides "ready"
+    /// against this start-of-tick state, even if an earlier channel's
+    /// bus access in the same tick would have changed the underlying
+    /// peripheral (e.g. CH0 draining an RX FIFO that CH1 is also paced
+    /// on). `busy` is re-fetched per iteration so a chain-fired channel
     /// armed mid-tick by an earlier `issue_transfer` is observed
-    /// correctly.
+    /// correctly; its DREQ is looked at then, after that transfer: the
+    /// request that the last word of the one has served is not there
+    /// for the first word of the other.
     ///
     /// Rationale: `wrk_journals/2026.05.06 - JRN - DMA Pacing Within
     /// Step Quantum Implementation.md` § "Phase 2 — silicon
@@ -761,31 +763,37 @@ impl Dma {
             }
         }
 
-        // HLD §4.5: skip arbitration when no channel is armed. Saves
-        // `collect_dreqs()` + 16-channel scan on quanta with no DMA work.
+        // HLD §4.5: skip arbitration when no channel is armed.
         // Timers above must still tick because a future trigger arms a
         // channel observing the running accumulator.
-        if self.channels.iter().all(|ch| !ch.busy) {
+        let mut busy = 0u16;
+        // Which of them are asked for a word now: all together, before a
+        // transfer changes a FIFO
+        let mut asked = 0u16;
+        for (i, ch) in self.channels.iter().enumerate().filter(|(_, ch)| ch.busy) {
+            busy |= 1 << i;
+            asked |= u16::from(self.is_asked(ch.treq_sel(), bus)) << i;
+        }
+        if busy == 0 {
             return false;
         }
 
         let mut transferred = false;
-        let dreqs = bus.collect_dreqs();
         for i in 0..NUM_CHANNELS {
             // Re-fetch `busy` each iteration: an earlier channel's
             // `issue_transfer` may have chain-armed a higher-index
             // channel (CHAIN_TO), and that newly-armed channel is
-            // eligible to fire in the same tick if the start-of-tick
-            // DREQ snapshot says so.
+            // eligible to fire in the same tick, but not on the request
+            // that the earlier one's word has served.
             if !self.channels[i].busy {
                 continue;
             }
-            let treq = self.channels[i].treq_sel();
-            let ready = treq == DREQ_FORCE
-                || ((DREQ_TIMER0..=DREQ_TIMER3).contains(&treq)
-                    && self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize])
-                || self.credits[i] != 0
-                || (treq < 64 && (dreqs >> treq) & 1 != 0);
+            let ready = self.credits[i] != 0
+                || if busy >> i & 1 != 0 {
+                    asked >> i & 1 != 0
+                } else {
+                    self.is_asked(self.channels[i].treq_sel(), bus)
+                };
             if ready {
                 self.credits[i] = self.credits[i].saturating_sub(1);
                 self.issue_transfer(i, bus);
@@ -793,6 +801,14 @@ impl Dma {
             }
         }
         transferred
+    }
+
+    /// Whether `treq` is up in this tick.
+    fn is_asked(&self, treq: u8, bus: &Bus) -> bool {
+        match treq {
+            DREQ_TIMER0..=DREQ_TIMER3 => self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize],
+            _ => bus.dreq(treq),
+        }
     }
 
     /// `clocks` system clocks. Within them only the DMA itself changes a
@@ -1035,6 +1051,7 @@ mod tests {
     //! Phase 3 DMA tests (HLD V5 §5.6).
 
     use super::*;
+    use crate::dreq::DREQ_FORCE;
 
     // ----------------------------------------------------------------
     // Unit tests — field decoding & apply_ring
@@ -1479,6 +1496,33 @@ mod tests {
         let intr = bus.read32(DMA_BASE + REG_INTR, 0);
         assert_ne!(intr & (1 << 0), 0, "ch0 INTR");
         assert_ne!(intr & (1 << 1), 0, "ch1 INTR");
+    }
+
+    /// Two channels take turns at a FIFO with room for one word: the second
+    /// does not write in the clock in which the first ends.
+    #[test]
+    fn chained_channels_do_not_overflow_a_fifo() {
+        use crate::peripherals::hstx::HSTX_FIFO_BASE;
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let held = bus.read32(0x4002_0000, 0);
+        bus.write32(0x4002_0000, held & !(1 << 3), 0); // RESETS: HSTX
+        for i in 0..7 {
+            bus.write32(HSTX_FIFO_BASE + 4, i, 0);
+        }
+        for (ch, count) in [(1u32, 2), (0, 1)] {
+            let base = DMA_BASE + 0x40 * ch;
+            bus.write32(base, 0x2000_0100, 0);
+            bus.write32(base + 0x04, HSTX_FIFO_BASE + 4, 0);
+            bus.write32(base + 0x08, count, 0);
+            let ctrl = make_ctrl(true, 2, true, false, 52, 1, 0, false);
+            // Only channel 0 is started here
+            bus.write32(base + if ch == 0 { 0x0C } else { 0x10 }, ctrl, 0);
+        }
+        bus.tick_dma();
+        assert_eq!(bus.read32(HSTX_FIFO_BASE, 0), 1 << 8 | 8, "full, no more");
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + 0x48, 0), 2, "channel 1 waits");
     }
 
     // ----------------------------------------------------------------

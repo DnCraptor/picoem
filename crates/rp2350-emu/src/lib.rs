@@ -151,6 +151,7 @@ pub use self::core::CoreCounters;
 pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
+pub use self::peripherals::hstx::{HstxSent, HstxWiring};
 pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard};
 pub use self::sio::Sio;
 
@@ -511,6 +512,7 @@ impl Emulator {
         // — OTP is physical silicon state, and a persistent counter still
         // yields a unique sequence post-reset.
         self.bus.sha256.reset();
+        self.bus.hstx.reset();
         // GLITCH_DETECTOR quiesces on warm reset (pico-sdk
         // `glitch_detector.h`): ARM returns to `ARM_RESET = 0x5bad` and
         // other registers return to 0. Re-seeds the backing HashMap via
@@ -544,6 +546,8 @@ impl Emulator {
         self.bus.gpio_external_mask = 0;
         self.bus.gpio_external_in_hi.store(0, Ordering::Relaxed);
         self.bus.gpio_external_mask_hi = 0;
+        self.bus.gpio_wired = 0;
+        self.bus.gpio_wired_level = 0;
 
         // Drop PLL lock-arm state so a post-reset power-up re-arms the
         // counter against the freshly-zeroed master cycle. Mirrors the
@@ -689,6 +693,44 @@ impl Emulator {
     /// A byte for UART `n`; `false` if it has no room, or is off.
     pub fn uart_receive(&mut self, n: usize, byte: u8) -> bool {
         self.bus.uart[n].receive(byte)
+    }
+
+    /// A host at the HSTX's pins, GPIO 12 to 19, from now on. Not modelled by
+    /// the threaded runtime: there the HSTX does nothing.
+    pub fn hstx_listen(&mut self) {
+        self.bus.hstx.listen();
+    }
+
+    /// What has gone through the HSTX's output shift register since the last
+    /// call.
+    pub fn hstx_take_sent(&mut self) -> Vec<HstxSent> {
+        self.bus.hstx.take_sent()
+    }
+
+    /// A host at the outputs of PWM slice `n`, from now on.
+    pub fn pwm_listen(&mut self, n: usize) {
+        self.bus.pwm.listen(n);
+    }
+
+    /// The levels of outputs A and B in the periods of PWM slice `n` since the
+    /// last call: how many of the slice's [`Self::pwm_period`] counts each is
+    /// high.
+    pub fn pwm_take_heard(&mut self, n: usize) -> Vec<[u16; 2]> {
+        self.bus.pwm.take_heard(n)
+    }
+
+    /// The period of PWM slice `n`: its counts, and how many periods there are
+    /// in a second.
+    pub fn pwm_period(&self, n: usize) -> (u32, f64) {
+        self.bus.pwm.period(n, self.sys_clk_hz())
+    }
+
+    /// Something outside holds the pins in `mask` at `level` while the chip
+    /// does not drive them, stronger than the pads' own pulls; bit `n` is GPIO
+    /// `n`. A reset takes it off. Not modelled by the threaded runtime.
+    pub fn gpio_wire(&mut self, mask: u64, level: u64) {
+        self.bus.gpio_wired = mask;
+        self.bus.gpio_wired_level = level;
     }
 
     /// `clk_sys` as the firmware has set it.
@@ -1261,12 +1303,21 @@ impl Emulator {
     pub(crate) fn update_gpio(&mut self) {
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
         let mut out_hi = self.bus.sio.gpio_hi_out & self.bus.sio.gpio_hi_oe;
+        let mut oe_lo = self.bus.sio.gpio_oe;
+        let mut oe_hi = self.bus.sio.gpio_hi_oe;
         for pio in &self.bus.pio {
             let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
             let (pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
             out_lo = (out_lo & !pio_oe_lo) | (pio_out_lo & pio_oe_lo);
             out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
+            oe_lo |= pio_oe_lo;
+            oe_hi |= pio_oe_hi;
         }
+        // Where the chip drives nothing: what is outside, or the pad's pull-up
+        let wired = self.bus.gpio_wired;
+        let idle = self.bus.gpio_wired_level & wired | self.bus.pads_bank0.pulled_up() & !wired;
+        out_lo |= idle as u32 & !oe_lo;
+        out_hi |= (idle >> 32) as u32 & !oe_hi;
         let ext_mask = self.bus.gpio_external_mask;
         let ext_val = self.bus.gpio_external_in.load(Ordering::Relaxed);
         self.bus.gpio_in.store(

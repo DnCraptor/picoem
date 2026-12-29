@@ -2112,9 +2112,10 @@ pub const SCENARIOS: &[PeriphScenario] = &[
 //     with random-source-enable latched. EMU's HashMap stub returns 0.
 //     Divergence any unmasked bit → FAIL. For probe reliability we mask
 //     bits 0..=3 (commonly set on silicon; see `trng.h`).
-//   * `red_hstx_csr_unmodelled` — HSTX_CTRL @ `0x400C_0000`. Its `CSR`
-//     at +0x00 is 0x1005_0600 after a reset. EMU returns 0.
-//     HW (6 in SHIFT, 5 in N_SHIFTS) ≠ EMU (0) → FAIL.
+//   * `red_accessctrl_rom_unmodelled` — ACCESSCTRL @ `0x4006_0000`. Its
+//     `ROM` at +0x14 is 0xFF after a reset ("fully open access"). EMU
+//     returns 0. HW (0xFF) ≠ EMU (0) → FAIL. It took the place of
+//     HSTX_CTRL's `CSR` when HSTX became a modelled peripheral.
 
 /// TIMER0 base (RP2350 datasheet §12.8, `0x400B_0000`) and TIMERAWL
 /// offset (`0x28` — timer value low half, no latching on read). Used
@@ -2179,10 +2180,9 @@ pub const TRNG_BASE: u32 = 0x400F_0000;
 /// rather than silently losing the red-path signal.
 pub const TRNG_IMR: u32 = TRNG_BASE + 0x100;
 
-/// HSTX_CTRL's CSR (`0x400C_0000`). **Unmodelled**.
-pub const HSTX_CTRL_CSR: u32 = 0x400C_0000;
-/// Its fields SHIFT and N_SHIFTS.
-pub const HSTX_CTRL_CSR_SHIFTS: u32 = 0x001F_1F00;
+/// ACCESSCTRL's ROM (RP2350 datasheet §10.6.3, offset `0x14`): who may
+/// read the boot ROM, everybody after a reset. **Unmodelled**.
+pub const ACCESSCTRL_ROM: u32 = 0x4006_0014;
 
 /// SIO GPIO_OUT (RP2350 offset 0x010).
 pub const SIO_GPIO_OUT: u32 = 0xD000_0010;
@@ -2267,11 +2267,12 @@ const O_RED_TRNG_IMR_UNMODELLED: &[(u32, u32)] = &[
     (TRNG_IMR, 0x0000_0001),
 ];
 
-// S_R3: red-path HSTX — release every peripheral, observe HSTX_CTRL's
-// CSR (0x400C_0000) masked to SHIFT and N_SHIFTS, which are 6 and 5
-// after a reset. EMU has no HSTX and returns 0. Divergence → FAIL.
-const S_RED_HSTX_CSR_UNMODELLED: &[(u32, u32)] = &[(RESETS_RESET + ALIAS_CLR, RESETS_CLR_ALL)];
-const O_RED_HSTX_CSR_UNMODELLED: &[(u32, u32)] = &[(HSTX_CTRL_CSR, HSTX_CTRL_CSR_SHIFTS)];
+// S_R3: red-path ACCESSCTRL — release every peripheral, observe ROM
+// (0x4006_0014), whose eight bits are set after a reset. EMU has no
+// ACCESSCTRL and returns 0. Divergence → FAIL.
+const S_RED_ACCESSCTRL_ROM_UNMODELLED: &[(u32, u32)] =
+    &[(RESETS_RESET + ALIAS_CLR, RESETS_CLR_ALL)];
+const O_RED_ACCESSCTRL_ROM_UNMODELLED: &[(u32, u32)] = &[(ACCESSCTRL_ROM, 0x0000_00FF)];
 
 // ---------------------------------------------------------------------------
 // DMA scenarios — Phase 3 (HLD V5 §5.6)
@@ -3072,10 +3073,10 @@ pub const RED_PATH_SCENARIOS: &[PeriphScenario] = &[
         min_sysclks: 0,
     },
     PeriphScenario {
-        name: "red_hstx_csr_unmodelled",
-        setup: S_RED_HSTX_CSR_UNMODELLED,
+        name: "red_accessctrl_rom_unmodelled",
+        setup: S_RED_ACCESSCTRL_ROM_UNMODELLED,
         max_sysclks: 500,
-        observe: O_RED_HSTX_CSR_UNMODELLED,
+        observe: O_RED_ACCESSCTRL_ROM_UNMODELLED,
         observe_pins: 0,
         custom_sled: None,
         min_sysclks: 0,
@@ -4088,10 +4089,10 @@ mod tests {
         // Phase 2 retired the Phase 0b/1 witnesses (UART0/SPI0/ADC) as
         // they became modelled peripherals. V5 §6.C Step 2 retired the
         // UART1 witness for the same reason. Remaining witnesses target
-        // still-unmodelled blocks: TRNG, HSTX.
+        // still-unmodelled blocks: TRNG, ACCESSCTRL.
         let expected: HashSet<&str> = [
             "red_trng_imr_unmodelled",
-            "red_hstx_csr_unmodelled",
+            "red_accessctrl_rom_unmodelled",
         ]
         .into_iter()
         .collect();

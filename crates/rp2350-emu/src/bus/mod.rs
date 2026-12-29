@@ -15,8 +15,9 @@ use tracing::debug;
 use crate::bus::clocks::{ClockTree, ROSC_FREQ_HZ, XOSC_FREQ_HZ, pll_output_hz};
 use crate::dma::{DMA_BASE, Dma};
 use crate::dreq::{
-    DREQ_I2C0_RX, DREQ_I2C0_TX, DREQ_I2C1_RX, DREQ_I2C1_TX, DREQ_SPI0_RX, DREQ_SPI0_TX,
-    DREQ_SPI1_RX, DREQ_SPI1_TX, DREQ_UART0_RX, DREQ_UART0_TX, DREQ_UART1_RX, DREQ_UART1_TX,
+    DREQ_ADC, DREQ_FORCE, DREQ_HSTX, DREQ_I2C0_RX, DREQ_I2C0_TX, DREQ_I2C1_RX, DREQ_I2C1_TX,
+    DREQ_SPI0_RX, DREQ_SPI0_TX, DREQ_SPI1_RX, DREQ_SPI1_TX, DREQ_UART0_RX, DREQ_UART0_TX,
+    DREQ_UART1_RX, DREQ_UART1_TX,
 };
 use crate::irq::{
     IRQ_ADC_IRQ_FIFO, IRQ_I2C0_IRQ, IRQ_I2C1_IRQ, IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1,
@@ -27,6 +28,7 @@ use crate::memory::{Memory, SRAM_SIZE, bank_for_address};
 use crate::peripherals::adc::{ADC_BASE, AdcRegs};
 use crate::peripherals::bootram::{BOOTRAM_BASE, BootRam};
 use crate::peripherals::coresight_trace::{CORESIGHT_TRACE_BASE, CoresightTraceRegs};
+use crate::peripherals::hstx::{HSTX_CTRL_BASE, HSTX_FIFO_BASE, Hstx};
 use crate::peripherals::i2c::{I2C0_BASE, I2C1_BASE, I2cRegs};
 use crate::peripherals::inert::{
     GLITCH_DETECTOR_BASE, GlitchDetector, SYSCFG_BASE, SysCfg, TBMAN_BASE, Tbman,
@@ -281,6 +283,7 @@ pub(crate) fn reset_bit_for_base(base: u32) -> Option<u8> {
         I2C1_BASE => Some(RESET_I2C1),
         ADC_BASE => Some(RESET_ADC),
         PWM_BASE => Some(RESET_PWM),
+        HSTX_CTRL_BASE | HSTX_FIFO_BASE => Some(RESET_HSTX),
         IO_BANK0_BASE => Some(RESET_IO_BANK0),
         PADS_BANK0_BASE => Some(RESET_PADS_BANK0),
         DMA_BASE => Some(RESET_DMA),
@@ -344,9 +347,11 @@ pub struct Bus {
     pub(crate) adc: AdcRegs,
     /// PWM — 12-slice block at `0x4005_0000`.
     pub(crate) pwm: PwmRegs,
+    /// HSTX — the serialiser of GPIO 12 to 19.
+    pub(crate) hstx: Hstx,
     /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
     pub(crate) io_bank0: IoBank0Regs,
-    /// PADS_BANK0 plain-storage pad drive/pull control.
+    /// PADS_BANK0 storage of pad drive/pull control; the pull-ups count.
     pub(crate) pads_bank0: PadsBank0Regs,
     /// DMA controller — 16 channels (HLD V5 §5.6, Phase 3).
     pub(crate) dma: Dma,
@@ -527,6 +532,12 @@ pub struct Bus {
     ///
     /// Defaults to 0. Companion to [`Self::gpio_external_mask`].
     pub gpio_external_mask_hi: u32,
+    /// Pins that something outside holds at a level while the chip does not
+    /// drive them, stronger than the pads' own pulls: bit `n` is GPIO `n`.
+    /// Unlike [`Self::gpio_external_mask`] the chip's outputs win.
+    pub gpio_wired: u64,
+    /// The levels of the [`Self::gpio_wired`] pins.
+    pub gpio_wired_level: u64,
     /// Dirty-range log for per-core decode caches. Every SRAM / ROM /
     /// XIP write pushes the target halfword address(es) here; the driver
     /// (`Emulator::step` in the single-threaded path) drains this into
@@ -638,6 +649,7 @@ impl Bus {
             adc: AdcRegs::new(IRQ_ADC_IRQ_FIFO),
             pwm: PwmRegs::new(IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1),
             io_bank0: IoBank0Regs::new(),
+            hstx: Hstx::new(),
             pads_bank0: PadsBank0Regs::new(),
             dma: Dma::new(),
             atomics,
@@ -686,6 +698,8 @@ impl Bus {
             gpio_external_mask: 0,
             gpio_external_in_hi: AtomicU32::new(0),
             gpio_external_mask_hi: 0,
+            gpio_wired: 0,
+            gpio_wired_level: 0,
             // Dirty-range log for per-core decode caches. 16 entries up
             // front — STM tops out at 13 registers, FPU context push
             // spills 16 words. Matches `WorkerBus::pending_cache_invalidations`.
@@ -1232,6 +1246,11 @@ impl Bus {
         }
         if !self.is_held_in_reset_bit(RESET_PWM) {
             self.pwm.tick(sys_clks, &self.clock_tree, &mut ext_irqs);
+        }
+        if self.hstx.is_on()
+            && let Some(hz) = self.aux_clock_hz(clocks::CLK_HSTX)
+        {
+            self.hstx.tick(sys_clks, self.clock_tree.sys_clk_hz, hz);
         }
         // POWMAN — AON timer; advance COUNT and pend TIMER IRQ on match.
         // HLD "2026.04.17 - HLD - RP2350 Coverage Gap Fill V11.md" §3.2.
@@ -1905,6 +1924,8 @@ impl Bus {
                         PWM_BASE => self.pwm.read32(offset),
                         IO_BANK0_BASE => self.io_bank0.read32(offset),
                         PADS_BANK0_BASE => self.pads_bank0.read32(offset),
+                        HSTX_CTRL_BASE => self.hstx.read_ctrl(offset),
+                        HSTX_FIFO_BASE => self.hstx.read_fifo(offset),
                         SYSCFG_BASE => self.syscfg.read32(offset),
                         TBMAN_BASE => self.tbman.read32(offset),
                         GLITCH_DETECTOR_BASE => self.glitch.read32(offset),
@@ -2387,6 +2408,12 @@ impl Bus {
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
+                        // The bus repeats a narrow store in every byte of
+                        // the word, and the FIFO takes the whole word
+                        HSTX_FIFO_BASE => {
+                            let word_val = u32::from(val) * 0x0101_0101;
+                            self.hstx.write_fifo(word_offset_for_narrow, word_val);
+                        }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
                             // PIO narrow writes — silicon AHB5 widens to
                             // 32-bit with byte strobes. Only TXF
@@ -2674,6 +2701,8 @@ impl Bus {
                         PWM_BASE => self.pwm.read32(offset),
                         IO_BANK0_BASE => self.io_bank0.read32(offset),
                         PADS_BANK0_BASE => self.pads_bank0.read32(offset),
+                        HSTX_CTRL_BASE => self.hstx.read_ctrl(offset),
+                        HSTX_FIFO_BASE => self.hstx.read_fifo(offset),
                         SYSCFG_BASE => self.syscfg.read32(offset),
                         TBMAN_BASE => self.tbman.read32(offset),
                         GLITCH_DETECTOR_BASE => self.glitch.read32(offset),
@@ -3151,6 +3180,12 @@ impl Bus {
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
+                        // The bus repeats a narrow store in every half of
+                        // the word, and the FIFO takes the whole word
+                        HSTX_FIFO_BASE => {
+                            let word_val = u32::from(val) * 0x0001_0001;
+                            self.hstx.write_fifo(word_offset_for_narrow, word_val);
+                        }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
                             // PIO narrow halfword: same AHB-widening
                             // story and same TXF-only-widen policy as
@@ -3312,6 +3347,8 @@ impl Bus {
                         PWM_BASE => self.pwm.read32(offset),
                         IO_BANK0_BASE => self.io_bank0.read32(offset),
                         PADS_BANK0_BASE => self.pads_bank0.read32(offset),
+                        HSTX_CTRL_BASE => self.hstx.read_ctrl(offset),
+                        HSTX_FIFO_BASE => self.hstx.read_fifo(offset),
                         DMA_BASE => self.dma.read32(offset),
                         SYSCFG_BASE => self.syscfg.read32(offset),
                         TBMAN_BASE => self.tbman.read32(offset),
@@ -3503,6 +3540,8 @@ impl Bus {
                         }
                         IO_BANK0_BASE => self.io_bank0.write32(offset, val, alias),
                         PADS_BANK0_BASE => self.pads_bank0.write32(offset, val, alias),
+                        HSTX_CTRL_BASE => self.hstx.write_ctrl(offset, val, alias),
+                        HSTX_FIFO_BASE => self.hstx.write_fifo(offset, val),
                         DMA_BASE => self.dma.write32(offset, val, alias),
                         SYSCFG_BASE => self.syscfg.write32(offset, val, alias),
                         TBMAN_BASE => self.tbman.write32(offset, val, alias),
@@ -3595,91 +3634,44 @@ impl Bus {
     // DMA wiring (HLD V5 §5.6, Phase 3)
     // -----------------------------------------------------------------
 
-    /// Snapshot every peripheral's DREQ condition into a 64-bit bitmap.
-    /// Bit positions follow `dreq.rs` constants — RP2350 datasheet
-    /// §12.6.4.2 Table 124. Called by `Dma::tick` before arbitration so
-    /// the DMA sees a consistent snapshot across all channels.
+    /// Whether DREQ `n` is up: `dreq.rs` has the numbers, RP2350 datasheet
+    /// §12.6.4.2 Table 124.
+    pub(crate) fn dreq(&self, n: u8) -> bool {
+        match n {
+            // PIO0 to PIO2: four state machines' TX, then their RX
+            0..24 => {
+                let (pio, sm) = (&self.pio[n as usize / 8], n as usize & 3);
+                if n & 4 == 0 {
+                    pio.tx_dreq(sm)
+                } else {
+                    pio.rx_dreq(sm)
+                }
+            }
+            DREQ_SPI0_TX => self.spi[0].tx_dreq(),
+            DREQ_SPI0_RX => self.spi[0].rx_dreq(),
+            DREQ_SPI1_TX => self.spi[1].tx_dreq(),
+            DREQ_SPI1_RX => self.spi[1].rx_dreq(),
+            DREQ_UART0_TX => self.uart[0].tx_dreq(),
+            DREQ_UART0_RX => self.uart[0].rx_dreq(),
+            DREQ_UART1_TX => self.uart[1].tx_dreq(),
+            DREQ_UART1_RX => self.uart[1].rx_dreq(),
+            DREQ_I2C0_TX => self.i2c[0].tx_dreq(),
+            DREQ_I2C0_RX => self.i2c[0].rx_dreq(),
+            DREQ_I2C1_TX => self.i2c[1].tx_dreq(),
+            DREQ_I2C1_RX => self.i2c[1].rx_dreq(),
+            DREQ_ADC => self.adc.dreq(),
+            DREQ_HSTX => self.hstx.dreq() && !self.is_held_in_reset_bit(RESET_HSTX),
+            DREQ_FORCE => true,
+            // The PWM wraps (32..43) are no levels: `Dma::pwm_wrapped`.
+            // XIP stream/QMI (49..51), CORESIGHT (53) and SHA256 (54) are
+            // not modelled in V1.
+            _ => false,
+        }
+    }
+
+    /// Every DREQ in a 64-bit bitmap.
     pub fn collect_dreqs(&self) -> u64 {
-        let mut bits = 0u64;
-
-        // PIO0 / PIO1 / PIO2 — four SM × (TX | RX) per block.
-        for sm in 0..4 {
-            if self.pio[0].tx_dreq(sm) {
-                bits |= 1u64 << (sm as u64); // DREQ 0..3
-            }
-            if self.pio[0].rx_dreq(sm) {
-                bits |= 1u64 << (4 + sm as u64); // DREQ 4..7
-            }
-            if self.pio[1].tx_dreq(sm) {
-                bits |= 1u64 << (8 + sm as u64); // DREQ 8..11
-            }
-            if self.pio[1].rx_dreq(sm) {
-                bits |= 1u64 << (12 + sm as u64); // DREQ 12..15
-            }
-            if self.pio[2].tx_dreq(sm) {
-                bits |= 1u64 << (16 + sm as u64); // DREQ 16..19
-            }
-            if self.pio[2].rx_dreq(sm) {
-                bits |= 1u64 << (20 + sm as u64); // DREQ 20..23
-            }
-        }
-
-        // SPI0/1 TX/RX (DREQ 24..27).
-        if self.spi[0].tx_dreq() {
-            bits |= 1u64 << DREQ_SPI0_TX;
-        }
-        if self.spi[0].rx_dreq() {
-            bits |= 1u64 << DREQ_SPI0_RX;
-        }
-        if self.spi[1].tx_dreq() {
-            bits |= 1u64 << DREQ_SPI1_TX;
-        }
-        if self.spi[1].rx_dreq() {
-            bits |= 1u64 << DREQ_SPI1_RX;
-        }
-
-        // UART0/1 TX/RX (DREQ 28..31).
-        if self.uart[0].tx_dreq() {
-            bits |= 1u64 << DREQ_UART0_TX;
-        }
-        if self.uart[0].rx_dreq() {
-            bits |= 1u64 << DREQ_UART0_RX;
-        }
-        if self.uart[1].tx_dreq() {
-            bits |= 1u64 << DREQ_UART1_TX;
-        }
-        if self.uart[1].rx_dreq() {
-            bits |= 1u64 << DREQ_UART1_RX;
-        }
-
-        // PWM wrap DREQs (32..43) are no levels: `Dma::pwm_wrapped`.
-
-        // I2C0/1 TX/RX (DREQ 44..47).
-        if self.i2c[0].tx_dreq() {
-            bits |= 1u64 << DREQ_I2C0_TX;
-        }
-        if self.i2c[0].rx_dreq() {
-            bits |= 1u64 << DREQ_I2C0_RX;
-        }
-        if self.i2c[1].tx_dreq() {
-            bits |= 1u64 << DREQ_I2C1_TX;
-        }
-        if self.i2c[1].rx_dreq() {
-            bits |= 1u64 << DREQ_I2C1_RX;
-        }
-
-        // ADC (DREQ 48).
-        if self.adc.dreq() {
-            bits |= 1u64 << 48;
-        }
-
-        // XIP stream/QMI (49..51), HSTX (52), CORESIGHT (53), SHA256 (54)
-        // — not modelled in V1.
-
-        // FORCE (bit 63) — always asserted.
-        bits |= 1u64 << 63;
-
-        bits
+        (0..64).fold(0, |bits, n| bits | u64::from(self.dreq(n)) << n)
     }
 
     /// Drive the DMA by one cycle. Swaps the DMA out of `self` to avoid
