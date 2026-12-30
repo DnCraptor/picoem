@@ -82,6 +82,16 @@ External QMI CS1 PSRAM (`0x1100_0000` cached, `0x1500_0000` uncached) and
 XIP wait-state accounting are opt-in and disabled by default, so existing
 single-cycle tests keep identical cycle counts.
 
+Firmware can stream words from flash or PSRAM through `XIP_CTRL.STREAM_ADDR`
+and `STREAM_CTR`. The two entries in the FIFO are shared by `STREAM_FIFO`
+and `XIP_AUX` at `0x5050_0000`. For DMA, keep the read address fixed and
+select `DREQ_XIP_STREAM` (49). Stopping a stream leaves buffered words
+available. Drain them before starting an unrelated transfer.
+
+The serial bus model accounts for command and sequential data costs,
+including page boundaries. It does not model arbitration between the
+stream and foreground cache misses. Use hardware to check HDMI timing.
+
 ```rust,no_run
 use rp2350_emu::{EmulatorBuilder, XipTimingConfig};
 
