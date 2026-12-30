@@ -5252,11 +5252,9 @@ fn bus_unmapped_region_reads_zero() {
 //
 // RP2350 SRAM: SRAM0-7 are 64 KB each (512 KB total), word-striped.
 // SRAM8 is 4 KB at offset 0x80000, SRAM9 is 4 KB at offset 0x81000.
-// Stripe formula: bank = (word_offset) % 8, where word_offset = (addr - base) / 4.
 
 #[test]
 fn sram_bank0_write_read() {
-    // Word at SRAM base + 0x00 → bank 0 (word_offset 0 % 8 = 0)
     let (_, mut bus) = core_and_bus();
     bus.write32(0x2000_0000, 0x1111_1111, 0);
     assert_eq!(bus.read32(0x2000_0000, 0), 0x1111_1111);
@@ -5286,13 +5284,6 @@ fn sram9_write_read() {
 
 #[test]
 fn sram_striped_access_consecutive_words_go_to_consecutive_banks() {
-    // Consecutive 32-bit words go to consecutive banks:
-    //   0x20000000 → bank 0 (word 0 % 8)
-    //   0x20000004 → bank 1 (word 1 % 8)
-    //   0x20000008 → bank 2 (word 2 % 8)
-    //   ...
-    //   0x2000001C → bank 7 (word 7 % 8)
-    //   0x20000020 → bank 0 (word 8 % 8) — wraps
     let (_, mut bus) = core_and_bus();
     for i in 0u32..9 {
         let addr = 0x2000_0000 + i * 4;
@@ -5314,14 +5305,22 @@ fn sram_striped_access_consecutive_words_go_to_consecutive_banks() {
 
 #[test]
 fn bank_for_address_striped_region() {
-    // crate::memory::bank_for_address(addr) → bank index (0..9)
-    // Striped region: bank = (word_offset) % 8
-    assert_eq!(crate::memory::bank_for_address(0x2000_0000), Some(0)); // word 0 → bank 0
-    assert_eq!(crate::memory::bank_for_address(0x2000_0004), Some(1)); // word 1 → bank 1
-    assert_eq!(crate::memory::bank_for_address(0x2000_0008), Some(2)); // word 2 → bank 2
-    assert_eq!(crate::memory::bank_for_address(0x2000_000C), Some(3)); // word 3 → bank 3
-    assert_eq!(crate::memory::bank_for_address(0x2000_001C), Some(7)); // word 7 → bank 7
-    assert_eq!(crate::memory::bank_for_address(0x2000_0020), Some(0)); // word 8 → wraps to bank 0
+    use crate::memory::bank_for_address;
+    for (region, banks) in [(0x2000_0000, [0, 1, 2, 3]), (0x2004_0000, [4, 5, 6, 7])] {
+        for byte in 0..0x40000 {
+            let expected = banks[(byte % 16 / 4) as usize];
+            assert_eq!(bank_for_address(region + byte), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn sram_port_repeats_after_four_words_within_one_region() {
+    let (_, bus) = core_and_bus();
+    assert_eq!(bus.arbitrate_pair(0x2000_0000, 0x2000_0010), (0, 1));
+    assert_eq!(bus.arbitrate_pair(0x2004_000c, 0x2004_001c), (0, 1));
+    assert_eq!(bus.arbitrate_pair(0x2000_0000, 0x2004_0000), (0, 0));
+    assert_eq!(bus.arbitrate_pair(0x2003_ffff, 0x2004_000c), (0, 0));
 }
 
 #[test]
@@ -5539,7 +5538,6 @@ fn arbitration_two_cores_different_banks_no_contention() {
 fn arbitration_two_cores_same_bank_one_stalls() {
     // Two cores accessing the same SRAM bank: one stalls 1 cycle.
     // Core 0 → bank 0 (0x20000000), Core 1 → bank 0 (0x20000020)
-    // Both map to bank 0 (word offsets 0 and 8, both % 8 = 0).
     let bus = Bus::new();
     let (stall0, stall1) = bus.arbitrate_pair(
         /*core0_addr=*/ 0x2000_0000, // bank 0 (word 0)
@@ -5727,7 +5725,6 @@ fn dual_core_extra_wait_states_no_pollution() {
 fn sram_bank2_read_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000008: offset 0x8, bank = (0x8 >> 2) & 7 = 2
     // Bank 2/6 penalty removed from data paths (modeled on instruction
     // fetch only, conditional on sequentiality in decode.rs).
     let _ = bus.read32(0x2000_0008, 0);
@@ -5738,9 +5735,8 @@ fn sram_bank2_read_extra_wait() {
 fn sram_bank6_read_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000018: offset 0x18, bank = (0x18 >> 2) & 7 = 6
     // Bank 2/6 penalty removed from data paths.
-    let _ = bus.read32(0x2000_0018, 0);
+    let _ = bus.read32(0x2004_0008, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
 }
 
@@ -5748,7 +5744,6 @@ fn sram_bank6_read_extra_wait() {
 fn sram_bank0_no_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000000: offset 0x0, bank = (0x0 >> 2) & 7 = 0
     let _ = bus.read32(0x2000_0000, 0);
     assert_eq!(
         bus.extra_wait_states(),
@@ -5761,7 +5756,6 @@ fn sram_bank0_no_extra_wait() {
 fn sram_bank2_write_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000008: offset 0x8, bank = (0x8 >> 2) & 7 = 2
     // Bank 2/6 penalty removed from data paths.
     bus.write32(0x2000_0008, 0xDEAD_BEEF, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
@@ -12522,45 +12516,21 @@ mod stage1_decode_coverage {
         // The populate path was exercised with bus_fault=true regardless.
     }
 
-    // ---- decode_execute: pure path with bank-2/6 fetch penalty ----
-
-    /// Fetch from SRAM bank 2 (offset & 0x1C == 0x08) produces a non-zero
-    /// fetch_wait. Covers the `bank == 2 || bank == 6` True branch at
-    /// line 434, and the non-sequential penalty at line 344.
     #[test]
-    fn decode_execute_bank2_penalty_first_fetch() {
-        let (mut c, mut bus) = core_and_bus();
-        // Bank 2: offset bits [4:2] = 010 → offset 0x08 satisfies
-        // (off >> 2) & 7 == 2. PC must be half-aligned.
-        let pc = 0x2000_0008u32;
-        bus.write16(pc, 0x0000, 0); // LSLS R0, R0, #0 — pure narrow
-        bus.write16(pc + 2, 0xE7FE, 0); // B .
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
-        // Coverage is the point; semantics elsewhere.
-    }
-
-    /// Fetch from bank 6 (offset & 0x1C == 0x18). Same branch as bank 2.
-    #[test]
-    fn decode_execute_bank6_penalty_first_fetch() {
-        let (mut c, mut bus) = core_and_bus();
-        let pc = 0x2000_0018u32;
-        bus.write16(pc, 0x0000, 0);
-        bus.write16(pc + 2, 0xE7FE, 0);
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
-    }
-
-    /// Fetch from bank 0 (no penalty). Covers the `bank == 2 || bank == 6`
-    /// False branch at line 434.
-    #[test]
-    fn decode_execute_bank0_no_penalty() {
-        let (mut c, mut bus) = core_and_bus();
-        let pc = 0x2000_0000u32; // bank 0
-        bus.write16(pc, 0x0000, 0);
-        bus.write16(pc + 2, 0xE7FE, 0);
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
+    fn nonsequential_sram_fetch_penalty_follows_the_physical_bank() {
+        let (mut core, mut bus) = core_and_bus();
+        for pc in [0x2000_0000, 0x2000_0008, 0x2000_0018, 0x2004_0000, 0x2004_0008] {
+            bus.write16(pc, 0xbf00, 0);
+            bus.write16(pc + 2, 0xbf00, 0);
+            core.regs.set_pc(pc);
+            let before = core.cycles();
+            core.step(&mut bus);
+            let penalty = u64::from(pc & 0xf == 8);
+            assert_eq!(core.cycles() - before, 1 + penalty, "first fetch at {pc:#x}");
+            let before = core.cycles();
+            core.step(&mut bus);
+            assert_eq!(core.cycles() - before, 1, "sequential fetch at {pc:#x}");
+        }
     }
 
     // ---- decode_execute: flag_only branch on pure narrow path (line 451) ----

@@ -487,19 +487,9 @@ impl CortexM33 {
             );
         }
 
-        // Compute raw SRAM bank penalty from the PC address. This is the
-        // penalty for a NON-sequential fetch; the caller (decode_execute)
-        // decides whether to apply it based on sequentiality at dispatch
-        // time. bus.read16(pc) no longer accumulates sram_bank_wait.
-        let sram_fetch_penalty: u8 = {
-            let off = pc & 0x000F_FFFF;
-            if (pc >> 28) == 0x2 && off < 0x8_0000 {
-                let bank = (off >> 2) & 7;
-                if bank == 2 || bank == 6 { 1 } else { 0 }
-            } else {
-                0
-            }
-        };
+        // The dispatch path charges a bank wait only on non-sequential fetches.
+        let sram_fetch_penalty =
+            u8::from(matches!(crate::memory::bank_for_address(pc), Some(2 | 6)));
         // Capture any NON-SRAM fetch penalty (APB/XIP) that the bus read
         // may have accumulated. When live XIP timing is active for region 0x1,
         // return it dynamically instead of caching the first miss in DecodedOp.
