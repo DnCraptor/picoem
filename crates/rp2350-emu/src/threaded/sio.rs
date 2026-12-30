@@ -1,9 +1,7 @@
 //! Shared SIO state for threaded execution.
 //!
 //! Exposes the cross-core SIO surface — inter-core FIFOs, spinlocks,
-//! doorbells, machine timer — as a set of atomic-backed accessors. Per-core
-//! state (divider, interpolators) is NOT carried here: those live on the
-//! per-core bus view in Phase 3 and never need inter-thread synchronisation.
+//! doorbells and machine timer. Each core keeps its own INTERP and TMDS state.
 //!
 //! See `wrk_docs/2026.04.17 - LLD - Threaded Dual-Core Phase 2 V4.md` §3.
 //!

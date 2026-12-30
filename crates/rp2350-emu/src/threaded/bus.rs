@@ -26,7 +26,7 @@
 //! - Wiring into the `Emulator` struct or `ThreadedEmulator::from_emulator`
 //!   — that lands in Stage 6.
 //! - Worker-body `core_worker_body` / `pio_worker_body` loops — Stage 7.
-//! - DIV/INTERP intercept on `CortexM33` (already done in Stage 3).
+//! - The core handles INTERP and TMDS.
 //!
 //! ## STREX note
 //!
@@ -760,13 +760,12 @@ impl WorkerBus {
         (base & !ext_mask) | (ext_val & ext_mask)
     }
 
-    /// SIO (`0xD`) read32. DIV/INTERP (offsets 0x060..=0x0FC) are
-    /// intercepted on `CortexM33` and never reach here.
+    /// The core handles INTERP and TMDS reads before the shared bus.
     fn sio_read32(&mut self, addr: u32, core: u8) -> u32 {
         let reg_offset = addr & 0xFFF;
         debug_assert!(
             !crate::core::PerCoreSio::owns_offset(reg_offset),
-            "DIV/INTERP addr 0x{:08X} reached WorkerBus::read32 — use CortexM33::bus_read32 wrapper",
+            "Core-local SIO address 0x{:08X} reached WorkerBus::read32",
             addr
         );
 
@@ -814,7 +813,7 @@ impl WorkerBus {
         debug_assert!(
             !crate::core::PerCoreSio::owns_offset(reg_offset)
                 || crate::sio::released_spinlock(reg_offset).is_some(),
-            "DIV/INTERP addr 0x{:08X} reached WorkerBus::write32 — use CortexM33::bus_write32 wrapper",
+            "Core-local SIO address 0x{:08X} reached WorkerBus::write32",
             addr
         );
 

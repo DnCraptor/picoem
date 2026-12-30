@@ -20112,7 +20112,9 @@ mod stage7_core_mod_coverage {
 
     #[test]
     fn percoresio_owns_offset_range() {
-        assert!(PerCoreSio::owns_offset(0x060));
+        assert!(!PerCoreSio::owns_offset(0x060));
+        assert!(!PerCoreSio::owns_offset(0x07f));
+        assert!(PerCoreSio::owns_offset(0x080));
         assert!(PerCoreSio::owns_offset(0x0FC));
         assert!(!PerCoreSio::owns_offset(0x05F));
         assert!(!PerCoreSio::owns_offset(0x100));
@@ -20129,22 +20131,6 @@ mod stage7_core_mod_coverage {
         let mut s = PerCoreSio::default();
         s.write32(0x050, 0xDEAD);
         assert_eq!(s.read32(0x050), 0);
-    }
-
-    #[test]
-    fn percoresio_divider_result_read_unknown_offset_returns_zero() {
-        // divider_result_read's match has 0x070 and 0x074 arms and _ => return 0;
-        // this path is reached only internally, but reading 0x078 while dirty
-        // doesn't go through that function — verify the dirty-counter
-        // advancement works across both offsets instead.
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 100);
-        s.write32(0x064, 7);
-        let _ = s.read32(0x070);
-        let _ = s.read32(0x074);
-        // dirty should have cleared after both reads.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x2, 0);
     }
 
     #[test]
@@ -20247,19 +20233,17 @@ mod stage7_core_mod_coverage {
     }
 
     #[test]
-    fn bus_access_sio_local_narrow() {
+    fn narrow_access_to_reserved_divider_offsets() {
         let atomics = Arc::new(CoreAtomics::default());
         let mut cpu = CortexM33::new(0, Arc::clone(&atomics));
         let mut bus = Bus::with_atomics(atomics);
-        // DIV_QUOTIENT direct write.
-        cpu.bus_write32(0xD000_0070, 0xDEAD_BEEF, &mut bus);
-        // Read8 / Read16 covered.
-        assert_eq!(cpu.bus_read8(0xD000_0070, &mut bus), 0xEF);
-        assert_eq!(cpu.bus_read16(0xD000_0072, &mut bus), 0xDEAD);
-        // Write8 / Write16 are dropped.
-        cpu.bus_write8(0xD000_0070, 0x42, &mut bus);
-        cpu.bus_write16(0xD000_0070, 0x0000, &mut bus);
-        assert_eq!(cpu.bus_read32(0xD000_0070, &mut bus), 0xDEAD_BEEF);
+        // The RP2040 divider addresses are reserved on RP2350.
+        cpu.bus_write32(0xd000_0070, 0xdead_beef, &mut bus);
+        assert_eq!(cpu.bus_read8(0xd000_0070, &mut bus), 0);
+        assert_eq!(cpu.bus_read16(0xd000_0072, &mut bus), 0);
+        cpu.bus_write8(0xd000_0070, 0x42, &mut bus);
+        cpu.bus_write16(0xd000_0070, 0xffff, &mut bus);
+        assert_eq!(cpu.bus_read32(0xd000_0070, &mut bus), 0);
     }
 
     #[test]
@@ -23160,10 +23144,8 @@ mod stage8_workerbus_smoke {
     }
 
     #[test]
-    fn bus_wrappers_sio_local_div_write_read() {
-        // SIO DIV at 0xD000_0060 is the UDIV_DIVIDEND register in SIO-local.
+    fn threaded_divider_offsets_read_zero_after_a_store() {
         let (mut c, mut bus) = core_and_worker_bus();
-        // STR R0, [R1] → SIO DIV UDIV_DIVIDEND.
         narrow_at(&mut bus, 0x2000_8400, 0x6008);
         c.set_reg(0, 100);
         c.set_reg(1, 0xD000_0060);
@@ -23174,8 +23156,7 @@ mod stage8_workerbus_smoke {
         narrow_at(&mut bus, 0x2000_8410, 0x680A);
         c.regs.set_pc(0x2000_8410);
         c.step_no_atomics(&mut bus);
-        // Whatever the DIV register returns — we just want the code path.
-        let _ = c.reg(2);
+        assert_eq!(c.reg(2), 0);
     }
 
     #[test]
@@ -28916,7 +28897,7 @@ mod stage3_dma_residue {
 
 mod core_mod_branches {
     use crate::bus::Bus;
-    use crate::core::{CortexM33, Fault, PerCoreSio};
+    use crate::core::{CortexM33, Fault};
     use crate::threaded::CoreAtomics;
     use std::sync::Arc;
 
@@ -28927,119 +28908,6 @@ mod core_mod_branches {
         let cpu = CortexM33::new(0, Arc::clone(&atomics));
         let bus = Bus::with_atomics(atomics);
         (cpu, bus)
-    }
-
-    // -------------------------------------------------------------------
-    // PerCoreSio div CSR (offset 0x078): bit 1 (DIRTY) tracking
-    // -------------------------------------------------------------------
-
-    /// CSR readback at 0x078 with a fresh (clean) divider — DIRTY=0.
-    /// Targets the `else` arm of the dirty-bit conditional in
-    /// `PerCoreSio::read32` for the 0x078 CSR.
-    #[test]
-    fn percoresio_csr_clean_dirty_bit_zero() {
-        let mut s = PerCoreSio::default();
-        // No write yet → dirty=false. CSR low bits: READY=1, DIRTY=0.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x3, 0x1, "READY=1, DIRTY=0 on a fresh divider");
-    }
-
-    /// CSR readback at 0x078 immediately after a divide — DIRTY=1.
-    /// Pairs with the test above to lock the true branch.
-    #[test]
-    fn percoresio_csr_dirty_bit_set_after_compute() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 100);
-        s.write32(0x064, 7);
-        // DIRTY (bit 1) must be set, and READY (bit 0) is always 1.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x3, 0x3, "READY=1, DIRTY=1 right after a divide");
-    }
-
-    /// `divider_result_read` increments `reads_pending` exactly once on the
-    /// first read, then clears DIRTY on the second. Targets:
-    ///   line 107 — `if d.dirty { ... }` true arm
-    ///   line 109 — `if d.reads_pending >= 2 { ... }` true arm.
-    #[test]
-    fn percoresio_dirty_clears_only_after_two_reads() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 42);
-        s.write32(0x064, 6); // 42 / 6 = 7
-        // First read: returns the value and increments reads_pending; DIRTY
-        // remains set (line 107 hit, line 109 false).
-        assert_eq!(s.read32(0x070), 7);
-        assert_eq!(s.read32(0x078) & 0x2, 0x2, "DIRTY still set after one read");
-        // Second read: line 109 true → clears DIRTY.
-        assert_eq!(s.read32(0x074), 0);
-        assert_eq!(s.read32(0x078) & 0x2, 0x0, "DIRTY cleared after second read");
-    }
-
-    /// `divider_result_read` on a non-dirty divider does NOT increment
-    /// `reads_pending` — targets the false arm of line 107
-    /// (`if d.dirty`).
-    #[test]
-    fn percoresio_dirty_false_arm_no_increment() {
-        let mut s = PerCoreSio::default();
-        // Direct write to QUOTIENT then immediately drain the dirty flag
-        // by reading both halves. Now further reads stay non-dirty.
-        s.write32(0x070, 0x1234);
-        let _ = s.read32(0x070); // first read while dirty
-        let _ = s.read32(0x074); // second read clears dirty
-        // Subsequent reads must not panic and must keep DIRTY clear (the
-        // dirty=false branch on line 107).
-        let _ = s.read32(0x070);
-        assert_eq!(s.read32(0x078) & 0x2, 0x0);
-    }
-
-    // -------------------------------------------------------------------
-    // PerCoreSio compute_division: divisor==0 / signed / unsigned arms
-    // -------------------------------------------------------------------
-
-    /// Targets line 159 (`if d.divisor == 0`) true arm via the unsigned
-    /// path → quotient = 0xFFFF_FFFF; the signed=false branch is taken.
-    #[test]
-    fn compute_division_unsigned_div_by_zero() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 0xCAFE); // unsigned dividend
-        s.write32(0x064, 0); // divisor = 0 — triggers unsigned compute
-        assert_eq!(s.read32(0x070), 0xFFFF_FFFF);
-        assert_eq!(s.read32(0x074), 0xCAFE);
-    }
-
-    /// Targets line 161 (`if d.signed`) true arm + line 163 inner ternary
-    /// for negative dividend.
-    #[test]
-    fn compute_division_signed_div_by_zero_negative_dividend() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, (-7i32) as u32); // signed dividend, negative
-        s.write32(0x06C, 0); // divisor = 0 — triggers signed compute
-        // negative dividend / 0 → quotient = 1 (per RP2350 silicon).
-        assert_eq!(s.read32(0x070), 1);
-        assert_eq!(s.read32(0x074) as i32, -7);
-    }
-
-    /// Targets line 163 ternary FALSE arm (positive dividend) for signed
-    /// div-by-zero.
-    #[test]
-    fn compute_division_signed_div_by_zero_positive_dividend() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, 5);
-        s.write32(0x06C, 0);
-        // positive dividend / 0 → quotient = -1.
-        assert_eq!(s.read32(0x070) as i32, -1);
-        assert_eq!(s.read32(0x074), 5);
-    }
-
-    /// Targets line 172 (`} else if d.signed`) — non-zero divisor, signed
-    /// path with negative dividend (covers wrapping_div / wrapping_rem).
-    #[test]
-    fn compute_division_signed_nonzero_negative() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, (-100i32) as u32);
-        s.write32(0x06C, (-7i32) as u32);
-        // -100 / -7 = 14 remainder -100 - (14*-7) = -100+98 = -2.
-        assert_eq!(s.read32(0x070), 14);
-        assert_eq!(s.read32(0x074) as i32, -2);
     }
 
     // -------------------------------------------------------------------
@@ -29148,29 +29016,21 @@ mod core_mod_branches {
         bus.set_mmio_trace_sink(None);
     }
 
-    /// Narrow accesses to SIO_LOCAL with trace on — drives the
-    /// `Self::is_sio_local(addr)` true arm + the trace-on subarm in
-    /// `bus_read16` (line 858, 863) and `bus_write16` (line 897) and
-    /// `bus_write8` (line 941). DIV_QUOTIENT (0xD000_0070) is the
-    /// canonical target.
     #[test]
     fn bus_narrow_sio_local_with_trace() {
         let (mut cpu, mut bus) = make_env();
-        cpu.bus_write32(0xD000_0070, 0xDEAD_BEEF, &mut bus);
+        let base = 0xd000_0088;
+        cpu.bus_write32(base, 0xdead_beef, &mut bus);
         bus.mmio_trace_enabled = true;
-        let sink = Vec::<u8>::new();
-        bus.set_mmio_trace_sink(Some(Box::new(sink)));
-        // 16-bit read at offset 0 (low half) and offset 2 (high half).
-        assert_eq!(cpu.bus_read16(0xD000_0070, &mut bus), 0xBEEF);
-        assert_eq!(cpu.bus_read16(0xD000_0072, &mut bus), 0xDEAD);
-        // 8-bit reads — covers each byte lane.
-        assert_eq!(cpu.bus_read8(0xD000_0070, &mut bus), 0xEF);
-        assert_eq!(cpu.bus_read8(0xD000_0073, &mut bus), 0xDE);
-        // Narrow writes to SIO_LOCAL are silently dropped (pre-Stage-3
-        // semantics) — ensure value is preserved.
-        cpu.bus_write16(0xD000_0070, 0x0000, &mut bus);
-        cpu.bus_write8(0xD000_0070, 0x00, &mut bus);
-        assert_eq!(cpu.bus_read32(0xD000_0070, &mut bus), 0xDEAD_BEEF);
+        bus.set_mmio_trace_sink(Some(Box::new(Vec::<u8>::new())));
+        assert_eq!(cpu.bus_read16(base, &mut bus), 0xbeef);
+        assert_eq!(cpu.bus_read16(base + 2, &mut bus), 0xdead);
+        assert_eq!(cpu.bus_read8(base, &mut bus), 0xef);
+        assert_eq!(cpu.bus_read8(base + 3, &mut bus), 0xde);
+        cpu.bus_write16(base, 0x8591, &mut bus);
+        assert_eq!(cpu.bus_read32(base, &mut bus), 0x8591_8591);
+        cpu.bus_write8(base, 0x53, &mut bus);
+        assert_eq!(cpu.bus_read32(base, &mut bus), 0x5353_5353);
         bus.mmio_trace_enabled = false;
         bus.set_mmio_trace_sink(None);
     }

@@ -157,8 +157,7 @@ impl Sio {
     }
 
     /// Explicitly reset all SIO state. Called from `Emulator::reset()`.
-    /// Per-core DIV/INTERP state (`PerCoreSio`) is cleared on the
-    /// individual `CortexM33`s in `Emulator::reset` — not here.
+    /// Each core resets its own interpolators and TMDS encoder.
     pub fn reset(&mut self) {
         self.gpio_out = 0;
         self.gpio_oe = 0;
@@ -179,10 +178,7 @@ impl Sio {
     }
 
     /// 32-bit register read. `offset` is already masked to 12 bits by Bus.
-    /// GPIO_IN (0x004) and GPIO_HI_IN (0x008) are handled by Bus before
-    /// calling this; DIV and INTERP (0x060..=0x0FC) are intercepted on
-    /// `CortexM33` into `sio_local` and never reach here (Phase 3
-    /// Stage 3, LLD V7 §6).
+    /// The bus handles GPIO inputs. The core handles INTERP and TMDS reads.
     pub fn read32(&mut self, offset: u32, core: usize) -> u32 {
         match offset {
             0x000 => core as u32,   // CPUID
@@ -195,9 +191,6 @@ impl Sio {
             0x058 => self.fifo_rd(core),
             // Spinlocks
             0x05C => self.spinlock_bits, // SPINLOCK_ST
-            // DIV (0x060..0x078) and INTERP (0x080..0x0FC) are per-core
-            // state on `PerCoreSio`; intercepted by `CortexM33::bus_read32`
-            // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
             0x100..=0x17F => self.spinlock_read(offset),
             // Doorbells
             0x180 | 0x184 => self.doorbell_pending[1 - core] as u32,
@@ -216,9 +209,7 @@ impl Sio {
     }
 
     /// 32-bit register write. `offset` is already masked to 12 bits by Bus.
-    /// DIV and INTERP (0x060..=0x0FC) are intercepted on `CortexM33` and
-    /// never reach here — see [`Self::read32`] for the Phase 3 Stage 3
-    /// split.
+    /// The core also forwards TMDS writes here for the RP2350-E2 spinlock release.
     pub fn write32(&mut self, offset: u32, val: u32, core: usize) {
         if let Some(id) = released_spinlock(offset) {
             self.spinlock_bits &= !(1u32 << id);
@@ -247,9 +238,6 @@ impl Sio {
             // FIFO
             0x050 => self.fifo_st_write(val, core),
             0x054 => self.fifo_wr(val, core),
-            // DIV (0x060..0x078) and INTERP (0x080..0x0FC) are per-core
-            // state on `PerCoreSio`; intercepted by `CortexM33::bus_write32`
-            // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
             0x180 => self.doorbell_pending[1 - core] |= val as u8,
             0x184 => self.doorbell_pending[1 - core] &= !(val as u8),
             0x188 => self.doorbell_pending[core] |= val as u8,
@@ -547,14 +535,6 @@ impl Default for Sio {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- Integer divider tests (RP2350 RAZ/WI — §3.1.7) ----
-    //
-    // Per-core divider state lives on `PerCoreSio` (Phase 3 Stage 3 —
-    // LLD V7 §6). `CortexM33::bus_read32`/`bus_write32` intercepts the
-    // 0x060..=0x078 window, so writes/reads direct to `Sio` fall through
-    // to the catch-all `_ => 0` / `_ => {}` arms: the tests below
-    // exercise that Sio itself never stores anything at divider offsets.
 
     /// All divider-range offsets read as 0 regardless of prior writes.
     #[test]

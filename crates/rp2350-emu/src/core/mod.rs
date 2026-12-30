@@ -16,8 +16,6 @@ pub mod registers;
 
 use std::sync::Arc;
 
-use picoem_common::Divider;
-
 use crate::bus::Bus;
 use crate::bus::ppb::Ppb;
 use crate::threaded::CoreAtomics;
@@ -36,10 +34,9 @@ pub use registers::Registers;
 // through `sio::interp::Interp`.
 pub use crate::sio::Interp;
 
-/// The divider, interpolators and TMDS encoder are local to each core.
+/// The interpolators and TMDS encoder are local to each core.
 #[derive(Default)]
 pub struct PerCoreSio {
-    pub divider: Divider,
     pub interp: [Interp; 2],
     tmds: crate::sio::tmds::Tmds,
 }
@@ -49,15 +46,6 @@ impl PerCoreSio {
     pub fn read32(&mut self, offset: u32) -> u32 {
         match offset {
             0x1C0..=0x1E4 => self.tmds.read(offset),
-            // Integer divider (0x060–0x078)
-            0x060 | 0x068 => self.divider.dividend,
-            0x064 | 0x06C => self.divider.divisor,
-            0x070 | 0x074 => self.divider_result_read(offset),
-            0x078 => {
-                let ready = 1u32;
-                let dirty = if self.divider.dirty { 2 } else { 0 };
-                ready | dirty
-            }
             // Interpolators (0x080–0x0FC) — live arithmetic per §2.7.
             0x080..=0x0BC => {
                 let off = offset - 0x080;
@@ -75,7 +63,6 @@ impl PerCoreSio {
     pub fn write32(&mut self, offset: u32, val: u32) {
         match offset {
             0x1C0..=0x1E4 => self.tmds.write(offset, val),
-            0x060..=0x078 => self.divider_write(offset, val),
             0x080..=0x0BC => {
                 let off = offset - 0x080;
                 // SIO lives in bus region 0xD with no APB alias encoding;
@@ -93,7 +80,7 @@ impl PerCoreSio {
     /// True if the core handles this SIO offset locally.
     #[inline]
     pub fn owns_offset(offset: u32) -> bool {
-        matches!(offset & !3, 0x060..=0x0FC | 0x1C0..=0x1E4)
+        matches!(offset & !3, 0x080..=0x0FC | 0x1C0..=0x1E4)
     }
 
     #[inline]
@@ -130,109 +117,20 @@ impl PerCoreSio {
     ) {
         let offset = addr & 0xffc;
         // INTERP and TMDS latch the full bus on narrow writes (section 2.1.5).
-        if offset >= 0x080 || size == 4 {
-            let word = match size {
-                1 => (val & 0xff) * 0x0101_0101,
-                2 => (val & 0xffff) * 0x0001_0001,
-                _ => val,
-            };
-            self.write32(offset, word);
-            if offset >= 0x1c0 {
-                // The shared SIO handles the RP2350-E2 lock release and the trace.
-                bus.write32(addr & !3, word, core);
-                return;
-            }
+        let word = match size {
+            1 => (val & 0xff) * 0x0101_0101,
+            2 => (val & 0xffff) * 0x0001_0001,
+            _ => val,
+        };
+        self.write32(offset, word);
+        if offset >= 0x1c0 {
+            // The shared SIO handles the RP2350-E2 lock release and the trace.
+            bus.write32(addr & !3, word, core);
+            return;
         }
         if bus.mmio_trace_enabled() {
             bus.emit_mmio_trace('W', size, addr, val, core);
         }
-    }
-
-    /// Read quotient or remainder, advancing the `reads_pending` counter.
-    /// Clears DIRTY after both quotient and remainder have been read.
-    fn divider_result_read(&mut self, offset: u32) -> u32 {
-        let d = &mut self.divider;
-        let val = match offset {
-            0x070 => d.quotient,
-            0x074 => d.remainder,
-            _ => return 0,
-        };
-        if d.dirty {
-            d.reads_pending += 1;
-            if d.reads_pending >= 2 {
-                d.dirty = false;
-                d.reads_pending = 0;
-            }
-        }
-        val
-    }
-
-    fn divider_write(&mut self, offset: u32, val: u32) {
-        let d = &mut self.divider;
-        match offset {
-            0x060 => {
-                // DIV_UDIVIDEND
-                d.dividend = val;
-                d.signed = false;
-            }
-            0x064 => {
-                // DIV_UDIVISOR — triggers unsigned computation
-                d.divisor = val;
-                d.signed = false;
-                Self::compute_division(d);
-            }
-            0x068 => {
-                // DIV_SDIVIDEND
-                d.dividend = val;
-                d.signed = true;
-            }
-            0x06C => {
-                // DIV_SDIVISOR — triggers signed computation
-                d.divisor = val;
-                d.signed = true;
-                Self::compute_division(d);
-            }
-            0x070 => {
-                // DIV_QUOTIENT (direct set)
-                d.quotient = val;
-                d.dirty = true;
-                d.reads_pending = 0;
-            }
-            0x074 => {
-                // DIV_REMAINDER (direct set)
-                d.remainder = val;
-                d.dirty = true;
-                d.reads_pending = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn compute_division(d: &mut Divider) {
-        if d.divisor == 0 {
-            // Division by zero (RP2350 behavior)
-            if d.signed {
-                let dividend_signed = d.dividend as i32;
-                d.quotient = if dividend_signed < 0 {
-                    1u32
-                } else {
-                    (-1i32) as u32
-                };
-            } else {
-                d.quotient = 0xFFFF_FFFF;
-            }
-            d.remainder = d.dividend;
-        } else if d.signed {
-            let a = d.dividend as i32;
-            let b = d.divisor as i32;
-            d.quotient = a.wrapping_div(b) as u32;
-            d.remainder = a.wrapping_rem(b) as u32;
-        } else {
-            d.quotient = d.dividend.wrapping_div(d.divisor);
-            d.remainder = d.dividend.wrapping_rem(d.divisor);
-        }
-        d.dirty = true;
-        d.reads_pending = 0;
     }
 }
 
@@ -1169,94 +1067,24 @@ impl Default for CortexM33 {
 mod tests {
     use super::*;
 
-    // ---- Integer divider tests (Phase 3 Stage 3 — migrated from
-    // `sio::tests` when DIV moved to `PerCoreSio`). These exercise
-    // the storage+compute semantics directly on `PerCoreSio`, matching
-    // the pre-Stage-3 assertions on `Sio::read32/write32`. ----
-
     #[test]
-    fn divider_unsigned_basic() {
-        let mut s = PerCoreSio::default();
-        // 100 / 7 = 14 remainder 2
-        s.write32(0x060, 100); // DIV_UDIVIDEND
-        s.write32(0x064, 7); // DIV_UDIVISOR
-        assert_eq!(s.read32(0x070), 14);
-        assert_eq!(s.read32(0x074), 2);
-    }
-
-    #[test]
-    fn divider_signed_basic() {
-        let mut s = PerCoreSio::default();
-        // -100 / 7 = -14 remainder -2
-        s.write32(0x068, (-100i32) as u32); // DIV_SDIVIDEND
-        s.write32(0x06C, 7); // DIV_SDIVISOR
-        assert_eq!(s.read32(0x070) as i32, -14);
-        assert_eq!(s.read32(0x074) as i32, -2);
-    }
-
-    #[test]
-    fn divider_signed_negative_divisor() {
-        let mut s = PerCoreSio::default();
-        // 100 / -7 = -14 remainder 2
-        s.write32(0x068, 100);
-        s.write32(0x06C, (-7i32) as u32);
-        assert_eq!(s.read32(0x070) as i32, -14);
-        assert_eq!(s.read32(0x074) as i32, 2);
-    }
-
-    #[test]
-    fn divider_unsigned_div_by_zero() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 42); // dividend = 42
-        s.write32(0x064, 0); // divisor = 0
-        assert_eq!(s.read32(0x070), 0xFFFF_FFFF);
-        assert_eq!(s.read32(0x074), 42);
-    }
-
-    #[test]
-    fn divider_signed_div_by_zero_positive() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, 42); // dividend = 42 (positive)
-        s.write32(0x06C, 0); // divisor = 0
-        // positive dividend / 0 → quotient = -1
-        assert_eq!(s.read32(0x070) as i32, -1);
-        assert_eq!(s.read32(0x074), 42);
-    }
-
-    #[test]
-    fn divider_signed_div_by_zero_negative() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, (-42i32) as u32); // dividend = -42
-        s.write32(0x06C, 0); // divisor = 0
-        // negative dividend / 0 → quotient = 1
-        assert_eq!(s.read32(0x070), 1);
-        assert_eq!(s.read32(0x074), (-42i32) as u32);
-    }
-
-    #[test]
-    fn divider_dirty_flag_clear_after_both_reads() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 100);
-        s.write32(0x064, 7);
-        // CSR should show DIRTY (bit 1) and READY (bit 0)
-        assert_eq!(s.read32(0x078) & 0x3, 0x3);
-        // Read quotient — still dirty
-        s.read32(0x070);
-        assert_eq!(s.read32(0x078) & 0x2, 0x2);
-        // Read remainder — dirty should clear
-        s.read32(0x074);
-        assert_eq!(s.read32(0x078) & 0x2, 0x0);
-        // READY always 1
-        assert_eq!(s.read32(0x078) & 0x1, 0x1);
-    }
-
-    #[test]
-    fn divider_direct_write_quotient_remainder() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x070, 0xDEAD);
-        s.write32(0x074, 0xBEEF);
-        assert_eq!(s.read32(0x070), 0xDEAD);
-        assert_eq!(s.read32(0x074), 0xBEEF);
+    fn rp2040_divider_offsets_read_zero_on_rp2350_a2() {
+        let atomics = Arc::new(CoreAtomics::default());
+        let mut core = CortexM33::new(0, Arc::clone(&atomics));
+        let mut bus = Bus::with_atomics(atomics);
+        for pass in 0..2 {
+            if pass == 1 {
+                core.bus_write32(0xd000_0060, 61, &mut bus);
+                core.bus_write32(0xd000_0064, 5, &mut bus);
+            }
+            for addr in (0xd000_0060..0xd000_0080).step_by(4) {
+                assert_eq!(
+                    core.bus_read32(addr, &mut bus),
+                    0,
+                    "pass={pass} addr={addr:#x}"
+                );
+            }
+        }
     }
 
     // ---- Interpolator tests (migrated from `sio::tests`) ----
@@ -1338,19 +1166,6 @@ mod tests {
         assert_eq!(a.bus_read32(ctrl + 12, &mut bus0), 0x370d_c370);
     }
 
-    // ---- DIV/INTERP per-core isolation on CortexM33 ----
-
-    /// New Stage-3 regression test. Replaces the pre-Stage-3
-    /// `Sio::divider_per_core_isolation` and `interp_per_core_isolation`
-    /// assertions — now each core carries its own `PerCoreSio`, so the
-    /// check moves from "one `Sio`, two cores" to "two cores, two
-    /// `PerCoreSio`s, shared `CoreAtomics`".
-    ///
-    /// Drives the full MMIO intercept path (`bus_write32` / `bus_read32`
-    /// at `0xD000_00XX`) rather than poking `sio_local` directly — the
-    /// latter would also pass under aliased storage. This proves the
-    /// intercept routes DIV/INTERP accesses to the per-core bank the
-    /// emulator actually uses in production.
     #[test]
     fn per_core_sio_is_independent() {
         let atomics = Arc::new(CoreAtomics::default());
@@ -1358,89 +1173,18 @@ mod tests {
         let mut core1 = CortexM33::new(1, Arc::clone(&atomics));
         let mut bus = Bus::with_atomics(Arc::clone(&atomics));
 
-        // Core 0: 100 / 10 = 10 remainder 0 — all via MMIO.
-        core0.bus_write32(0xD000_0060, 100, &mut bus); // DIV_UDIVIDEND
-        core0.bus_write32(0xD000_0064, 10, &mut bus); // DIV_UDIVISOR (triggers compute)
-
-        // Core 1 has not touched DIV yet — its quotient must still be
-        // 0 (POR default). If storage were aliased, core 1 would see
-        // core 0's quotient of 10 through the intercept.
-        assert_eq!(
-            core1.bus_read32(0xD000_0070, &mut bus),
-            0,
-            "core 1's quotient must be independent of core 0's divide"
-        );
-
-        // Core 0's MMIO-read quotient / remainder.
-        assert_eq!(core0.bus_read32(0xD000_0070, &mut bus), 10);
-        assert_eq!(core0.bus_read32(0xD000_0074, &mut bus), 0);
-
-        // Core 1 does its own divide via MMIO: 99 / 9 = 11.
-        core1.bus_write32(0xD000_0060, 99, &mut bus);
-        core1.bus_write32(0xD000_0064, 9, &mut bus);
-        assert_eq!(core1.bus_read32(0xD000_0070, &mut bus), 11);
-
-        // Core 0's quotient is unchanged by core 1's concurrent divide.
-        // (Reads of the DIV result are non-destructive on the value.)
-        assert_eq!(core0.bus_read32(0xD000_0070, &mut bus), 10);
-
-        // Same independence check for INTERP storage, again via MMIO.
         core0.bus_write32(0xD000_0080, 0xAAAA_AAAA, &mut bus); // INTERP0_ACCUM0 core 0
         core1.bus_write32(0xD000_0080, 0xBBBB_BBBB, &mut bus); // INTERP0_ACCUM0 core 1
         assert_eq!(core0.bus_read32(0xD000_0080, &mut bus), 0xAAAA_AAAA);
         assert_eq!(core1.bus_read32(0xD000_0080, &mut bus), 0xBBBB_BBBB);
     }
 
-    /// Narrow (8/16-bit) intercept coverage. Proves `bus_read8`,
-    /// `bus_read16`, `bus_write8`, `bus_write16` route DIV/INTERP
-    /// addresses through the per-core intercept and preserve the
-    /// pre-Stage-3 `Bus` semantics for narrow accesses:
-    ///   - read16 / read8 synthesize bytes from the containing 32-bit
-    ///     register (same as `Bus::read16/read8` 0xD arm used to do).
-    ///   - narrow writes replicate on the interpolators. The divider ignores them.
     #[test]
     fn per_core_sio_width_intercept() {
         let atomics = Arc::new(CoreAtomics::default());
         let mut core = CortexM33::new(0, Arc::clone(&atomics));
         let mut bus = Bus::with_atomics(Arc::clone(&atomics));
 
-        // Seed a known word at DIV_QUOTIENT via the wide write (direct
-        // port — see `PerCoreSio::divider_write` 0x070 arm). The low
-        // halfword is 0xBEEF, the high halfword 0xDEAD.
-        core.bus_write32(0xD000_0070, 0xDEAD_BEEF, &mut bus);
-
-        // read16: low half at +0 returns 0xBEEF; high half at +2 returns 0xDEAD.
-        assert_eq!(core.bus_read16(0xD000_0070, &mut bus), 0xBEEF);
-        assert_eq!(core.bus_read16(0xD000_0072, &mut bus), 0xDEAD);
-
-        // read8: byte 0..3 of the little-endian word.
-        assert_eq!(core.bus_read8(0xD000_0070, &mut bus), 0xEF);
-        assert_eq!(core.bus_read8(0xD000_0071, &mut bus), 0xBE);
-        assert_eq!(core.bus_read8(0xD000_0072, &mut bus), 0xAD);
-        assert_eq!(core.bus_read8(0xD000_0073, &mut bus), 0xDE);
-
-        // write16: must be silently dropped — the word is unchanged.
-        core.bus_write16(0xD000_0070, 0x1234, &mut bus);
-        assert_eq!(
-            core.bus_read32(0xD000_0070, &mut bus),
-            0xDEAD_BEEF,
-            "bus_write16 at a DIV offset must be silently dropped \
-             (pre-Stage-3 Bus semantics)"
-        );
-
-        // write8: also silently dropped.
-        core.bus_write8(0xD000_0070, 0x42, &mut bus);
-        core.bus_write8(0xD000_0073, 0x99, &mut bus);
-        assert_eq!(
-            core.bus_read32(0xD000_0070, &mut bus),
-            0xDEAD_BEEF,
-            "bus_write8 at a DIV offset must be silently dropped \
-             (pre-Stage-3 Bus semantics)"
-        );
-
-        // Same round-trip for an INTERP register, to confirm the
-        // intercept covers both DIV (0x060..=0x07C) and INTERP
-        // (0x080..=0x0FC) sub-ranges.
         core.bus_write32(0xD000_0080, 0xCAFE_F00D, &mut bus);
         assert_eq!(core.bus_read16(0xD000_0080, &mut bus), 0xF00D);
         assert_eq!(core.bus_read16(0xD000_0082, &mut bus), 0xCAFE);

@@ -489,7 +489,7 @@ pub struct Bus {
     /// When flash is loaded, returns pseudo-random noise to simulate
     /// QSPI pin activity (the bootrom samples this to detect flash).
     pub(crate) gpio_hi_noise_state: u32,
-    /// Single-cycle IO block (GPIO, CPUID, spinlocks, FIFO, divider, etc.).
+    /// Shared single-cycle IO registers.
     pub sio: Sio,
     /// Three PIO blocks (PIO0, PIO1, PIO2).
     pub pio: [PioBlock; 3],
@@ -1987,7 +1987,7 @@ impl Bus {
                 let word_offset = reg_offset & !3;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(word_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read8 — use CortexM33::bus_read8 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read8",
                     addr
                 );
                 let word = match word_offset {
@@ -2023,7 +2023,7 @@ impl Bus {
         let region = addr >> 28;
         debug_assert!(
             region != 0xD || !crate::core::PerCoreSio::owns_offset(addr & 0xFFF),
-            "DIV/INTERP addr 0x{:08X} reached Bus::write8 — use CortexM33::bus_write8 wrapper",
+            "Core-local SIO address 0x{:08X} reached Bus::write8",
             addr
         );
         let alias = (addr >> 12) & 3;
@@ -2767,7 +2767,7 @@ impl Bus {
                 let word_offset = reg_offset & !3;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(word_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read16 — use CortexM33::bus_read16 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read16",
                     addr
                 );
                 let word = match word_offset {
@@ -2807,7 +2807,7 @@ impl Bus {
         );
         debug_assert!(
             addr >> 28 != 0xD || !crate::core::PerCoreSio::owns_offset(addr & 0xFFF),
-            "DIV/INTERP addr 0x{:08X} reached Bus::write16 — use CortexM33::bus_write16 wrapper",
+            "Core-local SIO address 0x{:08X} reached Bus::write16",
             addr
         );
         // RV32A: invalidate any LR/SC reservation that covers this word
@@ -3409,7 +3409,7 @@ impl Bus {
                 let reg_offset = addr & 0xFFF;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(reg_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read32 — use CortexM33::bus_read32 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read32",
                     addr
                 );
                 match reg_offset {
@@ -3622,7 +3622,7 @@ impl Bus {
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(reg_offset)
                         || crate::sio::released_spinlock(reg_offset).is_some(),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::write32 — use CortexM33::bus_write32 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::write32",
                     addr
                 );
                 self.sio.write32(reg_offset, val, core as usize);

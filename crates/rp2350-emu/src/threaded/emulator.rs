@@ -292,12 +292,7 @@ impl ThreadedEmulator {
             atomics.event_flag[receiver].store(true, std::sync::atomic::Ordering::Release);
         }
 
-        // Per-core DIV / INTERP (`PerCoreSio`) already live on each
-        // `CortexM33` post-Stage-3, so there is nothing to copy from
-        // `Sio` into `core*.sio_local` here. Touching the field would
-        // erase the already-populated per-core divider / interpolator
-        // state.
-
+        // Keep each core's INTERP and TMDS state when it moves to the worker.
         let peripherals = Arc::new(Peripherals {
             clocks: Mutex::new(ClocksState {
                 clk_ref_ctrl,
