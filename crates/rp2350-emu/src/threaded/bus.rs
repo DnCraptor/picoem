@@ -98,10 +98,7 @@ pub struct WorkerBus {
     active_pc: u32,
     burst_mode: bool,
     extra_wait_states: u32,
-    /// Sequential-fetch tracking for bank 2/6 penalty (silicon fidelity
-    /// fix from test_silicon baseline campaign 2026-04-16; see
-    /// `core/decode.rs::decode_execute`). Initialised to `u32::MAX` so
-    /// the first fetch is non-sequential.
+    /// Address of the last instruction halfword for sequential fetch accounting.
     last_fetch_addr: u32,
     /// SRAM / ROM / XIP write addresses queued this instruction.
     /// Drained by the worker loop after each `core.step`.

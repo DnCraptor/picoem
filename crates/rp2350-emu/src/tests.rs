@@ -775,7 +775,7 @@ fn branch_cond_taken() {
     // 1101_0000_00000011 = 0xD003
     let cy = c.execute_one(0xD003);
     assert_eq!(c.regs.pc(), 0x100A); // read_pc()=0x1004, +6=0x100A
-    assert_eq!(cy, 1); // taken — M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -805,7 +805,7 @@ fn bl_forward() {
     assert_eq!(c.regs.lr(), 0x1005);
     // target = read_pc() + 100 = 0x1004 + 100 = 0x1068
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1046,7 +1046,7 @@ fn thumb32_bl_routes_through_branch_misc() {
     let cy = c.execute_one_wide(0xF000, 0xF832);
     assert_eq!(c.regs.lr(), 0x1005);
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1912,7 +1912,7 @@ fn b_w_cond_taken() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x1000 + 4 = 0x1004, target = 0x1004 + 100 = 0x1068
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1938,7 +1938,7 @@ fn b_w_cond_backward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x2000 + 4 = 0x2004, target = 0x2004 + (-50) = 0x1FD2
     assert_eq!(c.regs.pc(), 0x1FD2);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1954,7 +1954,7 @@ fn b_w_uncond_forward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x1000 + 4 = 0x1004, target = 0x1004 + 1000 = 0x13EC
     assert_eq!(c.regs.pc(), 0x13EC);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1966,7 +1966,7 @@ fn b_w_uncond_backward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x2000 + 4 = 0x2004, target = 0x2004 + (-100) = 0x1FA0
     assert_eq!(c.regs.pc(), 0x1FA0);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1982,7 +1982,7 @@ fn bl_still_works() {
     let cy = c.execute_one_wide(0xF000, 0xF832);
     assert_eq!(c.regs.lr(), 0x1005);
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -5725,8 +5725,6 @@ fn dual_core_extra_wait_states_no_pollution() {
 fn sram_bank2_read_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // Bank 2/6 penalty removed from data paths (modeled on instruction
-    // fetch only, conditional on sequentiality in decode.rs).
     let _ = bus.read32(0x2000_0008, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
 }
@@ -9224,10 +9222,7 @@ fn decode_cache_wide_boundary_invalidation() {
 }
 
 #[test]
-fn decode_cache_bank2_fetch_wait_preserved() {
-    // Code placed in SRAM bank 2: the fetch adds +1 extra wait state on
-    // each read. The returned cycle count from decode_execute must be
-    // identical on the first (populate) and second (hit) execution.
+fn decode_cache_has_no_static_sram_bank_penalty() {
     let (mut core, mut bus) = core_and_bus();
 
     // Bank 2 address: (offset >> 2) & 7 == 2 means offset 8, 40, 72, ...
@@ -9257,12 +9252,8 @@ fn decode_cache_bank2_fetch_wait_preserved() {
         c1, c2,
         "populate and hit must return identical cycle counts for bank-2 SRAM"
     );
-    assert!(c1 >= 2, "bank 2 fetch adds a wait state, so cycles >= 1+1");
-    assert_eq!(
-        core.decode_cache[cache_slot(pc)].fetch_wait,
-        1,
-        "fetch_wait for bank 2 is 1"
-    );
+    assert_eq!(c1, 1);
+    assert_eq!(core.decode_cache[cache_slot(pc)].fetch_wait, 0);
 }
 
 #[test]
@@ -11171,7 +11162,7 @@ mod stage1_execute_coverage {
         let cy = c.execute_one(0x4487);
         // result = read_pc() + R0 = 0x1004 + 0x10 = 0x1014; set_pc masks bit 0.
         assert_eq!(c.regs.pc(), 0x1014 & !1);
-        assert_eq!(cy, 3, "pipeline flush cost");
+        assert_eq!(cy, 2);
     }
 
     // line 361 / 362: ADD high regs with Rd == 15 AND Rm == 15 (PC+PC).
@@ -11185,7 +11176,7 @@ mod stage1_execute_coverage {
         let cy = c.execute_one(0x44FF);
         // read_pc() = 0x1004 → result = 0x1004 + 0x1004 = 0x2008
         assert_eq!(c.regs.pc(), 0x2008 & !1);
-        assert_eq!(cy, 3);
+        assert_eq!(cy, 2);
     }
 
     // line 372: CMP high regs with Rn == 15 (PC).
@@ -11230,7 +11221,7 @@ mod stage1_execute_coverage {
         // MOV PC, R0: op=10, D=1, Rm=0, Rd_low=7 → 0100_0110_1_0000_111 = 0x4687
         let cy = c.execute_one(0x4687);
         assert_eq!(c.regs.pc(), 0x2000_0100);
-        assert_eq!(cy, 3, "pipeline flush");
+        assert_eq!(cy, 2);
     }
 
     // line 384: MOV PC, Rm where Rm contains an EXC_RETURN magic value.
@@ -11735,7 +11726,7 @@ mod stage1_execute_coverage {
         // BLS +8: cond=1001, imm8=4 → 1101_1001_00000100 = 0xD904
         let cy = c.execute_one(0xD904);
         assert_eq!(c.regs.pc(), 0x100C);
-        assert_eq!(cy, 1);
+        assert_eq!(cy, 2);
     }
 
     // ---- UDF (cond == 0xE) triggers UsageFault ----
@@ -11751,42 +11742,14 @@ mod stage1_execute_coverage {
         );
     }
 
-    // ---- Unconditional branch cycle-cost tiers (line 874, 876) ----
-
-    // line 874: forward / zero offset → cycle cost 1.
     #[test]
-    fn b_unconditional_forward_cost_1() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // B +8: imm11 = 4 → 0xE004
-        let cy = c.execute_one(0xE004);
-        assert_eq!(cy, 1, "forward B steady-state cost");
-        assert_eq!(c.regs.pc(), 0x100C);
-    }
-
-    // line 876: small backward (-256 <= signed < 0) → cycle cost 3.
-    #[test]
-    fn b_unconditional_small_backward_cost_3() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // B -4: imm11 = 0x7FE → 0xE7FE. offset = -4.
-        let cy = c.execute_one(0xE7FE);
-        assert_eq!(cy, 3, "small backward cost");
-    }
-
-    // Large backward (signed < -256) → cost 5.
-    #[test]
-    fn b_unconditional_large_backward_cost_5() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // offset = -512 (0xFE00). imm11 field = offset/2 = -256 = 0x700 (11-bit signed).
-        // Two's complement in 11 bits: -256 = 2048 - 256 = 1792 = 0x700.
-        // Encoding: 11100_100_00000000 + ... wait 0xE700? Let me re-derive.
-        // B imm11: opcode = 11100_imm11 → 0xE000 | (imm11 & 0x7FF).
-        // For imm11 = 0x700 (representing signed -256 * 2 = -512 bytes offset).
-        // So opcode = 0xE000 | 0x700 = 0xE700.
-        let cy = c.execute_one(0xE700);
-        assert_eq!(cy, 5, "large backward cost");
+    fn standalone_branch_cost_is_independent_of_distance_and_direction() {
+        for (op, target) in [(0xe004, 0x100c), (0xe7fe, 0x1000), (0xe700, 0xe04)] {
+            let mut c = CortexM33::for_test(0);
+            c.regs.set_pc(0x1000);
+            assert_eq!(c.execute_one(op), 2);
+            assert_eq!(c.regs.pc(), target);
+        }
     }
 
     // ---- SVC raises exception 11 (cond == 0xF) ----
@@ -12517,19 +12480,17 @@ mod stage1_decode_coverage {
     }
 
     #[test]
-    fn nonsequential_sram_fetch_penalty_follows_the_physical_bank() {
+    fn narrow_sram_fetch_cost_is_independent_of_the_physical_bank() {
         let (mut core, mut bus) = core_and_bus();
         for pc in [0x2000_0000, 0x2000_0008, 0x2000_0018, 0x2004_0000, 0x2004_0008] {
-            bus.write16(pc, 0xbf00, 0);
-            bus.write16(pc + 2, 0xbf00, 0);
+            bus.write16(pc, 0x3201, 0);
+            bus.write16(pc + 2, 0x3201, 0);
             core.regs.set_pc(pc);
-            let before = core.cycles();
-            core.step(&mut bus);
-            let penalty = u64::from(pc & 0xf == 8);
-            assert_eq!(core.cycles() - before, 1 + penalty, "first fetch at {pc:#x}");
-            let before = core.cycles();
-            core.step(&mut bus);
-            assert_eq!(core.cycles() - before, 1, "sequential fetch at {pc:#x}");
+            for _ in 0..2 {
+                let before = core.cycles();
+                core.step(&mut bus);
+                assert_eq!(core.cycles() - before, 1, "pc={pc:#x}");
+            }
         }
     }
 
@@ -12754,8 +12715,6 @@ mod stage1_decode_coverage {
         assert_eq!(c.reg(0), 0);
     }
 
-    /// Sequential fetch (no bank penalty) on WorkerBus — covers line 350
-    /// False (`is_sequential`).
     #[test]
     fn worker_bus_decode_execute_sequential_fetch() {
         let (mut c, mut bus) = core_and_worker_bus();

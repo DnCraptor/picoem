@@ -416,8 +416,8 @@ impl CortexM33 {
                 };
                 let result = rd_val.wrapping_add(rm_val);
                 if d == 15 {
-                    self.regs.set_pc(result & !1);
-                    return 3; // pipeline flush
+                    self.branch_to(result & !1);
+                    return 2;
                 }
                 self.regs.r[d] = result;
                 1
@@ -453,8 +453,8 @@ impl CortexM33 {
                     if Self::is_exc_return(val) {
                         return self.exit_exception(val, bus);
                     }
-                    self.regs.set_pc(val & !1);
-                    return 3; // pipeline flush
+                    self.branch_to(val & !1);
+                    return 2;
                 }
                 self.regs.r[d] = val;
                 1
@@ -481,12 +481,16 @@ impl CortexM33 {
                     }
                 }
                 // Bit 0 of target encodes Thumb state. Must be 1 for M33.
-                self.regs.set_pc(target & !1);
+                self.branch_to(target & !1);
                 // BXNS: bit 2 set, not a link (BLX) variant, currently Secure
                 if opcode & 0x4 != 0 && !link && self.secure {
                     self.transition_to_nonsecure();
                 }
-                1 // M33 measured: 1 cycle
+                if !link && rm == 14 {
+                    self.taken_branch_cycles(false)
+                } else {
+                    2
+                }
             }
         }
     }
@@ -865,7 +869,8 @@ impl CortexM33 {
                     // Hints: NOP, YIELD, WFE, WFI, SEV
                     let hint_op = (opcode >> 4) & 0xF;
                     match hint_op {
-                        0x0 | 0x1 => 1,       // NOP, YIELD
+                        0x0 => self.nop_cycles(),
+                        0x1 => 1, // YIELD
                         0x2 => self.wfe(bus), // WFE
                         // FPU × sleep (HLD §B.7): WFI/WFE retain S0-S31 +
                         // FPSCR and do NOT clear FPCCR.LSPACT.
@@ -888,7 +893,7 @@ impl CortexM33 {
                 let rn_val = self.regs.r[rn];
                 if (nonzero && rn_val != 0) || (!nonzero && rn_val == 0) {
                     let target = self.read_pc().wrapping_add(offset);
-                    self.regs.set_pc(target);
+                    self.branch_to(target);
                     2
                 } else {
                     1
@@ -972,10 +977,10 @@ impl CortexM33 {
                     let imm8 = (opcode & 0xFF) as u32;
                     let offset = sign_extend(imm8 << 1, 9); // 8-bit imm, shifted left 1, sign-extended from bit 8
                     let target = self.read_pc().wrapping_add(offset);
-                    self.regs.set_pc(target);
-                    1 // M33 measured: 1 cycle (taken)
+                    self.branch_to(target);
+                    self.taken_branch_cycles(true)
                 } else {
-                    1 // not taken
+                    self.nop_cycles()
                 }
             }
         }
@@ -995,21 +1000,8 @@ impl CortexM33 {
         let imm11 = (opcode & 0x7FF) as u32;
         let offset = sign_extend(imm11 << 1, 12); // 11-bit imm, shifted left 1, sign-extended from bit 11
         let target = self.read_pc().wrapping_add(offset);
-        self.regs.set_pc(target);
-        // M33 K-delta steady-state: two-tier backward branch model.
-        // Forward branches: target may be in prefetch buffer.
-        // Small backward: pipeline flush, short refill.
-        // Large backward: pipeline flush, long refill.
-        // NOTE: applies ONLY to unconditional B. Conditional B.cond
-        // stays at 1 (M33 branch predictor handles tight loops).
-        let signed = offset as i32;
-        if signed >= 0 {
-            1
-        } else if signed >= -256 {
-            3
-        } else {
-            5
-        }
+        self.branch_to(target);
+        self.taken_branch_cycles(false)
     }
 
     // ========================================================================

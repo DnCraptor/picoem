@@ -234,7 +234,33 @@ fn classify_thumb32_misc_control_pure(hw0: u16, hw1: u16) -> bool {
     false
 }
 
+/// Issue history belongs to the core, even when both cores use the same bus.
+#[derive(Default)]
+pub(super) struct IssueState {
+    next_pc: u32,
+    target: bool,
+    refill: bool,
+    push_pop: bool,
+    can_fold: bool,
+    sets_flags: bool,
+}
+
 impl CortexM33 {
+    /// A taken branch can also target its own fall-through address.
+    pub(super) fn branch_to(&mut self, target: u32) {
+        self.regs.set_pc(target);
+        self.issue.target = true;
+    }
+
+    /// DS-4 section 3.7.4.9.7. A conditional branch must wait for new flags.
+    pub(super) fn taken_branch_cycles(&self, conditional: bool) -> u32 {
+        2 - u32::from(self.issue.can_fold && !(conditional && self.issue.sets_flags))
+    }
+
+    pub(super) fn nop_cycles(&self) -> u32 {
+        u32::from(!self.issue.can_fold)
+    }
+
     /// Fetch, decode, and execute one instruction. Returns cycle count.
     ///
     /// Fast path: a PC-keyed cache hit skips `bus.read16` + the wide
@@ -256,10 +282,6 @@ impl CortexM33 {
         // by `emit_mmio_trace`.
         bus.set_active_pc(pc, self.core_id);
 
-        // Is this fetch sequential from the previous instruction?
-        // The M33 prefetch buffer absorbs bank 2/6 penalty on sequential
-        // fetches. Read BEFORE the cache lookup (which may call
-        // populate_decode_cache).
         if !self.mpu_allows(pc, 2, Access::Fetch) {
             self.undo.valid = false;
             return 1;
@@ -308,6 +330,15 @@ impl CortexM33 {
         }
         let flag_only = entry.is_flag_only();
 
+        // Resolve U after decoding the target. A second bus read would affect XIP
+        // timing and could bypass the normal cache and MPU checks.
+        if pc != self.issue.next_pc {
+            self.issue = IssueState::default();
+        }
+        let at_target = self.issue.target;
+        let refill = self.issue.refill && is_wide;
+        self.issue.target = false;
+
         // Update last_fetch_addr for the NEXT instruction's sequential
         // check. For wide instructions the second halfword is at pc+2,
         // so the next sequential PC is pc+4 (checked via wrapping_add(2)
@@ -323,7 +354,7 @@ impl CortexM33 {
         };
         let cond_passed = self.regs.condition_passed(cond);
 
-        if is_pure {
+        let cycles = if is_pure {
             self.undo.valid = false;
             // Fast path: neither the fetch (handled by the cache) nor
             // the handler touches `bus.extra_wait_states`. The
@@ -376,15 +407,12 @@ impl CortexM33 {
                 hw1,
             );
 
-            // Apply bank penalty only on non-sequential fetches. The
-            // M33 prefetch buffer absorbs the penalty on sequential PC
-            // advances (PC+2 or PC+4).
-            let bank_penalty = if is_sequential {
+            let fetch_wait = if is_sequential {
                 0
             } else {
                 entry.fetch_wait as u32
             };
-            cycles + bank_penalty + xip_fetch_wait
+            cycles + fetch_wait + xip_fetch_wait
         } else {
             // Slow path — preserves existing semantics verbatim.
             self.undo = Undo { valid: true, it_state: self.it_state, xpsr: self.regs.xpsr, r: self.regs.r };
@@ -428,7 +456,25 @@ impl CortexM33 {
                 }
                 cycles + bus.extra_wait_states()
             }
-        }
+        };
+
+        let next_pc = self.regs.pc();
+        let target = self.issue.target || next_pc != pc.wrapping_add(if is_wide { 4 } else { 2 });
+        let stack = hw0 & 0xf600 == 0xb400 || matches!(hw0, 0xe92d | 0xe8bd);
+        let flags = hw0 < 0x4400 || hw0 & 0xff00 == 0x4500;
+        self.issue = IssueState {
+            next_pc,
+            target,
+            refill: target && next_pc & 2 != 0 && !self.issue.push_pop,
+            push_pop: cond_passed && stack,
+            can_fold: cond_passed
+                && !is_wide
+                && !target
+                && cycles != 0
+                && (!at_target || pc & 2 == 0),
+            sets_flags: flags && (!in_it || flag_only),
+        };
+        cycles + u32::from(refill)
     }
 
     /// Populate path — runs on a cache miss. Fetches `hw0` (and `hw1`
@@ -444,10 +490,7 @@ impl CortexM33 {
     #[cold]
     #[inline(never)]
     fn populate_decode_cache<B: CoreBus>(&mut self, bus: &mut B, pc: u32) -> (DecodedOp, u32) {
-        // Reset the accumulator so the fetch's wait-state contribution
-        // can be captured cleanly. bus.read16(pc) no longer accumulates
-        // sram_bank_wait (removed from data paths), so extra_wait_states
-        // only catches non-SRAM fetch penalty (APB/XIP).
+        // Keep dynamic bus waits separate from the branch timing on the core.
         bus.reset_extra_wait_states();
 
         let hw0 = bus.read16(pc, self.core_id);
@@ -487,18 +530,13 @@ impl CortexM33 {
             );
         }
 
-        // The dispatch path charges a bank wait only on non-sequential fetches.
-        let sram_fetch_penalty =
-            u8::from(matches!(crate::memory::bank_for_address(pc), Some(2 | 6)));
-        // Capture any NON-SRAM fetch penalty (APB/XIP) that the bus read
-        // may have accumulated. When live XIP timing is active for region 0x1,
-        // return it dynamically instead of caching the first miss in DecodedOp.
+        // Live XIP timing must account for the current cache state on every fetch.
         let raw_extra = bus.extra_wait_states();
         bus.reset_extra_wait_states();
         let (fetch_wait, live_xip_wait) = if (pc >> 28) == 0x1 && bus.xip_timing_enabled() {
             (0u8, raw_extra)
         } else {
-            (sram_fetch_penalty + raw_extra.min(u8::MAX as u32) as u8, 0u32)
+            (raw_extra.min(u8::MAX as u32) as u8, 0u32)
         };
 
         let flag_only = !wide && is_thumb16_flag_only(hw0);
@@ -641,6 +679,196 @@ impl CortexM33 {
                 }
             }
             _ => self.thumb32_undefined(hw0, hw1, bus),
+        }
+    }
+}
+
+#[cfg(test)]
+mod branch_timing_tests {
+    use super::*;
+    use crate::Bus;
+
+    fn run_until(core: &mut CortexM33, bus: &mut Bus, end: u32) -> u64 {
+        let start = core.cycles();
+        for _ in 0..100_000 {
+            core.step_no_atomics(bus);
+            if core.regs.pc() == end {
+                return core.cycles() - start;
+            }
+        }
+        panic!("loop failed to return");
+    }
+
+    // The A2 probe compares two calls to the same loop, with r0 = 2049 and r0 = 1.
+    fn check_loop(bus: &mut Bus, body: &[u16], branch: u16, deltas: [u64; 2]) {
+        let call = 0x2000_0400;
+        bus.write16(call, 0x4798, 0); // BLX r3
+        for offset in 0..8 {
+            let pc = 0x2000_1000 + offset * 2;
+            let mut core = CortexM33::new(0, bus.atomics.clone());
+            for (i, &op) in body.iter().enumerate() {
+                bus.write16(pc + 2 * i as u32, op, 0);
+            }
+            let mask = if branch == 0xe000 { 0x7ff } else { 0xff };
+            let back = (body.len() as u16 + 2).wrapping_neg() & mask;
+            let tail = pc + 2 * body.len() as u32;
+            bus.write16(tail, branch | back, 0);
+            bus.write16(tail + 2, 0x4770, 0); // BX LR
+            let mut measure = |n| {
+                core.regs.set_pc(call);
+                core.set_reg(0, n);
+                core.set_reg(3, pc | 1);
+                run_until(&mut core, bus, call + 2)
+            };
+            let one = measure(1);
+            let delta = measure(2049) - one;
+            assert_eq!(
+                delta,
+                deltas[offset as usize % 2],
+                "pc={pc:#x} body={body:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_width_and_nop_pairs_match_rp2350_a2() {
+        let mut bus = Bus::new();
+        for (n, adds, nops) in [
+            (1, 8192, [8192, 8192]),
+            (2, 10240, [8192, 10240]),
+            (4, 14336, [10240, 12288]),
+            (8, 22528, [14336, 16384]),
+            (16, 38912, [22528, 24576]),
+        ] {
+            for (op, expected) in [
+                (&[0xbf00][..], nops),
+                (&[0x3201][..], [adds; 2]),
+                (&[0xf102, 0x0201][..], [adds, adds + 2048]),
+            ] {
+                let mut body = op.repeat(n);
+                body.push(0x3801); // SUBS r0, #1
+                check_loop(&mut bus, &body, 0xd100, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn folding_after_subs_matches_rp2350_a2() {
+        let mut bus = Bus::new();
+        check_loop(&mut bus, &[0x3801], 0xd100, [6144; 2]);
+        for (n, expected) in [
+            (0, [6144; 2]),
+            (1, [6144, 8192]),
+            (2, [8192; 2]),
+            (3, [8192, 10240]),
+            (4, [10240; 2]),
+        ] {
+            let mut body = vec![0x3801];
+            body.extend([0xbf00].repeat(n));
+            body.push(0x4612); // MOV r2, r2
+            check_loop(&mut bus, &body, 0xd100, expected);
+        }
+        check_loop(&mut bus, &[0x3801, 0xd000], 0xe000, [6144; 2]);
+        check_loop(&mut bus, &[0x3801, 0xbf00], 0xd100, [6144; 2]);
+        check_loop(&mut bus, &[0x3801, 0xf102, 0x0201], 0xd100, [8192; 2]);
+    }
+
+    #[test]
+    fn target_width_is_checked_after_each_cache_invalidation() {
+        let mut bus = Bus::new();
+        let mut core = CortexM33::new(0, bus.atomics.clone());
+        let start = 0x2000_0000;
+        let target = start + 6;
+        bus.write16(start, 0xe001, 0); // B target
+        bus.write16(target + 2, 0x0201, 0);
+        for (op, expected) in [(0x3201, 1), (0xf102, 2), (0x3201, 1)] {
+            bus.write16(target, op, 0);
+            core.invalidate_decode_cache_entries(&bus.pending_cache_invalidations);
+            bus.pending_cache_invalidations.clear();
+            for _ in 0..2 {
+                core.regs.set_pc(start);
+                core.step(&mut bus);
+                assert_eq!(core.regs.pc(), target);
+                let before = core.cycles();
+                core.step(&mut bus);
+                assert_eq!(core.cycles() - before, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stack_operation_before_the_branch_suppresses_the_wide_target_penalty() {
+        let mut bus = Bus::new();
+        let start = 0x2000_0000;
+        let target = start + 0x22;
+        bus.write16(start + 2, 0xe00e, 0); // B target
+        bus.write16(target, 0xf102, 0); // ADD.W r2, r2, #1
+        bus.write16(target + 2, 0x0201, 0);
+        for (op, expected) in [(0x4612, 2), (0xb401, 1), (0xbc01, 1)] {
+            let mut core = CortexM33::new(0, bus.atomics.clone());
+            core.regs.set_sp(0x2000_4000);
+            core.regs.set_pc(start);
+            bus.write16(start, op, 0);
+            core.step(&mut bus);
+            core.step(&mut bus);
+            assert_eq!(core.regs.pc(), target);
+            let before = core.cycles();
+            core.step(&mut bus);
+            assert_eq!(core.cycles() - before, expected);
+        }
+    }
+
+    #[test]
+    fn only_the_branching_core_pays_for_a_wide_target_at_the_next_halfword() {
+        let mut bus = Bus::new();
+        let mut a = CortexM33::new(0, bus.atomics.clone());
+        let mut b = CortexM33::new(1, bus.atomics.clone());
+        let pc = 0x2000_4000;
+        bus.write16(pc, 0x4700, 0); // BX r0 to the next instruction
+        bus.write16(pc + 2, 0xf8d1, 0); // LDR.W r2, [r1]
+        bus.write16(pc + 4, 0x2000, 0);
+        bus.write32(0x2000_5000, 17, 0);
+        a.regs.set_pc(pc);
+        a.set_reg(0, (pc + 2) | 1);
+        a.set_reg(1, 0x2000_5000);
+        b.regs.set_pc(pc + 2);
+        b.set_reg(1, 0x2000_5000);
+        a.step(&mut bus);
+        b.step(&mut bus);
+        let before = a.cycles();
+        a.step(&mut bus);
+        assert_eq!(a.reg(2), 17);
+        assert_eq!(b.reg(2), 17);
+        assert_eq!(a.cycles() - before, b.cycles() + 1);
+    }
+
+    #[test]
+    fn call_and_return_costs_match_the_existing_silicon_cases() {
+        let mut bus = Bus::new();
+        let stub = 0x2000_0118;
+        let start = 0x2000_1000;
+        bus.write16(stub, 0x47b0, 0); // BLX r6
+        bus.write16(stub + 2, 0x3f01, 0); // SUBS r7, #1
+        bus.write16(stub + 4, 0xd1fc, 0); // BNE stub
+        let mut measure = |body: &[u16]| {
+            let mut core = CortexM33::new(0, bus.atomics.clone());
+            for (i, &op) in body.iter().enumerate() {
+                bus.write16(start + 2 * i as u32, op, 0);
+            }
+            bus.write16(start + 2 * body.len() as u32, 0x4770, 0);
+            core.regs.set_pc(stub);
+            core.set_reg(6, start | 1);
+            core.set_reg(7, 2);
+            run_until(&mut core, &mut bus, stub)
+        };
+        assert_eq!(measure(&[0x1840]), 7);
+        assert_eq!(measure(&[0x1840; 8]), 14);
+        assert_eq!(measure(&[0xbf00; 8]), 11);
+        for n in [10u16, 150] {
+            let mut body = vec![0xe000 | n; 2];
+            body.extend([0xbf00].repeat(n as usize));
+            body.push(0xe000 | ((n + 3).wrapping_neg() & 0x7ff));
+            assert_eq!(measure(&body), 13);
         }
     }
 }

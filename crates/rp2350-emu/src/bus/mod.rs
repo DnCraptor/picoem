@@ -74,10 +74,8 @@ pub(crate) struct DecodedOp {
     pub hw0: u16,
     /// Second halfword (at PC+2). Zero for narrow instructions.
     pub hw1: u16,
-    /// Extra wait states the bus charged when these halfwords were last
-    /// fetched (bank 2/6 SRAM `+1`; other regions 0). Max observed = 2
-    /// (wide instruction straddling bank 2/6). Replayed on every hit so
-    /// the fast path matches the non-cached cycle count exactly.
+    /// Static bus waits on a non-sequential fetch. Live XIP waits and the
+    /// branch target alignment penalty depend on the current execution.
     pub fetch_wait: u8,
     /// Packed flags.
     ///   bit 0 — `is_wide`
@@ -412,10 +410,7 @@ pub struct Bus {
     /// (STM/LDM/PUSH/POP). The SRAM controller handles sequential word
     /// accesses without per-word bank penalties.
     pub(crate) burst_mode: bool,
-    /// Address of the most recently fetched instruction. Used to determine
-    /// whether the current fetch is sequential (prefetch buffer absorbs
-    /// bank penalty) or non-sequential (bank penalty applies).
-    /// Initialized to `u32::MAX` so the first fetch is non-sequential.
+    /// Address of the last instruction halfword for sequential fetch accounting.
     pub(crate) last_fetch_addr: u32,
     /// 4 KB boot RAM at 0xEFFF_F000..0xF000_0000.
     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
@@ -1850,8 +1845,6 @@ impl Bus {
                 }
             },
             0x2 if offset < SRAM_SIZE as u32 => {
-                // sram_bank_wait removed: bank 2/6 penalty is modeled on
-                // instruction fetch only (in decode.rs), not data accesses.
                 self.memory.sram_read8(offset)
             }
             0x4 | 0x5 => {

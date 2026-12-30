@@ -1042,10 +1042,10 @@ impl CortexM33 {
 
         if self.regs.condition_passed(cond) {
             let target = self.read_pc().wrapping_add(offset);
-            self.regs.set_pc(target);
-            1 // M33 measured: 1 cycle
+            self.branch_to(target);
+            self.taken_branch_cycles(true)
         } else {
-            1
+            self.nop_cycles()
         }
     }
 
@@ -1066,8 +1066,8 @@ impl CortexM33 {
         let offset = sign_extend(imm25, 25);
 
         let target = self.read_pc().wrapping_add(offset);
-        self.regs.set_pc(target);
-        1 // M33 measured: 1 cycle
+        self.branch_to(target);
+        self.taken_branch_cycles(false)
     }
 
     // -- Miscellaneous control (MSR, MRS, hints, barriers) ----------------------
@@ -2129,8 +2129,8 @@ impl CortexM33 {
 
         // PC = PC + offset (PC here is the read_pc value = instr_addr + 4)
         let target = self.read_pc().wrapping_add(offset);
-        self.regs.set_pc(target);
-        1 // M33 measured: 1 cycle
+        self.branch_to(target);
+        2
     }
 
     // -- Undefined 32-bit instruction ----------------------------------------

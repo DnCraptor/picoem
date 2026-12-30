@@ -222,6 +222,7 @@ pub struct CortexM33 {
     /// Address of the currently executing instruction. Used to compute
     /// "read PC" value (instr_addr + 4) per ARM architecture definition.
     current_instr_addr: u32,
+    issue: decode::IssueState,
     /// IT block state. Format: cond[7:4]:mask[3:0]. mask=0 means not in IT block.
     pub(crate) it_state: u8,
     /// Pending synchronous fault from the most recent instruction.
@@ -341,6 +342,7 @@ impl CortexM33 {
             cycles: 0,
             core_id,
             current_instr_addr: 0,
+            issue: decode::IssueState::default(),
             it_state: 0,
             pending_fault: None,
             undo: Undo::default(),
