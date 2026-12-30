@@ -5,6 +5,8 @@ use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
 
 const LINE_BYTES: u32 = 8;
 const WORD_BYTES: u32 = 4;
+const SELECT_UNIT: u32 = 64;
+const CPU_ACCESS_CYCLES: u32 = 2;
 
 #[derive(Clone, Copy)]
 struct TransferFormat {
@@ -50,7 +52,6 @@ impl Window {
         };
         let half = divider.div_ceil(2);
         let rx_delay = (reg >> 8) & 7;
-        let cooldown = reg >> 30;
         Self {
             read: TransferFormat::decode(read, divider),
             write: TransferFormat::decode(write, divider),
@@ -59,12 +60,8 @@ impl Window {
             setup: reg >> 25 & 1,
             hold: reg >> 23 & 3,
             deselect: half + (reg >> 12 & 31),
-            cooldown: if cooldown == 0 {
-                0
-            } else {
-                64 * cooldown + half
-            },
-            max_select: (reg >> 17 & 63) * 64,
+            cooldown: (reg >> 30) * SELECT_UNIT,
+            max_select: (reg >> 17 & 63) * SELECT_UNIT,
             page: [0, 256, 1024, 4096][(reg >> 28 & 3) as usize],
         }
     }
@@ -94,21 +91,36 @@ impl Window {
         }
     }
 
-    // Remaining chip-select hold and deselect time after the CPU can issue
-    // another access. A late RX sample postpones the start of the hold interval.
-    fn recovery(self, write: bool, kept: bool, master: Master) -> u32 {
+    fn shifter_tail(self, write: bool) -> u32 {
+        if write {
+            self.write.byte / 2
+        } else {
+            self.divider.saturating_sub(self.sample + 2)
+        }
+    }
+
+    fn chain_window(self, tail: u32, master: Master) -> u32 {
+        if self.cooldown == 0 {
+            return 0;
+        }
+        // On A2, if the shifter is still busy at retirement, even COOLDOWN
+        // values 2 and 3 allow only one 64-clock interval after the last bit.
+        let clocks = if tail == 0 {
+            self.cooldown
+        } else {
+            SELECT_UNIT + tail
+        };
+        clocks - master.access_cycles()
+    }
+
+    fn recovery(self, write: bool, kept: bool, master: Master, tail: u32) -> u32 {
         let hold = self.hold.max(u32::from(kept));
         let remaining = if write {
-            self.write.byte / 2 + 1 + hold
+            tail + 1 + hold
         } else {
-            let tail = self.divider.saturating_sub(self.sample + 2) + hold;
-            tail.max(if kept { 2 } else { 0 })
+            (tail + hold).max(if kept { 2 } else { 0 })
         };
-        (self.deselect + remaining).saturating_sub(if write || master != Master::Cpu {
-            0
-        } else {
-            2
-        })
+        (self.deselect + remaining).saturating_sub(if write { 0 } else { master.access_cycles() })
     }
 }
 
@@ -119,6 +131,16 @@ enum Master {
     Stream,
 }
 
+impl Master {
+    fn access_cycles(self) -> u32 {
+        if self == Self::Cpu {
+            CPU_ACCESS_CYCLES
+        } else {
+            0
+        }
+    }
+}
+
 struct Burst {
     chip: usize,
     write: bool,
@@ -126,6 +148,7 @@ struct Burst {
     start: u64,
     ready: u64,
     hold_open: u32,
+    tail: u32,
     release: u32,
 }
 
@@ -207,32 +230,33 @@ impl QmiTiming {
             issue = issue.max(prev.ready);
             let idle = issue - prev.ready;
             let held = idle < u64::from(prev.hold_open);
+            let overlap = idle.min(u64::from(prev.tail.saturating_sub(1))) as u32;
             if held && prev.chip == chip && prev.write == write && prev.next == address {
                 start = prev.start;
-                cost = window.continued(write, bytes, master);
+                cost = window.continued(write, bytes, master) - overlap;
             } else {
                 let slack = idle.saturating_sub(u64::from(prev.hold_open));
-                let recovery = u64::from(prev.release).saturating_sub(slack) as u32;
+                let recovery = u64::from(prev.release - overlap).saturating_sub(slack) as u32;
                 start = issue + u64::from(recovery);
                 cost += recovery;
             }
         }
         let next = address + bytes;
-        let ready = issue + u64::from(cost) + if master == Master::Cpu { 2 } else { 0 };
-        let mut hold_open = window.cooldown;
+        let ready = issue + u64::from(cost + master.access_cycles());
+        let tail = window.shifter_tail(write);
+        let mut hold_open = window.chain_window(tail, master);
         if window.page != 0 && next.is_multiple_of(window.page) {
             hold_open = 0;
         }
         if window.max_select != 0 {
-            // The chip still sees the final data bits after a posted write retires.
-            let end = ready
-                + if write {
-                    u64::from(window.write.byte / 2)
-                } else {
-                    0
-                };
-            let remaining = (start + u64::from(window.max_select)).saturating_sub(end);
-            hold_open = hold_open.min(remaining as u32);
+            let deadline =
+                start + u64::from(window.max_select) + u64::from(!write && master == Master::Cpu);
+            let end = if write && master == Master::Dma {
+                ready + u64::from(tail)
+            } else {
+                ready
+            };
+            hold_open = hold_open.min(deadline.saturating_sub(end) as u32);
         }
         self.previous = Some(Burst {
             chip,
@@ -241,7 +265,8 @@ impl QmiTiming {
             start,
             ready,
             hold_open,
-            release: window.recovery(write, hold_open != 0, master),
+            tail: if hold_open != 0 { tail } else { 0 },
+            release: window.recovery(write, hold_open != 0, master, tail),
         });
         // The DMA scheduler already accounts for the issue cycle.
         cost.saturating_sub(u32::from(master == Master::Dma))
@@ -326,6 +351,38 @@ mod tests {
                 timing.wait(true, 0, 4, true) + timing.wait(true, 4, 4, true),
                 stores
             );
+        }
+    }
+
+    #[test]
+    fn a2_chaining_stops_at_the_earlier_of_cooldown_and_max_select() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + 0x24, M1_READ, 0);
+        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        // A2 DWT pairs with one independent ADD.W per idle cycle.
+        for (reg, write, cutoff) in [
+            (0x6000_8004, false, 62),
+            (0xa000_8004, false, 126),
+            (0xe000_8004, false, 190),
+            (0xe000_800b, false, 66),
+            (0xe000_860b, false, 63),
+            (0xe000_870b, false, 190),
+            (0xa000_8004, true, 66),
+            (0xa004_8004, false, 38),
+            (0xa004_8604, false, 35),
+            (0xa004_8004, true, 66),
+            (0xa002_8002, true, 32),
+        ] {
+            bus.write32(QMI + M1_TIMING, reg, 0);
+            let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+            let mut second_access = |idle: u32, address| {
+                qmi.end_burst();
+                let first = qmi.wait(true, 0, 4, write);
+                qmi.cycle += u64::from(first + 2 + idle);
+                qmi.wait(true, address, 4, write)
+            };
+            assert!(second_access(cutoff - 1, 4) < second_access(cutoff - 1, 0));
+            assert_eq!(second_access(cutoff, 4), second_access(cutoff, 0));
         }
     }
 
