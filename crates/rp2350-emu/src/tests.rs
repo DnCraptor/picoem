@@ -35192,6 +35192,26 @@ fn doorbells_reassert_only_while_a_bit_remains_on_the_receiving_core() {
     }
 }
 
+#[test]
+fn mtime_compare_registers_start_disarmed_and_match_even_when_stopped() {
+    let mut emu = fifo_irq_emu(false);
+    let irq = 1 << crate::irq::IRQ_SIO_IRQ_MTIMECMP;
+    let base = 0xd000_0000;
+    for core in 0..2 {
+        assert_eq!(emu.bus.read32(base + 0x1b8, core), u32::MAX);
+        assert_eq!(emu.bus.read32(base + 0x1bc, core), u32::MAX);
+    }
+    emu.bus.write32(base + 0x1a4, 0, 0);
+    emu.bus.write32(base + 0x1b8, 77, 1);
+    emu.bus.write32(base + 0x1bc, 0, 1);
+    emu.bus.write32(base + 0x1b0, 77, 0);
+    emu.run(100).unwrap();
+    assert_eq!(emu.core_mut(0).ppb.read32(0xe000_e200) & irq, 0);
+    assert_eq!(emu.core_mut(1).ppb.read32(0xe000_e200) & irq, irq);
+    emu.bus.write32(base + 0x1b8, 78, 1);
+    assert!(!emu.bus.sio.mtime_match_asserted[1]);
+}
+
 fn clear_pending_fifo_irq(emu: &mut Emulator) {
     emu.core_mut(1).ppb.write32(0xE000_E280, 1 << 25);
     emu.bus.atomics.clear_irq(1, 25);

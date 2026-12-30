@@ -28,6 +28,22 @@ pub(crate) const MTIME_CTRL_FULLSPEED: u32 = 1 << 1;
 /// 0x0F, which incorrectly asserted FULLSPEED=1 at reset. See
 /// `wrk_docs/2026.04.17 - HLD - Residual A.2.1 MTIME WATCHDOG_TICK Fix.md`.
 pub(crate) const MTIME_CTRL_RESET: u32 = 0x0D;
+pub(crate) const MTIME_CTRL_MASK: u32 = 0xf;
+
+pub(crate) fn mtime_increment(ctrl: u32, ticks: u32, sys_clks: u32) -> u32 {
+    if ctrl & MTIME_CTRL_EN == 0 {
+        0
+    } else if ctrl & MTIME_CTRL_FULLSPEED != 0 {
+        sys_clks
+    } else {
+        ticks
+    }
+}
+
+pub(crate) fn update_softirq(pending: u32, value: u32) -> u32 {
+    // Simultaneous SET and CLR for one hart gives SET priority.
+    ((pending & !(value >> 8)) | value) & 3
+}
 
 /// Single-cycle IO block.
 ///
@@ -99,7 +115,7 @@ impl Sio {
             riscv_softirq: 0,
             mtime: 0,
             mtime_ctrl: MTIME_CTRL_RESET,
-            mtimecmp: [0; 2],
+            mtimecmp: [u64::MAX; 2],
             mtime_match_asserted: [false; 2],
         }
     }
@@ -161,7 +177,7 @@ impl Sio {
         self.riscv_softirq = 0;
         self.mtime = 0;
         self.mtime_ctrl = MTIME_CTRL_RESET;
-        self.mtimecmp = [0; 2];
+        self.mtimecmp = [u64::MAX; 2];
         self.mtime_match_asserted = [false; 2];
     }
 
@@ -241,20 +257,8 @@ impl Sio {
             0x184 => self.doorbell_pending[1 - core] &= !(val as u8),
             0x188 => self.doorbell_pending[core] |= val as u8,
             0x18C => self.doorbell_pending[core] &= !(val as u8),
-            // RISCV_SOFTIRQ (0x1A0, §3.1, Table 79): split SET/CLR register.
-            // Bits [1:0]  = CORE0_SET/CORE1_SET: write 1 sets the IRQ flag.
-            // Bits [9:8]  = CORE0_CLR/CORE1_CLR: write 1 clears the IRQ flag.
-            // Per datasheet: if a flag is both set and cleared on the same cycle,
-            // only the set takes effect (apply clear first, then set).
-            // Bits [9:8] are write-only control; they always read as 0.
-            0x1A0 => {
-                let set_bits = val & 0x3;
-                let clr_bits = (val >> 8) & 0x3;
-                self.riscv_softirq &= !clr_bits;
-                self.riscv_softirq |= set_bits;
-            }
-            // MTIME registers (0x1A4–0x1BC, §2.6)
-            0x1A4 => self.mtime_ctrl = val,
+            0x1A0 => self.riscv_softirq = update_softirq(self.riscv_softirq, val),
+            0x1A4 => self.mtime_ctrl = val & MTIME_CTRL_MASK,
             0x1B0 => self.mtime = (self.mtime & 0xFFFF_FFFF_0000_0000) | val as u64,
             0x1B4 => self.mtime = (self.mtime & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32),
             0x1B8 => {
@@ -265,6 +269,9 @@ impl Sio {
                     (self.mtimecmp[core] & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32)
             }
             _ => {}
+        }
+        if (0x1b0..=0x1bc).contains(&offset) {
+            self.update_timer_matches();
         }
     }
 
@@ -521,53 +528,16 @@ impl Sio {
         }
     }
 
-    // Integer divider helpers moved to `core::PerCoreSio` in Phase 3
-    // Stage 3 (LLD V7 §6). See `crates/rp2350_emu/src/core/mod.rs`.
-
-    // --- MTIME helpers (§2.6 / §3.1.8) ---
-
-    /// Advance MTIME using tick-generator edges and/or sys_clks.
-    ///
-    /// Called once per quantum from `Bus::tick_peripherals` after
-    /// `TicksRegs::advance_all` has populated `TICKS.RISCV` edges.
-    ///
-    /// Semantics (RP2350 datasheet §3.1.8 and Table 80):
-    /// - `MTIME_CTRL.EN` = 0 → counter frozen, no-op.
-    /// - `MTIME_CTRL.FULLSPEED` = 1 → increment by `sys_clks` (bypass TICKS).
-    /// - `MTIME_CTRL.FULLSPEED` = 0 → increment by `riscv_edges`.
-    ///
-    /// Exactly one source is consumed per call: `sys_clks` is ignored when
-    /// FULLSPEED=0, and `riscv_edges` is ignored when FULLSPEED=1. Callers
-    /// should still pass the real quantum values for both — the mode
-    /// selection happens here, not at the call site.
-    ///
-    /// Match-asserted flags are updated once against the final post-advance
-    /// value — interrupt edges that land mid-quantum are still observed,
-    /// but with up-to-one-quantum latency, consistent with the quantum
-    /// execution model.
     pub fn tick_mtime_from_ticks(&mut self, riscv_edges: u32, sys_clks: u32) {
-        if self.mtime_ctrl & MTIME_CTRL_EN == 0 {
-            return;
+        let n = mtime_increment(self.mtime_ctrl, riscv_edges, sys_clks);
+        if n != 0 {
+            self.mtime = self.mtime.wrapping_add(u64::from(n));
+            self.update_timer_matches();
         }
-        let n = if self.mtime_ctrl & MTIME_CTRL_FULLSPEED != 0 {
-            sys_clks
-        } else {
-            riscv_edges
-        };
-        if n == 0 {
-            return;
-        }
-        let new_mtime = self.mtime.wrapping_add(n as u64);
-        self.mtime = new_mtime;
-        for core in 0..2 {
-            let match_now = new_mtime >= self.mtimecmp[core];
-            if match_now && !self.mtime_match_asserted[core] {
-                self.mtime_match_asserted[core] = true;
-            }
-            if !match_now {
-                self.mtime_match_asserted[core] = false;
-            }
-        }
+    }
+
+    fn update_timer_matches(&mut self) {
+        self.mtime_match_asserted = self.mtimecmp.map(|cmp| self.mtime >= cmp);
     }
 }
 

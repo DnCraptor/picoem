@@ -1190,11 +1190,12 @@ impl Emulator {
     }
 
     fn route_sio_irqs(&mut self) {
-        use crate::irq::{IRQ_SIO_IRQ_BELL, IRQ_SIO_IRQ_FIFO};
+        use crate::irq::{IRQ_SIO_IRQ_BELL, IRQ_SIO_IRQ_FIFO, IRQ_SIO_IRQ_MTIMECMP};
         for core in 0..2 {
             for (irq, level) in [
                 (IRQ_SIO_IRQ_FIFO, self.bus.sio.fifo_irq(core)),
                 (IRQ_SIO_IRQ_BELL, self.bus.sio.doorbell_pending[core] != 0),
+                (IRQ_SIO_IRQ_MTIMECMP, self.bus.sio.mtime_match_asserted[core]),
             ] {
                 match &self.cores {
                     Cores::Arm(cs) if level && !cs[core].ppb.is_irq_active(irq) => {

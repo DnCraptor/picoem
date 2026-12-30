@@ -794,14 +794,12 @@ impl WorkerBus {
             }
             0x180 | 0x184 => self.shared.sio.doorbell_read(1 - core as usize),
             0x188 | 0x18C => self.shared.sio.doorbell_read(core as usize),
-            // MTIME registers (0x1A0–0x1BC).
-            0x1A0 => self.shared.sio.mtime_ctrl_read(),
-            0x1A8 => self.shared.sio.mtime_read() as u32,
-            0x1AC => (self.shared.sio.mtime_read() >> 32) as u32,
-            0x1B0 => self.shared.sio.mtimecmp_read(0) as u32,
-            0x1B4 => (self.shared.sio.mtimecmp_read(0) >> 32) as u32,
-            0x1B8 => self.shared.sio.mtimecmp_read(1) as u32,
-            0x1BC => (self.shared.sio.mtimecmp_read(1) >> 32) as u32,
+            0x1A0 => self.shared.sio.softirq_read(),
+            0x1A4 => self.shared.sio.mtime_ctrl_read(),
+            0x1B0 => self.shared.sio.mtime_read() as u32,
+            0x1B4 => (self.shared.sio.mtime_read() >> 32) as u32,
+            0x1B8 => self.shared.sio.mtimecmp_read(core as usize) as u32,
+            0x1BC => (self.shared.sio.mtimecmp_read(core as usize) >> 32) as u32,
             _ => 0,
         }
     }
@@ -856,31 +854,10 @@ impl WorkerBus {
             0x184 => self.shared.sio.doorbell_clear(1 - core as usize, val),
             0x188 => self.shared.sio.doorbell_set(core as usize, val),
             0x18C => self.shared.sio.doorbell_clear(core as usize, val),
-            // MTIME registers (0x1A0–0x1BC).
-            0x1A0 => self.shared.sio.mtime_ctrl_write(val),
-            0x1A8 => {
-                let hi = self.shared.sio.mtime_read() & 0xFFFF_FFFF_0000_0000;
-                self.shared.sio.mtime_write(hi | val as u64);
-            }
-            0x1AC => {
-                let lo = self.shared.sio.mtime_read() & 0x0000_0000_FFFF_FFFF;
-                self.shared.sio.mtime_write(lo | ((val as u64) << 32));
-            }
-            0x1B0 => {
-                let hi = self.shared.sio.mtimecmp_read(0) & 0xFFFF_FFFF_0000_0000;
-                self.shared.sio.mtimecmp_write(0, hi | val as u64);
-            }
-            0x1B4 => {
-                let lo = self.shared.sio.mtimecmp_read(0) & 0x0000_0000_FFFF_FFFF;
-                self.shared.sio.mtimecmp_write(0, lo | ((val as u64) << 32));
-            }
-            0x1B8 => {
-                let hi = self.shared.sio.mtimecmp_read(1) & 0xFFFF_FFFF_0000_0000;
-                self.shared.sio.mtimecmp_write(1, hi | val as u64);
-            }
-            0x1BC => {
-                let lo = self.shared.sio.mtimecmp_read(1) & 0x0000_0000_FFFF_FFFF;
-                self.shared.sio.mtimecmp_write(1, lo | ((val as u64) << 32));
+            0x1A0 => self.shared.sio.softirq_write(val),
+            0x1A4 => self.shared.sio.mtime_ctrl_write(val),
+            0x1B0 | 0x1B4 | 0x1B8 | 0x1BC => {
+                self.shared.sio.write_timer_half(core as usize, reg_offset, val);
             }
             _ => {}
         }
@@ -2456,21 +2433,26 @@ mod tests {
         }
 
         #[test]
-        fn sio_write_mtime_registers() {
-            let shared = fresh_shared();
-            let mut bus = WorkerBus::new(0, shared.clone());
-            // MTIME control + lo/hi + MTIMECMP0/1 lo/hi.
-            bus.write32(0xD000_01A0, 0x1, 0);
-            bus.write32(0xD000_01A8, 0x1234_5678, 0);
-            bus.write32(0xD000_01AC, 0x0000_0001, 0);
-            bus.write32(0xD000_01B0, 0xAABB_CCDD, 0);
-            bus.write32(0xD000_01B4, 0x0000_0001, 0);
-            bus.write32(0xD000_01B8, 0x1111_1111, 0);
-            bus.write32(0xD000_01BC, 0x0000_0001, 0);
-            // Verify low/high splitting by reading back full 64-bit view.
-            let lo = bus.read32(0xD000_01A8, 0) as u64;
-            let hi = bus.read32(0xD000_01AC, 0) as u64;
-            assert_eq!((hi << 32) | lo, 0x0000_0001_1234_5678);
+        fn sio_timer_and_software_interrupt_registers_match_serial() {
+            let mut bus = WorkerBus::new(0, fresh_shared());
+            let mut serial = crate::bus::Bus::new();
+            let base = 0xd000_0000;
+            for (core, offset, value) in [
+                (0, 0x1a0, 3), (1, 0x1a0, 0x301), (1, 0x1a4, 0xffff_fff3),
+                (1, 0x1b0, 0xaaaa_5555), (0, 0x1b4, 0x1234_5678),
+                (0, 0x1b8, 0x1234), (0, 0x1bc, 0x9876), (1, 0x1bc, 0),
+            ] {
+                bus.write32(base + offset, value, core);
+                serial.write32(base + offset, value, core);
+                for reader in 0..2 {
+                    for addr in (0x1a0..=0x1bc).step_by(4) {
+                        assert_eq!(bus.read32(base + addr, reader), serial.read32(base + addr, reader));
+                    }
+                }
+            }
+            assert_eq!(bus.read32(base + 0x1a0, 0), 1);
+            assert_eq!(bus.read32(base + 0x1a4, 0), 3);
+            assert_eq!(bus.read32(base + 0x1b8, 1), u32::MAX);
         }
 
         #[test]
@@ -2616,20 +2598,20 @@ mod tests {
         fn sio_write8_non_replicating_rmw_fallback() {
             let shared = fresh_shared();
             let mut bus = WorkerBus::new(0, shared);
-            // MTIME control at 0xD000_01A0 is NOT in the replicating set.
-            bus.write32(0xD000_01A0, 0x0000_0000, 0);
-            bus.write8(0xD000_01A0, 0xAB, 0);
+            // MTIME at 0xD000_01B0 is NOT in the replicating set.
+            bus.write32(0xD000_01B0, 0x0000_0000, 0);
+            bus.write8(0xD000_01B0, 0xAB, 0);
             // RMW path must land the byte in lane 0 only.
-            assert_eq!(bus.read32(0xD000_01A0, 0) & 0xFF, 0xAB);
+            assert_eq!(bus.read32(0xD000_01B0, 0) & 0xFF, 0xAB);
         }
 
         #[test]
         fn sio_write16_non_replicating_rmw_fallback() {
             let shared = fresh_shared();
             let mut bus = WorkerBus::new(0, shared);
-            bus.write32(0xD000_01A8, 0x0000_0000, 0);
-            bus.write16(0xD000_01A8, 0xCAFE, 0);
-            assert_eq!(bus.read32(0xD000_01A8, 0) & 0xFFFF, 0xCAFE);
+            bus.write32(0xD000_01B0, 0x0000_0000, 0);
+            bus.write16(0xD000_01B0, 0xCAFE, 0);
+            assert_eq!(bus.read32(0xD000_01B0, 0) & 0xFFFF, 0xCAFE);
         }
 
         // ---- Unmapped-region bus fault dispatch ------------------------

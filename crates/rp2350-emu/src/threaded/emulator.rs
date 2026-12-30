@@ -787,6 +787,7 @@ fn core_worker_body(
         for (irq, level) in [
             (crate::irq::IRQ_SIO_IRQ_FIFO, shared.sio.fifo_irq(idx)),
             (crate::irq::IRQ_SIO_IRQ_BELL, shared.sio.doorbell_read(idx) != 0),
+            (crate::irq::IRQ_SIO_IRQ_MTIMECMP, shared.sio.mtime_check_match(idx)),
         ] {
             if level && !core.ppb.is_irq_active(irq) {
                 pending |= 1 << irq;
@@ -1069,7 +1070,6 @@ fn coordinator_worker_body(
         shared
             .master_cycle
             .fetch_add(step_q as u64, Ordering::Release);
-        shared.sio.mtime_advance(step_q as u64);
 
         tick_peripherals(&shared, step_q);
 
@@ -1136,6 +1136,7 @@ fn tick_peripherals(shared: &SharedState, cycles: u32) {
     {
         let mut timers = shared.peripherals.timers.lock().unwrap();
         timers.ticks.advance_sys(cycles, &tree);
+        shared.sio.tick_mtime_from_ticks(timers.ticks.take_riscv_edges(), cycles);
 
         if !held(RESET_TIMER0) {
             let edges = timers.ticks.take_timer0_edges();

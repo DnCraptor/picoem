@@ -27,6 +27,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 use super::SpscQueue;
+use crate::sio::{MTIME_CTRL_MASK, MTIME_CTRL_RESET, mtime_increment, update_softirq};
 
 /// Inter-core FIFO depth on real RP2350 silicon.
 const FIFO_CAPACITY: u32 = 8;
@@ -60,22 +61,16 @@ pub struct ThreadedSio {
     doorbells: [AtomicU32; 2],
 
     // Machine timer (coordinator advances, cores read via MMIO).
+    softirq: AtomicU32,
     mtime: AtomicU64,
     mtime_ctrl: AtomicU32, // bit 0 = enable
     mtimecmp: [AtomicU64; 2],
 
-    /// Per-core edge-triggered MTIMECMP match latch.
-    ///
-    /// Phase 3 seeds this from `Sio::mtime_match_asserted` so the edge
-    /// state survives the single → threaded handoff, but does **not**
-    /// consume it — MTIMECMP → IRQ wiring is deferred to Phase 5 per
-    /// LLD V7 §14. Exposed via `mtime_match_asserted_load` /
-    /// `_store` for the forthcoming Phase 5 coordinator tick.
     mtime_match_asserted: [AtomicBool; 2],
 }
 
 impl ThreadedSio {
-    /// Construct a zero-initialised `ThreadedSio`.
+    /// Construct the SIO register reset state.
     pub fn new() -> Self {
         Self {
             fifo_0to1: SpscQueue::new(FIFO_CAPACITY),
@@ -84,21 +79,20 @@ impl ThreadedSio {
             fifo_wof: [AtomicBool::new(false), AtomicBool::new(false)],
             spinlocks: AtomicU32::new(0),
             doorbells: [AtomicU32::new(0), AtomicU32::new(0)],
+            softirq: AtomicU32::new(0),
             mtime: AtomicU64::new(0),
-            mtime_ctrl: AtomicU32::new(0),
-            mtimecmp: [AtomicU64::new(0), AtomicU64::new(0)],
+            mtime_ctrl: AtomicU32::new(MTIME_CTRL_RESET),
+            mtimecmp: [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)],
             mtime_match_asserted: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 
-    /// Read the per-core MTIMECMP match-latch flag. Phase 5 coordinator
-    /// tick will observe this; Phase 3 only seeds the initial bit.
     pub fn mtime_match_asserted_load(&self, core: usize) -> bool {
         debug_assert!(core < 2);
         self.mtime_match_asserted[core].load(Relaxed)
     }
 
-    /// Write the per-core MTIMECMP match-latch flag. Phase 3 uses this
+    /// Mirror the serial runtime’s timer match state. Phase 3 uses this
     /// only during `seed`; Phase 5 wires it to the coordinator.
     pub fn mtime_match_asserted_store(&self, core: usize, val: bool) {
         debug_assert!(core < 2);
@@ -242,13 +236,51 @@ impl ThreadedSio {
     /// Write the machine timer directly (firmware init via MMIO).
     pub fn mtime_write(&self, val: u64) {
         self.mtime.store(val, Relaxed);
+        self.update_timer_matches();
     }
 
-    /// Advance MTIME by `cycles`. MUST be called only by the coordinator
-    /// thread. No-op when `mtime_ctrl` bit 0 is clear.
-    pub fn mtime_advance(&self, cycles: u64) {
-        if self.mtime_ctrl.load(Relaxed) & 1 != 0 {
-            self.mtime.fetch_add(cycles, Relaxed);
+    pub(crate) fn softirq_read(&self) -> u32 {
+        self.softirq.load(Relaxed)
+    }
+
+    pub(crate) fn softirq_write(&self, value: u32) {
+        let _ = self.softirq.fetch_update(Relaxed, Relaxed, |old| {
+            Some(update_softirq(old, value))
+        });
+    }
+
+    pub(crate) fn write_timer_half(&self, core: usize, offset: u32, value: u32) {
+        let register = if offset < 0x1b8 { &self.mtime } else { &self.mtimecmp[core] };
+        let shift = (offset & 4) * 8;
+        let mask = (u32::MAX as u64) << shift;
+        let _ = register.fetch_update(Relaxed, Relaxed, |old| {
+            Some((old & !mask) | (u64::from(value) << shift))
+        });
+        self.update_timer_matches();
+    }
+
+    pub(crate) fn tick_mtime_from_ticks(&self, riscv_edges: u32, sys_clks: u32) {
+        let increment = mtime_increment(self.mtime_ctrl_read(), riscv_edges, sys_clks);
+        self.advance_timer(u64::from(increment));
+    }
+
+    /// Advance by ticks of the selected timer clock.
+    pub fn mtime_advance(&self, ticks: u64) {
+        if self.mtime_ctrl_read() & crate::sio::MTIME_CTRL_EN != 0 {
+            self.advance_timer(ticks);
+        }
+    }
+
+    fn advance_timer(&self, ticks: u64) {
+        if ticks != 0 {
+            self.mtime.fetch_add(ticks, Relaxed);
+            self.update_timer_matches();
+        }
+    }
+
+    fn update_timer_matches(&self) {
+        for core in 0..2 {
+            self.mtime_match_asserted_store(core, self.mtime_check_match(core));
         }
     }
 
@@ -259,7 +291,7 @@ impl ThreadedSio {
 
     /// Write the MTIME_CTRL register.
     pub fn mtime_ctrl_write(&self, val: u32) {
-        self.mtime_ctrl.store(val, Relaxed);
+        self.mtime_ctrl.store(val & MTIME_CTRL_MASK, Relaxed);
     }
 
     /// Read per-core MTIMECMP.
@@ -272,6 +304,7 @@ impl ThreadedSio {
     pub fn mtimecmp_write(&self, core: usize, val: u64) {
         debug_assert!(core < 2);
         self.mtimecmp[core].store(val, Relaxed);
+        self.update_timer_matches();
     }
 
     /// True when `mtime >= mtimecmp[core]` — the match condition that
@@ -295,12 +328,13 @@ impl ThreadedSio {
             self.fifo_roe[i].store(false, Relaxed);
             self.fifo_wof[i].store(false, Relaxed);
             self.doorbells[i].store(0, Relaxed);
-            self.mtimecmp[i].store(0, Relaxed);
+            self.mtimecmp[i].store(u64::MAX, Relaxed);
             self.mtime_match_asserted[i].store(false, Relaxed);
         }
         self.spinlocks.store(0, Relaxed);
         self.mtime.store(0, Relaxed);
-        self.mtime_ctrl.store(0, Relaxed);
+        self.softirq.store(0, Relaxed);
+        self.mtime_ctrl.store(MTIME_CTRL_RESET, Relaxed);
     }
 }
 
@@ -337,6 +371,7 @@ impl ThreadedSio {
         }
         out.spinlocks.store(sio.spinlock_bits(), Relaxed);
         out.mtime.store(sio.mtime, Relaxed);
+        out.softirq.store(sio.riscv_softirq(), Relaxed);
         out.mtime_ctrl.store(sio.mtime_ctrl, Relaxed);
         out
     }
@@ -495,48 +530,22 @@ mod tests {
     }
 
     #[test]
-    fn mtime_advance_respects_enable() {
+    fn mtime_clock_and_comparators_match_serial_sio() {
         let sio = ThreadedSio::new();
-
-        // Disabled: advance is a no-op.
-        sio.mtime_advance(10);
-        assert_eq!(sio.mtime_read(), 0);
-
-        // Enabled: advance increments.
-        sio.mtime_ctrl_write(1);
-        sio.mtime_advance(10);
-        assert_eq!(sio.mtime_read(), 10);
-        sio.mtime_advance(25);
-        assert_eq!(sio.mtime_read(), 35);
-
-        // Disabling freezes the counter.
-        sio.mtime_ctrl_write(0);
-        sio.mtime_advance(100);
-        assert_eq!(sio.mtime_read(), 35);
-    }
-
-    #[test]
-    fn mtime_compare() {
-        let sio = ThreadedSio::new();
-
-        // mtimecmp defaults to 0, mtime is 0 → match.
-        assert!(sio.mtime_check_match(0));
-        assert!(sio.mtime_check_match(1));
-
-        // Raise mtimecmp past current mtime — no match.
-        sio.mtimecmp_write(0, 100);
+        assert_eq!(sio.mtime_ctrl_read(), 0xd);
         assert!(!sio.mtime_check_match(0));
-        // Core 1's compare is independent.
-        assert!(sio.mtime_check_match(1));
-
-        // Advance mtime to the compare value: match fires.
-        sio.mtime_ctrl_write(1);
-        sio.mtime_advance(100);
+        assert!(!sio.mtime_check_match(1));
+        sio.mtimecmp_write(0, 100);
+        sio.tick_mtime_from_ticks(3, 128);
+        assert_eq!(sio.mtime_read(), 3);
+        sio.mtime_ctrl_write(0);
+        sio.tick_mtime_from_ticks(100, 128);
+        assert_eq!(sio.mtime_read(), 3);
+        sio.mtime_ctrl_write(3);
+        sio.tick_mtime_from_ticks(0, 97);
+        assert_eq!(sio.mtime_read(), 100);
         assert!(sio.mtime_check_match(0));
-
-        // Overshoot also matches.
-        sio.mtime_advance(50);
-        assert!(sio.mtime_check_match(0));
+        assert!(!sio.mtime_check_match(1));
     }
 
     #[test]
@@ -597,9 +606,9 @@ mod tests {
         assert_eq!(sio.doorbell_read(0), 0);
         assert_eq!(sio.doorbell_read(1), 0);
         assert_eq!(sio.mtime_read(), 0);
-        assert_eq!(sio.mtime_ctrl_read(), 0);
-        assert_eq!(sio.mtimecmp_read(0), 0);
-        assert_eq!(sio.mtimecmp_read(1), 0);
+        assert_eq!(sio.mtime_ctrl_read(), MTIME_CTRL_RESET);
+        assert_eq!(sio.mtimecmp_read(0), u64::MAX);
+        assert_eq!(sio.mtimecmp_read(1), u64::MAX);
     }
 
     #[test]
@@ -612,7 +621,7 @@ mod tests {
 
         // MTIME_CTRL write/read.
         sio.mtime_ctrl_write(0xA5);
-        assert_eq!(sio.mtime_ctrl_read(), 0xA5);
+        assert_eq!(sio.mtime_ctrl_read(), 0x5);
 
         // MTIMECMP per-core.
         sio.mtimecmp_write(0, 0x1111_2222_3333_4444);
