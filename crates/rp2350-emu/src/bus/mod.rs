@@ -302,6 +302,7 @@ pub struct Bus {
     pub memory: Memory,
     /// Optional QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
     pub(crate) psram: Vec<u8>,
+    pub(crate) psram_cs: Option<u8>,
     /// 16 KiB 2-way set-associative XIP cache and opt-in CS0/CS1 latency model.
     pub(crate) xip_cache: XipCache,
     pub(crate) xip_stream: XipStream,
@@ -630,6 +631,7 @@ impl Bus {
         Self {
             memory: Memory::new(),
             psram: Vec::new(),
+            psram_cs: None,
             xip_cache: XipCache::new(),
             xip_stream: XipStream::default(),
             last_access_cycles: 0,
@@ -1499,6 +1501,8 @@ impl Bus {
     /// Attach a QMI CS1 PSRAM backing store mapped at `0x1100_0000` (cached)
     /// and `0x1500_0000` (uncached). Size is clamped to 16 MiB.
     pub fn attach_psram(&mut self, size_bytes: usize) {
+        self.psram_cs = None;
+        self.xip_cache.cs1 = xip::Cs1::Connected;
         self.psram.clear();
         self.psram.resize(size_bytes.min(xip::QMI_WINDOW_SIZE), 0);
         self.xip_cache.flush_all();
@@ -1690,7 +1694,7 @@ impl Bus {
                 let start = p & 7;
                 buf[..w].copy_from_slice(&data[start..start + w]);
             } else if is_cs1 {
-                buf[..w].copy_from_slice(&self.psram[p..p + w]);
+                self.xip_cache.cs1.read(&mut buf[..w], &self.psram, p);
             } else {
                 return Some(self.read_flash_width(off, width));
             }
@@ -2409,8 +2413,16 @@ impl Bus {
                                 }
                             }
                         }
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(
+                                base,
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
+                        }
                         UART0_BASE | UART1_BASE | SPI0_BASE | SPI1_BASE | I2C0_BASE | I2C1_BASE
-                        | ADC_BASE | PWM_BASE | IO_BANK0_BASE | PADS_BANK0_BASE => {
+                        | ADC_BASE | PWM_BASE => {
                             // Phase 2 peripherals that don't need narrow
                             // byte dispatch (already intercepted above for
                             // UART_DR / SSPDR / IC_DATA_CMD). Use the same
@@ -2428,9 +2440,7 @@ impl Bus {
                                     I2C0_BASE => self.i2c[0].read32(reg_offset),
                                     I2C1_BASE => self.i2c[1].read32(reg_offset),
                                     ADC_BASE => self.adc.read32(reg_offset),
-                                    PWM_BASE => self.pwm.read32(reg_offset),
-                                    IO_BANK0_BASE => self.io_bank0.read32(reg_offset),
-                                    _ => self.pads_bank0.read32(reg_offset),
+                                    _ => self.pwm.read32(reg_offset),
                                 };
                                 let mut bytes = old_word.to_le_bytes();
                                 bytes[byte_idx] = val;
@@ -2482,16 +2492,12 @@ impl Bus {
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                PWM_BASE => self.pwm.write32(
+                                _ => self.pwm.write32(
                                     reg_offset,
                                     word_val,
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                IO_BANK0_BASE => {
-                                    self.io_bank0.write32(reg_offset, word_val, pass_alias)
-                                }
-                                _ => self.pads_bank0.write32(reg_offset, word_val, pass_alias),
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
@@ -3183,8 +3189,16 @@ impl Bus {
                                 }
                             }
                         }
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(
+                                base,
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
+                                alias,
+                            );
+                        }
                         UART0_BASE | UART1_BASE | SPI0_BASE | SPI1_BASE | I2C0_BASE | I2C1_BASE
-                        | ADC_BASE | PWM_BASE | IO_BANK0_BASE | PADS_BANK0_BASE => {
+                        | ADC_BASE | PWM_BASE => {
                             // Phase 2 peripherals halfword path — subword
                             // alias preservation.
                             let word_addr = canonical & !3;
@@ -3199,9 +3213,7 @@ impl Bus {
                                     I2C0_BASE => self.i2c[0].read32(reg_offset),
                                     I2C1_BASE => self.i2c[1].read32(reg_offset),
                                     ADC_BASE => self.adc.read32(reg_offset),
-                                    PWM_BASE => self.pwm.read32(reg_offset),
-                                    IO_BANK0_BASE => self.io_bank0.read32(reg_offset),
-                                    _ => self.pads_bank0.read32(reg_offset),
+                                    _ => self.pwm.read32(reg_offset),
                                 };
                                 let mut halves: [u16; 2] =
                                     [old_word as u16, (old_word >> 16) as u16];
@@ -3254,16 +3266,12 @@ impl Bus {
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                PWM_BASE => self.pwm.write32(
+                                _ => self.pwm.write32(
                                     reg_offset,
                                     word_val,
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                IO_BANK0_BASE => {
-                                    self.io_bank0.write32(reg_offset, word_val, pass_alias)
-                                }
-                                _ => self.pads_bank0.write32(reg_offset, word_val, pass_alias),
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
@@ -3627,8 +3635,9 @@ impl Bus {
                             self.pwm.write32(offset, val, alias, &mut ext_irqs);
                             self.raise_irqs_u64(ext_irqs);
                         }
-                        IO_BANK0_BASE => self.io_bank0.write32(offset, val, alias),
-                        PADS_BANK0_BASE => self.pads_bank0.write32(offset, val, alias),
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(base, offset, val, alias);
+                        }
                         HSTX_CTRL_BASE => self.hstx.write_ctrl(offset, val, alias),
                         HSTX_FIFO_BASE => self.hstx.write_fifo(offset, val),
                         DMA_BASE => self.dma.write32(offset, val, alias),

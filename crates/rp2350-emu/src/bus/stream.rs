@@ -120,9 +120,12 @@ impl Bus {
         let offset = self.qmi_offset(offset, cs1, region.is_translated())?;
         if cs1 {
             let start = self.psram_at(offset);
-            Some(u32::from_le_bytes(
-                self.psram.get(start..start + 4)?.try_into().ok()?,
-            ))
+            if start + 4 > self.psram.len() {
+                return None;
+            }
+            let mut bytes = [0; 4];
+            self.xip_cache.cs1.read(&mut bytes, &self.psram, start);
+            Some(u32::from_le_bytes(bytes))
         } else if self.flash_loaded {
             Some(self.read_flash_width(offset, 4))
         } else {

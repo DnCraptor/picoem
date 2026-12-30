@@ -544,6 +544,9 @@ impl Emulator {
         self.bus.timer0.reset();
         self.bus.timer1.reset();
         self.bus.sio.reset();
+        self.bus.io_bank0.reset();
+        self.bus.pads_bank0.reset();
+        self.bus.update_psram_cs();
         for pio in &mut self.bus.pio {
             pio.reset();
         }
@@ -784,6 +787,21 @@ impl Emulator {
     pub fn attach_psram(&mut self, size_bytes: usize) {
         self.bus.attach_psram(size_bytes);
         self.drain_region_invalidations();
+    }
+
+    /// Attach a PSRAM whose CS input is wired to a specific QMI CS1n output.
+    /// Unlike `attach_psram`, this checks the firmware's pin mux and pad settings.
+    pub fn attach_psram_on_cs(&mut self, size_bytes: usize, gpio: u8) -> Result<(), &'static str> {
+        if self.execution_model == ExecutionModel::Threaded {
+            return Err("PSRAM requires the serial runtime");
+        }
+        if !matches!(gpio, 0 | 8 | 19 | 47) {
+            return Err("PSRAM_CS must be GPIO 0, 8, 19 or 47");
+        }
+        self.attach_psram(size_bytes);
+        self.bus.psram_cs = Some(gpio);
+        self.bus.update_psram_cs();
+        Ok(())
     }
 
     /// Configure opt-in XIP/CS1 wait-state timing model.

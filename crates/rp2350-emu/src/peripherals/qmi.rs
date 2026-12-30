@@ -21,6 +21,7 @@ const DIRECT_TX: u32 = 0x04;
 const DIRECT_RX: u32 = 0x08;
 pub const M0_TIMING: u32 = 0x0C;
 pub const M1_TIMING: u32 = 0x20;
+pub(crate) const M1_RFMT: u32 = 0x24;
 const ATRANS0: u32 = 0x34;
 const ATRANS7: u32 = 0x50;
 const WORDS: usize = 28;
@@ -101,6 +102,17 @@ impl Qmi {
     #[inline]
     pub fn is_direct(&self) -> bool {
         self.regs[0] & CSR_EN != 0
+    }
+
+    pub(crate) fn cs1_quad_read(&self) -> bool {
+        let format = self.regs[M1_RFMT as usize / 4];
+        let addr_width = format >> 2 & 3;
+        let data_width = format >> 8 & 3;
+        addr_width == 2 && data_width == 2
+    }
+
+    pub(crate) fn end_psram_command(&mut self) {
+        self.psram.end();
     }
 
     /// The flash is erasing or programming: it does not answer a read.
@@ -227,8 +239,13 @@ impl Qmi {
             if self.selected[0] && !flash.is_empty() {
                 r &= self.flash.transfer(out, quad, now, flash);
             }
-            if self.selected[1] && !psram.is_empty() {
-                r &= self.psram.transfer(out, quad, psram.len());
+            if self.selected[1] {
+                if !psram.is_empty() {
+                    r &= self.psram.transfer(out, quad, psram.len());
+                } else if !self.selected[0] && !quad {
+                    // SD1 has a pull-down when no chip drives a serial response.
+                    r = 0;
+                }
             }
             back |= (r as u16) << (8 * i);
         }

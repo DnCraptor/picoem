@@ -9,8 +9,7 @@
 //!   STATUS are ignored.
 //! * `GPIOn_CTRL` at `0x04 + n*0x08` — plain-storage 32-bit word
 //!   covering FUNCSEL, OUTOVER, OEOVER, INOVER, IRQOVER (datasheet
-//!   §9.11.2.1). **No active pin routing** — peripherals do not drive
-//!   pin state through FUNCSEL in V5 (§4 observability constraint).
+//!   §9.11.2.1). A PSRAM wired to a GPIO requires the CS1n function.
 //!
 //! After the 48-pin CTRL/STATUS pairs, the per-proc interrupt registers:
 //!
@@ -38,6 +37,9 @@ const GPIO_STRIDE: u32 = 0x08;
 const GPIO_STATUS_OFFSET: u32 = 0x00;
 /// `GPIOn_CTRL` offset within a bank.
 const GPIO_CTRL_OFFSET: u32 = 0x04;
+const GPIO_CTRL_MASK: u32 = 0x3003_f01f;
+const FUNC_NULL: u32 = 31;
+const FUNC_XIP_CS1: u32 = 9;
 
 /// End of the per-GPIO bank region. `0x04 + 47*0x08 = 0x17C + 4 = 0x180`.
 const GPIO_BANK_END: u32 = (GPIO_COUNT as u32) * GPIO_STRIDE;
@@ -82,7 +84,7 @@ pub struct IoBank0Regs {
 impl IoBank0Regs {
     pub fn new() -> Self {
         Self {
-            ctrl: [0; GPIO_COUNT],
+            ctrl: [FUNC_NULL; GPIO_COUNT],
             intr: [0; INT_GROUP_COUNT],
             proc0_inte: [0; INT_GROUP_COUNT],
             proc0_intf: [0; INT_GROUP_COUNT],
@@ -91,6 +93,14 @@ impl IoBank0Regs {
             dormant_wake_inte: [0; INT_GROUP_COUNT],
             dormant_wake_intf: [0; INT_GROUP_COUNT],
         }
+    }
+
+    pub(crate) fn routes_cs1(&self, pin: u8) -> bool {
+        let ctrl = self.ctrl[pin as usize];
+        let function = ctrl & 31;
+        let out_override = (ctrl >> 12) & 3;
+        let oe_override = (ctrl >> 14) & 3;
+        function == FUNC_XIP_CS1 && out_override == 0 && matches!(oe_override, 0 | 3)
     }
 
     pub fn reset(&mut self) {
@@ -180,7 +190,7 @@ impl IoBank0Regs {
                 GPIO_CTRL_OFFSET => {
                     let mut stored = self.ctrl[gpio];
                     apply_alias_rmw(&mut stored, value, alias);
-                    self.ctrl[gpio] = stored;
+                    self.ctrl[gpio] = stored & GPIO_CTRL_MASK;
                 }
                 _ => {}
             }
@@ -257,9 +267,9 @@ mod tests {
     }
 
     #[test]
-    fn reset_defaults_all_zero() {
+    fn reset_disconnects_all_functions() {
         let b = IoBank0Regs::new();
-        assert_eq!(b.ctrl.iter().sum::<u32>(), 0);
+        assert_eq!(b.ctrl, [31; GPIO_COUNT]);
     }
 
     #[test]
@@ -274,22 +284,22 @@ mod tests {
     fn gpio_ctrl_roundtrips_for_last_pin() {
         let mut b = IoBank0Regs::new();
         b.write32(gpio_ctrl_offset(47), 0xDEAD_BEEF, 0);
-        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0xDEAD_BEEF);
+        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0x1001_b00f);
     }
 
     #[test]
-    fn status_reads_cap_ctrl_in_v5() {
+    fn ctrl_bits_outside_the_register_read_zero() {
         let mut b = IoBank0Regs::new();
-        b.write32(gpio_ctrl_offset(5), 0x0000_1234, 0);
-        // STATUS mirrors CTRL — V5 plain-storage model.
-        assert_eq!(b.read32(gpio_status_offset(5)), 0x0000_1234);
+        b.write32(gpio_ctrl_offset(5), u32::MAX, 0);
+        assert_eq!(b.read32(gpio_ctrl_offset(5)), 0x3003_f01f);
     }
 
     #[test]
     fn status_writes_dropped() {
         let mut b = IoBank0Regs::new();
+        let before = b.read32(gpio_status_offset(0));
         b.write32(gpio_status_offset(0), 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(gpio_status_offset(0)), 0);
+        assert_eq!(b.read32(gpio_status_offset(0)), before);
     }
 
     #[test]

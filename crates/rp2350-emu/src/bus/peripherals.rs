@@ -1,4 +1,5 @@
 use super::Bus;
+use super::xip::Cs1;
 use picoem_common::clocks::{pll_cs_read_with_lock, pll_should_arm_lock};
 
 /// Map a PLL register offset (`0x000`, `0x004`, `0x008`, `0x00C`) to
@@ -122,6 +123,13 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            if self.is_held_in_reset_bit(super::RESET_IO_BANK0) {
+                self.io_bank0.reset();
+            }
+            if self.is_held_in_reset_bit(super::RESET_PADS_BANK0) {
+                self.pads_bank0.reset();
+            }
+            self.update_psram_cs();
             if self.is_held_in_reset_bit(super::RESET_HSTX) {
                 self.hstx.reset();
             }
@@ -466,6 +474,33 @@ impl Bus {
         self.pll_usb_write_at(offset, val, alias, master_cycle);
     }
 
+    pub(crate) fn update_psram_cs(&mut self) {
+        let Some(pin) = self.psram_cs else { return };
+        let route = if self.io_bank0.routes_cs1(pin) && self.pads_bank0.can_drive(pin) {
+            Cs1::Connected
+        } else {
+            Cs1::Open {
+                quad: self.qmi.cs1_quad_read(),
+            }
+        };
+        if self.xip_cache.cs1 != route {
+            self.qmi.end_psram_command();
+            self.xip_cache.cs1 = route;
+            self.dma_cs1_run = None;
+            // A decoded opcode can bypass the next external read. Hardware cache lines survive.
+            self.pending_invalidation_regions |= super::invalidation_regions::XIP;
+        }
+    }
+
+    pub(super) fn bank0_write(&mut self, base: u32, offset: u32, value: u32, alias: u32) {
+        if base == super::IO_BANK0_BASE {
+            self.io_bank0.write32(offset, value, alias);
+        } else {
+            self.pads_bank0.write32(offset, value, alias);
+        }
+        self.update_psram_cs();
+    }
+
     // --- QMI (0x400D0000) --- QSPI memory interface
     pub(crate) fn qmi_write(&mut self, offset: u32, val: u32, alias: u32) {
         let hz = self.clock_tree.sys_clk_hz;
@@ -475,9 +510,14 @@ impl Bus {
         } else {
             &mut []
         };
-        let effects = self
-            .qmi
-            .write32(offset, val, alias, now, hz, flash, &mut self.psram);
+        let psram: &mut [u8] = match self.xip_cache.cs1 {
+            Cs1::Connected => &mut self.psram,
+            Cs1::Open { .. } => &mut [],
+        };
+        let effects = self.qmi.write32(offset, val, alias, now, hz, flash, psram);
+        if offset == crate::peripherals::qmi::M1_RFMT {
+            self.update_psram_cs();
+        }
         if effects.contents {
             self.pending_invalidation_regions |= super::invalidation_regions::XIP;
         }

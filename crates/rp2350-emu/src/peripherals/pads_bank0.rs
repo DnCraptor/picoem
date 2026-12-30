@@ -29,6 +29,9 @@ const GPIO_PAD_END: u32 = GPIO_PAD_START + (PAD_COUNT as u32) * 4;
 /// Per-pad register mask. Bits: bit 0=slewfast, bit 1=schmitt,
 /// bit 2=pde, bit 3=pue, bits 4:5=drive, bit 6=ie, bit 7=od, bit 8=iso.
 const PAD_MASK: u32 = 0x1FF;
+const PAD_RESET: u32 = 0x116;
+const PAD_ISO: u32 = 1 << 8;
+const PAD_OD: u32 = 1 << 7;
 const PAD_PDE: u32 = 1 << 2;
 const PAD_PUE: u32 = 1 << 3;
 
@@ -42,7 +45,7 @@ impl PadsBank0Regs {
     pub fn new() -> Self {
         Self {
             voltage_select: 0,
-            pads: [0; PAD_COUNT],
+            pads: [PAD_RESET; PAD_COUNT],
             pulled_up: 0,
         }
     }
@@ -51,6 +54,10 @@ impl PadsBank0Regs {
     /// keeps its last level, which is not modelled: it counts as pulled down.
     pub fn pulled_up(&self) -> u64 {
         self.pulled_up
+    }
+
+    pub(crate) fn can_drive(&self, pin: u8) -> bool {
+        self.pads[pin as usize] & (PAD_ISO | PAD_OD) == 0
     }
 
     pub fn reset(&mut self) {
@@ -110,7 +117,7 @@ mod tests {
     fn reset_defaults() {
         let p = PadsBank0Regs::new();
         assert_eq!(p.voltage_select, 0);
-        assert!(p.pads.iter().all(|&v| v == 0));
+        assert_eq!(p.pads, [0x116; PAD_COUNT]);
     }
 
     #[test]

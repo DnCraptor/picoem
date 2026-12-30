@@ -120,6 +120,112 @@ fn absent_cs1_never_reads_cs0() {
     assert_eq!(bus.read32(0x1000_0240, 0), 0x1234_5678);
 }
 
+const GPIO_CTRL: u32 = 0x4002_8004;
+const GPIO_PAD: u32 = 0x4003_8004;
+const M1_UNCACHED: u32 = 0x1500_0000;
+const M1_CACHED: u32 = 0x1100_0000;
+const QMI: u32 = 0x400d_0000;
+
+fn psram_id(bus: &mut Bus) -> u16 {
+    const DIRECT_CS1: u32 = 1 | (1 << 3);
+    const NO_PUSH: u32 = 1 << 20;
+    bus.write32(QMI, DIRECT_CS1, 0);
+    for byte in [0x9f, 0, 0, 0] {
+        bus.write32(QMI + 4, NO_PUSH | byte, 0);
+    }
+    bus.write32(QMI + 4, 0, 0);
+    bus.write32(QMI + 4, 0, 0);
+    let id = bus.read32(QMI + 8, 0) << 8 | bus.read32(QMI + 8, 0);
+    bus.write32(QMI, 0, 0);
+    id as u16
+}
+
+#[test]
+fn narrow_bank0_writes_replicate_across_the_register() {
+    let mut bus = Bus::new();
+    bus.write8(GPIO_CTRL + 2, 0x13, 0);
+    assert_eq!(bus.read32(GPIO_CTRL, 0), 0x1003_1013);
+    bus.write16(GPIO_CTRL + 2, 0x3123, 0);
+    assert_eq!(bus.read32(GPIO_CTRL, 0), 0x3003_3003);
+    bus.write8(GPIO_PAD + 1, 0x51, 0);
+    assert_eq!(bus.read32(GPIO_PAD, 0), 0x151);
+}
+
+#[test]
+fn psram_cs_tracks_pin_mux_isolation_and_output_overrides() {
+    let mut emu = crate::Emulator::new(Default::default());
+    for pin in [1, 20, 46, 48, 255] {
+        assert!(emu.attach_psram_on_cs(4096, pin).is_err());
+    }
+    for pin in [0, 8, 19, 47] {
+        emu.attach_psram_on_cs(4096, pin).unwrap();
+        let ctrl = GPIO_CTRL + 8 * u32::from(pin);
+        let pad = GPIO_PAD + 4 * u32::from(pin);
+        let bus = &mut emu.bus;
+        bus.write32(ctrl, 9, 0);
+        assert_eq!(psram_id(bus), 0, "isolated pad");
+        bus.write32(pad, 0x5a, 0);
+        assert_eq!(psram_id(bus), 0x0d5d);
+        for bits in [3 << 12, 2 << 14] {
+            bus.write32(ctrl + 0x2000, bits, 0);
+            assert_eq!(psram_id(bus), 0);
+            bus.write32(ctrl + 0x3000, bits, 0);
+            assert_eq!(psram_id(bus), 0x0d5d);
+        }
+        bus.write32(pad, 0xda, 0);
+        assert_eq!(psram_id(bus), 0, "pad output disabled");
+        bus.write32(pad, 0x5a, 0);
+        bus.write32(ctrl, 5, 0);
+        assert_eq!(psram_id(bus), 0, "SIO selected");
+        emu.reset();
+        assert_eq!(psram_id(&mut emu.bus), 0);
+    }
+    emu.attach_psram(4096);
+    assert_eq!(psram_id(&mut emu.bus), 0x0d5d);
+}
+
+#[test]
+fn cs1_disconnect_only_affects_external_transfers() {
+    let mut emu = crate::Emulator::new(Default::default());
+    emu.attach_psram_on_cs(4096, 47).unwrap();
+    let bus = &mut emu.bus;
+    let ctrl = GPIO_CTRL + 8 * 47;
+    bus.write32(QMI + 0x24, 0x612aa, 0);
+    bus.write32(GPIO_PAD + 4 * 47, 0x5a, 0);
+    bus.write32(GPIO_CTRL + 8 * 8, 9, 0);
+    bus.write32(GPIO_PAD + 4 * 8, 0x5a, 0);
+    assert_eq!(
+        psram_id(bus),
+        0,
+        "GPIO8 cannot select a chip wired to GPIO47"
+    );
+    bus.write32(ctrl, 9, 0);
+    bus.write32(M1_UNCACHED, 123, 0);
+    bus.write32(M1_UNCACHED + 4, 456, 0);
+    assert_eq!(bus.read32(M1_CACHED, 0), 123);
+    bus.write32(ctrl, 9 | (3 << 12), 0);
+    bus.write32(M1_UNCACHED, 789, 0);
+    assert_eq!(bus.read32(M1_CACHED, 0), 123);
+    assert_eq!(bus.read32(M1_UNCACHED + 4, 0), 0x4444_4444);
+    assert_eq!(bus.read8(0x1d00_000b, 0), 0xbb);
+    assert_eq!(bus.read16(M1_UNCACHED + 6, 0), 0x6666);
+    assert_eq!(bus.read32(M1_CACHED + 12, 0), 0x8888_8888);
+    bus.write32(0x400c_8014, M1_CACHED + 4, 0);
+    bus.write32(0x400c_8018, 1, 0);
+    bus.tick_peripherals(1);
+    assert_eq!(bus.read32(0x400c_801c, 0), 0x4444_4444);
+    bus.write32(M1_CACHED + 4, 999, 0);
+    bus.write32(M1_CACHED + 16, 111, 0);
+    bus.write8(0x1900_0003, 0, 0);
+    bus.write32(ctrl, 9, 0);
+    assert_eq!(bus.read32(M1_UNCACHED, 0), 123);
+    assert_eq!(bus.read32(M1_UNCACHED + 4, 0), 456);
+    assert_eq!(bus.read32(M1_CACHED + 4, 0), 999);
+    bus.write8(0x1900_0013, 0, 0);
+    assert_eq!(bus.read32(M1_UNCACHED + 16, 0), 111);
+    assert!(!bus.bus_fault(0));
+}
+
 /// How murr finds a PSRAM's size: it writes where a smaller chip has its
 /// start again.
 #[test]

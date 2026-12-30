@@ -244,8 +244,26 @@ pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cs1 {
+    Connected,
+    Open { quad: bool },
+}
+
+impl Cs1 {
+    pub(super) fn read(self, bytes: &mut [u8], psram: &[u8], address: usize) {
+        match self {
+            Self::Connected => bytes.copy_from_slice(&psram[address..address + bytes.len()]),
+            // A2, 126 MHz: the undriven quad bus retains the final address nibble.
+            Self::Open { quad: true } => bytes.fill((address as u8 & 15) * 0x11),
+            Self::Open { quad: false } => bytes.fill(0),
+        }
+    }
+}
+
 /// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
 pub struct XipCache {
+    pub(super) cs1: Cs1,
     ways: Box<[[CacheWay; 2]]>,
     replacement: u32,
     /// Host snapshots include dirty writes without changing what the QMI sees.
@@ -263,6 +281,7 @@ pub struct XipCache {
 impl XipCache {
     pub fn new() -> Self {
         Self {
+            cs1: Cs1::Connected,
             ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS].into_boxed_slice(),
             replacement: 1,
             host_view: OnceLock::new(),
@@ -414,7 +433,7 @@ impl XipCache {
             if !line.pinned {
                 line.psram_base = Some(physical & !7);
             }
-        } else {
+        } else if self.cs1 == Cs1::Connected {
             psram[physical..physical + bytes.len()].copy_from_slice(bytes);
         }
         self.refresh_host_line(physical & !7, psram);
@@ -480,7 +499,7 @@ impl XipCache {
         if cs1 && !psram.is_empty() {
             let base = physical & !7;
             let len = (psram.len() - base).min(8);
-            line.data[..len].copy_from_slice(&psram[base..base + len]);
+            self.cs1.read(&mut line.data[..len], psram, base);
             line.psram_base = Some(base);
         }
         self.ways[set][way] = line;
@@ -536,7 +555,9 @@ impl XipCache {
         if !line.dirty {
             return 0;
         }
-        line.copy_to(psram);
+        if self.cs1 == Cs1::Connected {
+            line.copy_to(psram);
+        }
         line.dirty = false;
         if let Some(base) = line.psram_base {
             self.refresh_host_line(base, psram);

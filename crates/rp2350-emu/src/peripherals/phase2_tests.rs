@@ -304,7 +304,7 @@ fn io_bank0_gpio25_ctrl_roundtrip() {
     // GPIO25_CTRL = 0x04 + 25*0x08 = 0xCC.
     let addr = IO_BANK0_BASE + 25 * 8 + 4;
     bus.write32(addr, 0xDEAD_BEEF, 0);
-    assert_eq!(bus.read32(addr, 0), 0xDEAD_BEEF);
+    assert_eq!(bus.read32(addr, 0), 0x1001_b00f);
 }
 
 #[test]
@@ -370,9 +370,8 @@ fn resets_guard_held_io_bank0_reads_zero() {
     bus.write32(RESETS_BASE + 0x2000, 1 << RESET_IO_BANK0, 0);
     // Held: reads 0.
     assert_eq!(bus.read32(IO_BANK0_BASE + 0x04, 0), 0);
-    // Release and re-read — stored value still present.
     bus.write32(RESETS_BASE + 0x3000, 1 << RESET_IO_BANK0, 0);
-    assert_eq!(bus.read32(IO_BANK0_BASE + 0x04, 0), 0xABCD);
+    assert_eq!(bus.read32(IO_BANK0_BASE + 0x04, 0), 31);
 }
 
 // ----------------------------------------------------------------------------

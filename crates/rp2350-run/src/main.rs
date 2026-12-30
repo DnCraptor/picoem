@@ -77,7 +77,9 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
             emu.program_flash(0, &held);
         }
     }
-    if keys.psram != 0 {
+    if let Some(gpio) = keys.psram_cs {
+        emu.attach_psram_on_cs(keys.psram * MB, gpio)?;
+    } else if keys.psram != 0 {
         emu.attach_psram(keys.psram * MB);
     }
     let parts = image::parts(&keys.image, &read(&keys.image)?)?;

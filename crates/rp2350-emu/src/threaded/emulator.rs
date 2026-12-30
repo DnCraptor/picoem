@@ -252,6 +252,7 @@ impl ThreadedEmulator {
             warned_clk_enable_clear: _,
             reservation: _,
             psram: _,
+            psram_cs: _,
             xip_cache: _,
             xip_stream: _,
         } = bus;
