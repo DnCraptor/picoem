@@ -25,7 +25,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 use super::SpscQueue;
-use crate::sio::{MTIME_CTRL_MASK, MTIME_CTRL_RESET, mtime_increment, update_softirq};
+use crate::sio::{MTIME_CTRL_MASK, MTIME_CTRL_RESET, update_softirq};
 
 /// Inter-core FIFO depth on real RP2350 silicon.
 const FIFO_CAPACITY: u32 = 8;
@@ -90,8 +90,7 @@ impl ThreadedSio {
         self.mtime_match_asserted[core].load(Relaxed)
     }
 
-    /// Mirror the serial runtime’s timer match state. Phase 3 uses this
-    /// only during `seed`; Phase 5 wires it to the coordinator.
+    /// Mirror the serial runtime’s timer match state.
     pub fn mtime_match_asserted_store(&self, core: usize, val: bool) {
         debug_assert!(core < 2);
         self.mtime_match_asserted[core].store(val, Relaxed);
@@ -242,13 +241,17 @@ impl ThreadedSio {
     }
 
     pub(crate) fn softirq_write(&self, value: u32) {
-        let _ = self.softirq.fetch_update(Relaxed, Relaxed, |old| {
-            Some(update_softirq(old, value))
-        });
+        let _ = self
+            .softirq
+            .fetch_update(Relaxed, Relaxed, |old| Some(update_softirq(old, value)));
     }
 
     pub(crate) fn write_timer_half(&self, core: usize, offset: u32, value: u32) {
-        let register = if offset < 0x1b8 { &self.mtime } else { &self.mtimecmp[core] };
+        let register = if offset < 0x1b8 {
+            &self.mtime
+        } else {
+            &self.mtimecmp[core]
+        };
         let shift = (offset & 4) * 8;
         let mask = (u32::MAX as u64) << shift;
         let _ = register.fetch_update(Relaxed, Relaxed, |old| {
@@ -257,8 +260,16 @@ impl ThreadedSio {
         self.update_timer_matches();
     }
 
+    #[cfg(any(
+        test,
+        all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        )
+    ))]
     pub(crate) fn tick_mtime_from_ticks(&self, riscv_edges: u32, sys_clks: u32) {
-        let increment = mtime_increment(self.mtime_ctrl_read(), riscv_edges, sys_clks);
+        let increment = crate::sio::mtime_increment(self.mtime_ctrl_read(), riscv_edges, sys_clks);
         self.advance_timer(u64::from(increment));
     }
 

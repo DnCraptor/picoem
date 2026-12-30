@@ -1,11 +1,5 @@
-//! SIO Interpolator (RP2350 §2.7).
-//!
-//! Live arithmetic model for the interpolator unit, replacing the prior
-//! dead-storage `[[u32; 32]; 2]` backing. Each core owns two `Interp`
-//! instances (INTERP0 and INTERP1) — see `sio::Sio` for the wiring.
-//!
-//! Register map (datasheet §2.7, offsets relative to the interp base —
-//! `0x80` for INTERP0, `0xC0` for INTERP1, inside the 4 KB SIO window):
+//! RP2350 SIO interpolators, DS-4 §§3.1.10–11. Offsets are relative
+//! to the per-core INTERP0 or INTERP1 register block.
 //!
 //! | Offset | Register    | Notes                                                     |
 //! |--------|-------------|-----------------------------------------------------------|
@@ -22,40 +16,27 @@
 //! | 0x28   | PEEK_FULL   | RO — ditto                                                |
 //! | 0x2C   | CTRL_LANE0  | RW — read returns CTRL + OVERF bits                       |
 //! | 0x30   | CTRL_LANE1  | RW                                                        |
-//! | 0x34   | ACCUM0_ADD  | W  — `ACCUM0 += value & 0xFFFFFF`                         |
-//! | 0x38   | ACCUM1_ADD  | W  — `ACCUM1 += value & 0xFFFFFF`                         |
-//! | 0x3C   | BASE_1AND0  | W  — writes low/high 16-bit halves to BASE0 / BASE1       |
-//!
-//! See HLD `wrk_docs/2026.04.17 - HLD - RP2350 Coverage Gap Fill V5.md`
-//! §5 (Part B) for the implementation scope.
+//! | 0x34   | ACCUM0_ADD  | Read shifted and masked lane 0, write adds to ACCUM0      |
+//! | 0x38   | ACCUM1_ADD  | Read shifted and masked lane 1, write adds to ACCUM1      |
+//! | 0x3C   | BASE_1AND0  | Write both bases with per-lane sign extension              |
 
 use super::super::peripherals::apply_alias_rmw;
 
-/// Mask of bits owned by `CTRL_LANE` (config + OVERF flags occupy
-/// bits [25:0]; bits [31:26] are reserved and read as 0).
-const CTRL_BITS_MASK: u32 = 0x03FF_FFFF;
-/// OVERF flags occupy bits [25:23] in `CTRL_LANE0` only (readable there).
-const CTRL_OVERF_MASK: u32 = 0x0380_0000;
-/// OVERF0 = bit 23, OVERF1 = bit 24, OVERF = bit 25.
+const LANE_CONFIG: u32 = (1 << 21) - 1;
 const CTRL_OVERF0: u32 = 1 << 23;
 const CTRL_OVERF1: u32 = 1 << 24;
 const CTRL_OVERF: u32 = 1 << 25;
 
-/// Interpolator state.
-///
-/// Two lanes (0, 1) plus three BASE registers. CTRL_LANE0 stores both
-/// the lane-0 control bits and the sticky OVERF flags in bits [25:23].
-/// CTRL_LANE1 holds only lane-1 control bits; its bits [25:23] read 0.
 pub struct Interp {
     /// ACCUM0, ACCUM1.
     pub accum: [u32; 2],
     /// BASE0, BASE1, BASE2.
     pub base: [u32; 3],
-    /// CTRL_LANE0, CTRL_LANE1. OVERF flags are stored inside CTRL_LANE0.
+    /// OVERF is a live readout and has no storage.
     pub ctrl_lane: [u32; 2],
 }
 
-// --- CTRL bit encodings (per §2.7) ---
+// CTRL_LANE0 and CTRL_LANE1
 
 const CTRL_SHIFT_SHIFT: u32 = 0;
 const CTRL_SHIFT_MASK: u32 = 0x1F;
@@ -111,10 +92,13 @@ impl Interp {
             0x20 => self.compute_lane(0, is_interp1),
             0x24 => self.compute_lane(1, is_interp1),
             0x28 => self.compute_full(is_interp1),
-            0x2C => self.ctrl_lane[0] & CTRL_BITS_MASK,
-            0x30 => (self.ctrl_lane[1] & CTRL_BITS_MASK) & !CTRL_OVERF_MASK,
-            // ACCUM*_ADD and BASE_1AND0 are W-only; reads return 0.
-            0x34 | 0x38 | 0x3C => 0,
+            0x2C => {
+                let mode = if is_interp1 { CTRL_CLAMP } else { CTRL_BLEND };
+                (self.ctrl_lane[0] & (LANE_CONFIG | mode)) | self.overflow_flags()
+            }
+            0x30 => self.ctrl_lane[1] & LANE_CONFIG,
+            0x34 => self.shifted_lane(0),
+            0x38 => self.shifted_lane(1),
             _ => 0,
         }
     }
@@ -132,46 +116,29 @@ impl Interp {
             0x10 => apply_alias_rmw(&mut self.base[2], value, alias),
             // POP_LANE*, POP_FULL, PEEK_LANE*, PEEK_FULL: writes ignored.
             0x14 | 0x18 | 0x1C | 0x20 | 0x24 | 0x28 => {}
-            0x2C => {
-                // CTRL_LANE0: bits [22:0] are CTRL config; bits [25:23] are
-                // W1C OVERF flags. Apply the alias RMW to the whole 26-bit
-                // view, then treat the OVERF field specially: writes of 1
-                // to an OVERF bit clear it (W1C).
-                //
-                // Natural interpretation: a plain write sets CTRL bits
-                // verbatim and clears any OVERF bit the caller wrote as 1.
-                // XOR/SET/CLR aliases are rare on SIO (no APB here), so we
-                // go with the plain-write semantics the datasheet
-                // documents. The alias machinery is preserved for parity.
-                let cur_ctrl = self.ctrl_lane[0] & !CTRL_OVERF_MASK;
-                let cur_overf = self.ctrl_lane[0] & CTRL_OVERF_MASK;
-                let mut new_ctrl = cur_ctrl;
-                apply_alias_rmw(&mut new_ctrl, value & !CTRL_OVERF_MASK, alias);
-                // W1C the OVERF bits against the incoming value.
-                let new_overf = cur_overf & !(value & CTRL_OVERF_MASK);
-                self.ctrl_lane[0] = (new_ctrl & !CTRL_OVERF_MASK) | new_overf;
+            0x2C | 0x30 => {
+                let lane = usize::from(offset & 0x3f == 0x30);
+                let mask = if lane == 0 {
+                    LANE_CONFIG | CTRL_BLEND | CTRL_CLAMP
+                } else {
+                    LANE_CONFIG
+                };
+                apply_alias_rmw(&mut self.ctrl_lane[lane], value & mask, alias);
             }
-            0x30 => {
-                // CTRL_LANE1 has no OVERF field; plain aliased store, but
-                // also mask the OVERF region to 0 (it reads as 0).
-                let mut new_ctrl = self.ctrl_lane[1] & !CTRL_OVERF_MASK;
-                apply_alias_rmw(&mut new_ctrl, value & !CTRL_OVERF_MASK, alias);
-                self.ctrl_lane[1] = new_ctrl & !CTRL_OVERF_MASK;
-            }
-            0x34 => {
-                // ACCUM0_ADD: ACCUM0 += value & 0xFFFFFF (24-bit add).
-                let inc = value & 0x00FF_FFFF;
-                self.accum[0] = self.accum[0].wrapping_add(inc);
-            }
-            0x38 => {
-                // ACCUM1_ADD.
-                let inc = value & 0x00FF_FFFF;
-                self.accum[1] = self.accum[1].wrapping_add(inc);
+            0x34 | 0x38 => {
+                // A2 adds the entire bus word, including bits 31:24.
+                let lane = usize::from(offset & 0x3f == 0x38);
+                self.accum[lane] = self.accum[lane].wrapping_add(value);
             }
             0x3C => {
-                // BASE_1AND0: low 16b -> BASE0, high 16b -> BASE1.
-                self.base[0] = value & 0x0000_FFFF;
-                self.base[1] = (value >> 16) & 0x0000_FFFF;
+                for lane in 0..2 {
+                    let half = (value >> (16 * lane)) as u16;
+                    self.base[lane] = if self.ctrl_lane[lane] & CTRL_SIGNED == 0 {
+                        u32::from(half)
+                    } else {
+                        i32::from(half as i16) as u32
+                    };
+                }
             }
             _ => {}
         }
@@ -185,21 +152,10 @@ impl Interp {
         !is_interp1 && (self.ctrl_lane[0] & CTRL_BLEND) != 0
     }
 
-    /// Commit POP side effects once for both accumulators and OVERF flags.
-    ///
-    /// Per RP2350 datasheet §3.1.9, POP writes each lane's internal result
-    /// (before FORCE_MSB) back into ACCUM0/ACCUM1, honoring CROSS_RESULT.
     fn commit_pop(&mut self, is_interp1: bool) {
-        let r0 = self.compute_lane_internal(0, is_interp1);
-        let r1 = self.compute_lane_internal(1, is_interp1);
-        let (_, of0) = self.shift_and_mask(0, self.lane_raw_input(0));
-        let (_, of1) = self.shift_and_mask(1, self.lane_raw_input(1));
-        if of0 {
-            self.ctrl_lane[0] |= CTRL_OVERF0 | CTRL_OVERF;
-        }
-        if of1 {
-            self.ctrl_lane[0] |= CTRL_OVERF1 | CTRL_OVERF;
-        }
+        // Measured A2 feedback includes FORCE_MSB, even through CROSS_RESULT.
+        let r0 = self.compute_lane(0, is_interp1);
+        let r1 = self.compute_lane(1, is_interp1);
         self.accum[0] = if self.ctrl_lane[0] & CTRL_CROSS_RESULT != 0 {
             r1
         } else {
@@ -225,61 +181,50 @@ impl Interp {
         }
     }
 
-    /// Apply right-rotate SHIFT -> MASK -> SIGNED sign-extend (RP2350 §3.1.9).
-    fn shift_and_mask(&self, lane: usize, raw: u32) -> (u32, bool) {
-        let ctrl = self.ctrl_lane[lane];
-        let shift = (ctrl >> CTRL_SHIFT_SHIFT) & CTRL_SHIFT_MASK;
-        let mask_lsb = (ctrl >> CTRL_MASK_LSB_SHIFT) & CTRL_MASK_LSB_MASK;
-        let mask_msb = (ctrl >> CTRL_MASK_MSB_SHIFT) & CTRL_MASK_MSB_MASK;
-        let signed = ctrl & CTRL_SIGNED != 0;
-
-        // RP2350 datasheet §3.1.9: right-rotate before masking.
-        let shifted = raw.rotate_right(shift);
-
-        // Build mask `[mask_lsb..=mask_msb]` (inclusive both ends).
-        // When mask_msb < mask_lsb the field is empty — result is 0.
-        let mask = if mask_msb < mask_lsb {
-            0u32
-        } else if mask_msb == 31 {
-            // Avoid `1u32 << 32` UB.
-            (!0u32) << mask_lsb
-        } else {
-            let width = mask_msb - mask_lsb + 1;
-            ((1u32 << width) - 1) << mask_lsb
-        };
-        let masked = shifted & mask;
-
-        // Signed sign-extension from MASK_MSB.
-        let (value, overflow) = if signed && mask_msb < 31 {
-            let sign_bit = 1u32 << mask_msb;
-            if masked & sign_bit != 0 {
-                // Sign-extend upwards.
-                let ext = (!0u32) << mask_msb;
-                (masked | ext, shifted & !mask != 0)
-            } else {
-                // Non-negative; overflow if any pre-mask bit above the
-                // sign bit is set (would have been lost to the mask).
-                let above = shifted & !mask;
-                (masked, above != 0)
-            }
-        } else {
-            (masked, false)
-        };
-
-        (value, overflow)
+    fn rotated(&self, lane: usize) -> u32 {
+        let shift = (self.ctrl_lane[lane] >> CTRL_SHIFT_SHIFT) & CTRL_SHIFT_MASK;
+        self.lane_raw_input(lane).rotate_right(shift)
     }
 
-    /// OR the 2-bit FORCE_MSB field into bits [29:28] on bus reads (RP2350 §3.1.9).
+    fn high_mask(&self, lane: usize) -> u32 {
+        let msb = (self.ctrl_lane[lane] >> CTRL_MASK_MSB_SHIFT) & CTRL_MASK_MSB_MASK;
+        u32::MAX >> (31 - msb)
+    }
+
+    fn overflow_flags(&self) -> u32 {
+        // RP2350-E1 counts low bits rotated above MASK_MSB as overflow.
+        let overflow = |lane| self.rotated(lane) & !self.high_mask(lane) != 0;
+        match (overflow(0), overflow(1)) {
+            (false, false) => 0,
+            (true, false) => CTRL_OVERF | CTRL_OVERF0,
+            (false, true) => CTRL_OVERF | CTRL_OVERF1,
+            (true, true) => CTRL_OVERF | CTRL_OVERF0 | CTRL_OVERF1,
+        }
+    }
+
+    fn shifted_lane(&self, lane: usize) -> u32 {
+        let ctrl = self.ctrl_lane[lane];
+        let lsb = (ctrl >> CTRL_MASK_LSB_SHIFT) & CTRL_MASK_LSB_MASK;
+        let high = self.high_mask(lane);
+        let value = self.rotated(lane) & high & (u32::MAX << lsb);
+        if ctrl & CTRL_SIGNED != 0 && value > high >> 1 {
+            value | !high
+        } else {
+            value
+        }
+    }
+
+    /// FORCE_MSB applies to lane results and A2 feedback. FULL stays unmodified.
     fn apply_force_msb(&self, lane: usize, v: u32) -> u32 {
         let ctrl = self.ctrl_lane[lane];
         let force = (ctrl >> CTRL_FORCE_MSB_SHIFT) & CTRL_FORCE_MSB_MASK;
         v | (force << 28)
     }
 
-    /// Internal 32-bit lane result before bus-only FORCE_MSB.
+    /// Internal 32-bit lane result before FORCE_MSB.
     fn compute_lane_internal(&self, lane: usize, is_interp1: bool) -> u32 {
         if self.is_blend(is_interp1) {
-            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1));
+            let sm1 = self.shifted_lane(1);
             let alpha = sm1 & 0xFF;
             if lane == 0 {
                 return alpha;
@@ -288,7 +233,7 @@ impl Interp {
         }
 
         let raw = self.lane_raw_input(lane);
-        let (sm, _) = self.shift_and_mask(lane, raw);
+        let sm = self.shifted_lane(lane);
 
         // CLAMP on INTERP1 lane 0: clamp shifted+masked ACCUM0 to [BASE0, BASE1].
         if is_interp1 && lane == 0 && (self.ctrl_lane[0] & CTRL_CLAMP) != 0 {
@@ -328,13 +273,13 @@ impl Interp {
     }
 
     /// FULL result (PEEK_FULL / POP_FULL): BASE2 + sm0 + sm1, or BASE2 + sm0 in BLEND mode.
-    /// ADD_RAW does not affect FULL (RP2350 §3.1.9).
+    /// ADD_RAW does not affect FULL (RP2350 §3.1.10).
     fn compute_full(&self, is_interp1: bool) -> u32 {
-        let (sm0, _) = self.shift_and_mask(0, self.lane_raw_input(0));
+        let sm0 = self.shifted_lane(0);
         if self.is_blend(is_interp1) {
             self.base[2].wrapping_add(sm0)
         } else {
-            let (sm1, _) = self.shift_and_mask(1, self.lane_raw_input(1));
+            let sm1 = self.shifted_lane(1);
             self.base[2].wrapping_add(sm0).wrapping_add(sm1)
         }
     }
@@ -400,28 +345,44 @@ mod tests {
     }
 
     #[test]
-    fn accum_add_24bit_increment() {
+    fn add_register_returns_the_lane_and_accepts_a_full_word_on_a2() {
         let mut interp = Interp::new();
-        interp.accum[0] = 0x0000_1000;
-        interp.write(0x34, 0x00FF_FF01, 0); // low 24 bits only
-        assert_eq!(interp.accum[0], 0x0100_0F01);
-        // Write a value with bits above [23:0] — only low 24 bits add.
-        interp.accum[1] = 0;
-        interp.write(0x38, 0xFFFF_FF01, 0);
-        assert_eq!(interp.accum[1], 0x00FF_FF01);
+        for (lane, offset) in [(0, 0x34), (1, 0x38)] {
+            interp.accum[lane] = 0x0100_0000;
+            interp.ctrl_lane[lane] = 31 << 10;
+            interp.write(offset, 0xfe80_0001, 0);
+            assert_eq!(interp.read(offset, false), 0xff80_0001);
+            interp.write(offset, u32::MAX, 0);
+            assert_eq!(interp.accum[lane], 0xff80_0000);
+            interp.accum[lane] = 0x810;
+            interp.base[lane] = 10;
+            interp.ctrl_lane[lane] = 0x1c64 | CTRL_SIGNED | CTRL_ADD_RAW;
+            assert_eq!(interp.read(offset, false), 0xffff_ff80);
+        }
     }
 
     #[test]
-    fn base_1and0_splits_halves() {
-        let mut interp = Interp::new();
-        interp.write(0x3C, 0xABCD_1234, 0);
-        assert_eq!(interp.base[0], 0x0000_1234);
-        assert_eq!(interp.base[1], 0x0000_ABCD);
+    fn packed_bases_use_the_signed_bit_of_each_lane() {
+        for signs in 0..4 {
+            let mut interp = Interp::new();
+            interp.write(0x2c, (signs & 1) << 15, 0);
+            interp.write(0x30, (signs & 2) << 14, 0);
+            interp.write(0x3c, 0xfffe_8001, 0);
+            assert_eq!(
+                interp.base[0],
+                if signs & 1 == 0 { 0x8001 } else { 0xffff_8001 }
+            );
+            assert_eq!(
+                interp.base[1],
+                if signs & 2 == 0 { 0xfffe } else { 0xffff_fffe }
+            );
+            assert_eq!(interp.read(0x3c, false), 0);
+        }
     }
 
     // --- Eight named test vectors from HLD §5.B.4 ---
 
-    /// Test 1: Right-rotate SHIFT + MASK (RP2350 §3.1.9).
+    /// Test 1: Right-rotate SHIFT + MASK (RP2350 §3.1.10).
     #[test]
     fn test1_shift_only() {
         let mut interp = Interp::new();
@@ -469,7 +430,7 @@ mod tests {
     }
 
     /// Test 5: ADD_RAW bypasses shift+mask on LANE0 result and POP writeback,
-    /// while FULL still uses shift+mask (RP2350 §3.1.9).
+    /// while FULL still uses shift+mask (RP2350 §3.1.10).
     #[test]
     fn test5_add_raw_on_pop() {
         let mut interp = Interp::new();
@@ -531,7 +492,7 @@ mod tests {
     }
 
     /// Test 8: CROSS_RESULT feeds the opposite lane's result into this lane's
-    /// accumulator on POP (RP2350 §3.1.9).
+    /// accumulator on POP (RP2350 §3.1.10).
     #[test]
     fn test8_cross_result() {
         let mut interp = Interp::new();
@@ -586,73 +547,47 @@ mod tests {
         assert_eq!(interp.accum[1], 0x22);
     }
 
-    // --- CTRL_LANE OVERF bits ---
-
     #[test]
-    fn ctrl_lane1_masks_overf_field_to_zero() {
+    fn overflow_tracks_the_rotated_input_without_a_pop() {
         let mut interp = Interp::new();
-        // Writing OVERF bits to CTRL_LANE1 should not stick.
-        interp.write(0x30, 0x03FF_FFFF, 0);
-        let read = interp.read(0x30, false);
-        assert_eq!(
-            read & 0x0380_0000,
-            0,
-            "CTRL_LANE1 OVERF region must read as 0"
-        );
+        for sign in [0, CTRL_SIGNED] {
+            for (input, flags) in [
+                (1, 0x0280_0000),
+                (0x20, 0),
+                (0x810, 0),
+                (0x818, 0x0280_0000),
+            ] {
+                interp.accum = [input, 0];
+                let config = sign | 0x1c64;
+                interp.write(0x2c, config | 0x0380_0000, 0);
+                assert_eq!(interp.read(0x2c, false), config | flags);
+                interp.write(0x2c, config | CTRL_CROSS_INPUT, 0);
+                assert_eq!(interp.read(0x2c, false), config | CTRL_CROSS_INPUT);
+            }
+        }
+        interp.write(0x2c, 0x1c64, 0);
+        interp.accum = [0, 8];
+        assert_eq!(interp.read(0x2c, false), 0x0300_1c64);
+        interp.accum = [1, 8];
+        assert_eq!(interp.read(0x2c, false), 0x0380_1c64);
+        interp.accum = [0, 0];
+        assert_eq!(interp.read(0x2c, false), 0x1c64);
     }
 
     #[test]
-    fn signed_overflow_latches_overf_flags() {
+    fn forced_bits_reach_the_accumulators_but_not_the_full_sum_on_a2() {
         let mut interp = Interp::new();
-        // Lane 0: SHIFT=0, MASK_LSB=0, MASK_MSB=7, SIGNED=1.
-        // ACCUM0 = 0x0000_FF00 — bit 7 clear, but bits above mask set.
-        // After mask, result = 0x00; SIGNED sees "non-negative with bits
-        // above mask" — that triggers overflow in our model.
-        interp.write(0x2C, (7u32 << 10) | (1 << 15), 0);
-        interp.accum[0] = 0x0000_FF00;
-        // POP_LANE0 commits overflow flags.
-        let _ = interp.read(0x14, false);
-        let ctrl0 = interp.read(0x2C, false);
-        assert_ne!(ctrl0 & CTRL_OVERF0, 0, "OVERF0 must be sticky-set");
-        assert_ne!(ctrl0 & CTRL_OVERF, 0, "OVERF aggregate must be set");
+        interp.accum = [0x1001, 0x285];
+        interp.base = [0x50, 0x90, 0];
+        interp.write(0x2c, (31 << 10) | CTRL_CROSS_RESULT | (1 << 19), 0);
+        interp.write(0x30, (31 << 10) | (2 << 19), 0);
+        assert_eq!(interp.read(0x20, false), 0x1000_1051);
+        assert_eq!(interp.read(0x1c, false), 0x1286);
+        assert_eq!(interp.accum, [0x2000_0315; 2]);
     }
 
     #[test]
-    fn ctrl_lane0_overf_w1c() {
-        let mut interp = Interp::new();
-        // Seed OVERF0 and OVERF1 directly.
-        interp.ctrl_lane[0] |= CTRL_OVERF0 | CTRL_OVERF1;
-        assert_eq!(
-            interp.read(0x2C, false) & CTRL_OVERF_MASK,
-            CTRL_OVERF0 | CTRL_OVERF1
-        );
-        // Write 1 to OVERF0 only — clears it, leaves OVERF1.
-        interp.write(0x2C, CTRL_OVERF0, 0);
-        assert_eq!(interp.read(0x2C, false) & CTRL_OVERF_MASK, CTRL_OVERF1);
-    }
-
-    // --- ACCUM0_ADD / ACCUM1_ADD / BASE_1AND0 are W-only ---
-
-    #[test]
-    fn wonly_regs_read_zero() {
-        let mut interp = Interp::new();
-        // Write, then read — reads must return 0, not the stored value.
-        interp.write(0x34, 0xDEAD_BEEF, 0);
-        interp.write(0x38, 0xDEAD_BEEF, 0);
-        interp.write(0x3C, 0xDEAD_BEEF, 0);
-        assert_eq!(interp.read(0x34, false), 0);
-        assert_eq!(interp.read(0x38, false), 0);
-        assert_eq!(interp.read(0x3C, false), 0);
-    }
-
-    // ====================================================================
-    // Coverage top-up: BASE pop/peek/accum, lane CTRL config (CROSS_INPUT,
-    // CROSS_RESULT, BLEND, FORCE_MSB), and SIGNED sign-extension paths.
-    // ====================================================================
-
-    /// FORCE_MSB ORs into bits [29:28] on bus reads without affecting ACCUM (RP2350 §3.1.9).
-    #[test]
-    fn force_msb_overwrites_top_two_bits() {
+    fn force_msb_ors_bits_29_and_28() {
         let mut interp = Interp::new();
         interp.accum[0] = 0x0000_0000;
         interp.base[0] = 0x0000_1234;
@@ -664,7 +599,7 @@ mod tests {
 
     /// FORCE_MSB=0b01 ORs bit 28 on bus reads.
     #[test]
-    fn force_msb_value_one_sets_bit_30_only() {
+    fn force_msb_value_one_sets_bit_28_only() {
         let mut interp = Interp::new();
         interp.base[0] = 0;
         interp.accum[0] = 0;
@@ -715,60 +650,6 @@ mod tests {
         assert_eq!(interp.read(0x20, false), 0xFFFF_FFF0);
     }
 
-    /// SIGNED with sign bit set AND no extra bits above the mask: signed
-    /// sign-extension fires but no overflow latches. Covers the
-    /// "sign-extend, overflow=false" arm of `shift_and_mask` (lines
-    /// matched against the masked-but-bits-above-zero == 0 case).
-    #[test]
-    fn signed_sign_extension_without_overflow_does_not_latch_overf() {
-        let mut interp = Interp::new();
-        // ACCUM0 = 0x0000_0080 — bit 7 set, bits above mask all clear.
-        interp.accum[0] = 0x0000_0080;
-        // CTRL: MASK_LSB=0, MASK_MSB=7, SIGNED=1.
-        interp.write(0x2C, (7u32 << 10) | CTRL_SIGNED, 0);
-        // POP commits overflow flags.
-        let popped = interp.read(0x14, false);
-        assert_eq!(popped, 0xFFFF_FF80, "sign-extended value");
-        let ctrl = interp.read(0x2C, false);
-        assert_eq!(
-            ctrl & CTRL_OVERF_MASK,
-            0,
-            "no overflow when no bits above mask"
-        );
-    }
-
-    /// SIGNED with negative result and bits above the mask set: the
-    /// "sign-extend, overflow=true" arm fires (datasheet: discarded
-    /// non-sign bits trigger OVERF).
-    #[test]
-    fn signed_sign_extension_with_above_mask_bits_latches_overf() {
-        let mut interp = Interp::new();
-        // ACCUM0 = bit 7 set + bits above mask set → sign-extend AND
-        // overflow.
-        interp.accum[0] = 0xFFFF_FF80;
-        interp.write(0x2C, (7u32 << 10) | CTRL_SIGNED, 0);
-        let _ = interp.read(0x14, false);
-        let ctrl = interp.read(0x2C, false);
-        assert_ne!(ctrl & CTRL_OVERF0, 0, "overflow latched");
-    }
-
-    /// Lane-1 overflow latches OVERF1 (separate from OVERF0). Drives
-    /// lane 1 into the signed-overflow path while lane 0 stays clean.
-    #[test]
-    fn lane1_overflow_latches_overf1_independently() {
-        let mut interp = Interp::new();
-        // Lane 0: clean — ACCUM0=0, CTRL_LANE0 unsigned, MASK=[0..=31].
-        interp.write(0x2C, 31u32 << 10, 0);
-        // Lane 1: ACCUM1 with bits above the mask set + SIGNED → overflow.
-        interp.accum[1] = 0x0000_FF00;
-        interp.write(0x30, (7u32 << 10) | CTRL_SIGNED, 0);
-        // POP_FULL commits both lanes' overflow flags.
-        let _ = interp.read(0x1C, false);
-        let ctrl = interp.read(0x2C, false);
-        assert_ne!(ctrl & CTRL_OVERF1, 0, "OVERF1 latched");
-        assert_ne!(ctrl & CTRL_OVERF, 0, "aggregate OVERF latched");
-    }
-
     /// BASE register direct write/read at offset 0x10 (BASE2).
     /// Round-tripped by `accum_base_ctrl_round_trip` already; this
     /// drives BASE2 in isolation so the test names the per-base
@@ -808,7 +689,7 @@ mod tests {
     }
 
     /// POP_FULL computes BASE2 + sm0 + sm1 and advances ACCUM0/ACCUM1 exactly once
-    /// (RP2350 §3.1.9 affine texture mapping pattern with ADD_RAW=1).
+    /// (RP2350 §3.1.10 affine texture mapping pattern with ADD_RAW=1).
     #[test]
     fn pop_full_affine_texture_single_step_with_base2() {
         let mut interp = Interp::new();
@@ -875,29 +756,16 @@ mod tests {
         assert_eq!(interp.read(0x20, true), 50 + 7, "BASE0 + ACCUM0");
     }
 
-    /// CTRL_LANE0 with reserved bits [31:26] set: `read` returns only
-    /// the masked CTRL_BITS_MASK (bits [25:0]). Covers the `& CTRL_BITS_MASK`
-    /// shaping in the read arm at offset 0x2C.
     #[test]
-    fn ctrl_lane0_read_masks_reserved_bits() {
+    fn only_interp0_has_blend_and_only_interp1_has_clamp() {
         let mut interp = Interp::new();
-        // Force the storage to include reserved bits.
-        interp.ctrl_lane[0] = 0xFFFF_FFFF;
-        let read = interp.read(0x2C, false);
-        assert_eq!(
-            read & 0xFC00_0000,
-            0,
-            "reserved bits [31:26] must read as 0"
-        );
-        // CTRL_LANE1 also masks reserved bits AND OVERF region.
-        interp.ctrl_lane[1] = 0xFFFF_FFFF;
-        let read1 = interp.read(0x30, false);
-        assert_eq!(read1 & 0xFC00_0000, 0, "reserved bits clear on lane 1");
-        assert_eq!(read1 & CTRL_OVERF_MASK, 0, "OVERF region reads 0 on lane 1");
+        interp.write(0x2c, u32::MAX, 0);
+        interp.write(0x30, u32::MAX, 0);
+        assert_eq!(interp.read(0x2c, false), 0x003f_ffff);
+        assert_eq!(interp.read(0x2c, true), 0x005f_ffff);
+        assert_eq!(interp.read(0x30, false), 0x001f_ffff);
     }
 
-    /// Reserved offsets read as 0 (the wildcard `_ => 0` arm of `read`).
-    /// Covers the wildcard + the W-only `0x34/0x38/0x3C => 0` join.
     #[test]
     fn reserved_offsets_read_zero() {
         let mut interp = Interp::new();
