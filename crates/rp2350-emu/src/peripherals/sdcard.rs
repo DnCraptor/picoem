@@ -412,7 +412,7 @@ impl SdCard {
     }
 }
 
-/// GPIOs of a card at a PIO block's pins, all below 32.
+/// Physical GPIOs of a card connected to a PIO block.
 #[derive(Clone, Copy, Debug)]
 pub struct SdPins {
     pub sck: u8,
@@ -435,6 +435,11 @@ pub(crate) struct SdAtPins {
 
 impl SdAtPins {
     pub(crate) fn new(card: SdCard, pins: SdPins) -> Self {
+        assert!(
+            [pins.sck, pins.mosi, pins.miso, pins.cs]
+                .iter()
+                .all(|&pin| pin < 48)
+        );
         Self {
             card,
             pins,
@@ -447,7 +452,7 @@ impl SdAtPins {
     }
 
     /// The pins before the clocks to come. Is its chip select low?
-    pub(crate) fn select(&mut self, pins: u32) -> bool {
+    pub(crate) fn select(&mut self, pins: u64) -> bool {
         let on = pins >> self.pins.cs & 1 == 0;
         if on != self.selected {
             tracing::info!("SD card: selected {on}, {} bits", self.bits);
@@ -462,7 +467,7 @@ impl SdAtPins {
     }
 
     /// SCK and MOSI as they are now.
-    pub(crate) fn see(&mut self, pins: u32) {
+    pub(crate) fn see(&mut self, pins: u64) {
         let clock = pins >> self.pins.sck & 1 != 0;
         if clock == self.clock {
             return;
@@ -481,8 +486,8 @@ impl SdAtPins {
     }
 
     /// What it puts on MISO, in its place.
-    pub(crate) fn level(&self) -> u32 {
-        u32::from(self.outgoing >> 7) << self.pins.miso
+    pub(crate) fn level(&self) -> u64 {
+        u64::from(self.outgoing >> 7) << self.pins.miso
     }
 }
 
@@ -696,20 +701,27 @@ mod tests {
 
     #[test]
     fn at_pins_a_byte_goes_out_from_its_top_bit_while_another_comes_in() {
-        let pins = SdPins {
-            sck: 6,
-            mosi: 7,
-            miso: 4,
-            cs: 5,
-        };
+        for base in [0, 32] {
+            let pins = SdPins {
+                sck: base + 6,
+                mosi: base + 7,
+                miso: base + 4,
+                cs: base + 5,
+            };
+            check_pin_exchange(pins);
+        }
+    }
+
+    fn check_pin_exchange(pins: SdPins) {
         let mut card = SdAtPins::new(Host::new().0, pins);
+        assert!(!card.select(1 << pins.cs));
         let mut exchange = |byte: u8| {
             (0..8).rev().fold(0u8, |got, bit| {
-                let data = u32::from(byte >> bit & 1) << 7;
+                let data = u64::from(byte >> bit & 1) << pins.mosi;
                 card.select(data);
                 card.see(data);
-                let got = got << 1 | (card.level() >> 4 & 1) as u8;
-                card.see(data | 1 << 6);
+                let got = got << 1 | (card.level() >> pins.miso & 1) as u8;
+                card.see(data | 1 << pins.sck);
                 card.see(data);
                 got
             })

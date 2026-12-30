@@ -1289,7 +1289,7 @@ impl Emulator {
         let mut card = self
             .sd_at_pins
             .as_deref_mut()
-            .and_then(|card| card.select(gpio_pins as u32).then_some(card));
+            .and_then(|card| card.select(gpio_pins).then_some(card));
         // PIO0/1/2 are gated by their RESETS bits — real hardware holds
         // PIO inert while its reset line is asserted. RESET_PIO0..2 are
         // contiguous (11, 12, 13), so `RESET_PIO0 + i` gives the bit
@@ -1297,16 +1297,16 @@ impl Emulator {
         for (i, pio) in self.bus.pio.iter_mut().enumerate() {
             let bit = crate::bus::RESET_PIO0 + i as u8;
             if (resets & (1u32 << bit)) == 0 {
-                let sck = card.as_ref().map_or(0, |c| 1u32 << c.pins.sck);
+                let sck = card.as_ref().map_or(0, |c| 1u64 << c.pins.sck);
                 if let Some(card) = &mut card
-                    && pio.local_to_physical_pins(pio.pad_oe).0 & sck != 0
+                    && (u64::from(pio.pad_oe) << pio.gpio_base()) & sck != 0
                 {
                     let base = pio.gpio_base();
                     let others = gpio_pins & !(1 << card.pins.miso);
-                    let first = others | u64::from(card.level());
+                    let first = others | card.level();
                     pio.step_n_with_outside(cycles, first, |out, _| {
-                        card.see(out << base);
-                        others | u64::from(card.level())
+                        card.see(u64::from(out) << base);
+                        others | card.level()
                     });
                 } else {
                     pio.step_n_with_pins(cycles, gpio_pins);

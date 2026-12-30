@@ -14,7 +14,7 @@ mod usb;
 use std::io::Write;
 use std::process::ExitCode;
 
-use keys::Keys;
+use keys::{Keys, SdBus};
 use outside::Outside;
 use rp2350_emu::{Config, CortexM33, Emulator, EmulatorBuilder, XipTimingConfig};
 use script::Script;
@@ -107,17 +107,17 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     }
     if let Some(path) = &keys.sd {
         let store = card::open(path)?;
-        if keys.sd_pio {
-            // the Murmulator 2.0's pins, as with SPI0
-            let pins = rp2350_emu::SdPins {
-                sck: 6,
-                mosi: 7,
-                miso: 4,
-                cs: keys.sd_cs,
-            };
-            emu.attach_sd_pins(pins, store);
-        } else {
-            emu.attach_sd(0, keys.sd_cs, store);
+        match keys.sd_bus {
+            SdBus::Spi(index) => emu.attach_sd(index, keys.sd_cs, store),
+            SdBus::Pio => {
+                let pins = rp2350_emu::SdPins {
+                    sck: 6,
+                    mosi: 7,
+                    miso: 4,
+                    cs: keys.sd_cs,
+                };
+                emu.attach_sd_pins(pins, store);
+            }
         }
     }
     emu.uart_listen(0);

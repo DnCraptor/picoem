@@ -22,10 +22,10 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `FLASH_FILE=FILE` | what the flash holds from one run to the next: read at the start if the file is there, the image over it, and written at the end |
 | `PSRAM=8` | a PSRAM chip on chip select 1: 2, 4, 8 or 16 MB |
 | `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
-| `SD=PATH` | an SD card on SPI0. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
-| `SD_BUS=PIO` | the card is at SCK 6, MOSI 7, MISO 4 for a firmware that drives it by a PIO program; `SPI0` if not given |
+| `SD=PATH` | an SD card. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
+| `SD_BUS=SPI1` | `SPI0` (default, also `SPI`), `SPI1` or `PIO`. The PIO wiring is SCK 6, MOSI 7, MISO 4. |
 | `TIMING=1` | Model flash and PSRAM wait states from the QMI registers. The default omits these wait states. |
-| `SD_CS=5` | the GPIO of the card's chip select, 5 if not given |
+| `SD_CS=5` | GPIO 0 through 47 for chip select. The default is GPIO5. |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
 | `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |

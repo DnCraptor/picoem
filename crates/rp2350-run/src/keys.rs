@@ -10,9 +10,11 @@ outside the chip, off if not given or 0:
                the file is there, the image over it, and written at the end
   PSRAM=8      a PSRAM chip of 8 MB on chip select 1 (2, 4, 8, 16)
   PSRAM_CS=47  check CS1n wiring on GPIO 0, 8, 19 or 47 (omit to skip the check)
-  SD=PATH      an SD card on SPI0: an image, which is written to as well, or
+  SD=PATH      an SD card: an image, which is written to as well, or
                a folder, whose files are copied to a FAT32 card in memory
-  SD_CS=5      the GPIO of its chip select, 5 if not given
+  SD_BUS=SPI0  SPI0 (default), SPI1, or PIO on GPIO 6/7/4
+  SD_CS=5      chip-select GPIO 0 to 47, 5 if not given
+  TIMING=1     follow the QMI registers and step peripherals every clock
   SCREEN=HDMI  a monitor on GPIO 12 to 19 (HDMI, VGA)
   SOUND=PWM    a listener at the sound (PWM: GPIO 10 and 11; I2S: 9 to 11)
   KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
@@ -71,6 +73,12 @@ pub const USB: [(&str, Usb); 6] = [
     ("COMPUTER", Usb::Computer),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdBus {
+    Spi(usize),
+    Pio,
+}
+
 #[derive(Debug)]
 pub struct Keys {
     pub image: String,
@@ -82,10 +90,9 @@ pub struct Keys {
     pub psram_cs: Option<u8>,
     pub sd: Option<String>,
     pub sd_cs: u8,
+    pub sd_bus: SdBus,
     /// Wait states of the flash and the PSRAM, by the QMI registers.
     pub timing: bool,
-    /// The card is at the pins of a PIO program, not at SPI0.
-    pub sd_pio: bool,
     pub screen: Option<Screen>,
     pub sound: Option<Sound>,
     pub keyboard: bool,
@@ -162,7 +169,7 @@ impl Keys {
             psram_cs: None,
             sd: None,
             sd_cs: 5,
-            sd_pio: false,
+            sd_bus: SdBus::Spi(0),
             timing: false,
             screen: None,
             sound: None,
@@ -205,14 +212,23 @@ impl Keys {
                 "SD" => keys.sd = (!matches!(value, "" | "0")).then(|| value.into()),
                 "SD_CS" => {
                     keys.sd_cs = match number(key, value)? {
-                        n @ 0..32 => n as u8,
-                        _ => return Err(format!("{key}={value}: a GPIO from 0 to 31")),
+                        n @ 0..48 => n as u8,
+                        _ => return Err(format!("{key}={value}: a GPIO from 0 to 47")),
                     }
                 }
                 "TIMING" => keys.timing = on(key, value)?,
                 "SD_BUS" => {
-                    keys.sd_pio =
-                        one_of(key, value, &[("SPI", false), ("PIO", true)])?.unwrap_or(false)
+                    keys.sd_bus = one_of(
+                        key,
+                        value,
+                        &[
+                            ("SPI", SdBus::Spi(0)),
+                            ("SPI0", SdBus::Spi(0)),
+                            ("SPI1", SdBus::Spi(1)),
+                            ("PIO", SdBus::Pio),
+                        ],
+                    )?
+                    .unwrap_or(SdBus::Spi(0));
                 }
                 "SCREEN" => {
                     keys.screen =
@@ -316,6 +332,17 @@ mod tests {
         );
         assert!(parse(&["a.bin", "PSRAM_CS=47"]).is_err());
         assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=256"]).is_err());
+    }
+
+    #[test]
+    fn sd_bus_and_chip_select_are_independent() {
+        for key in ["SD_BUS=SPI", "SD_BUS=SPI0"] {
+            assert_eq!(parse(&["a.bin", key]).unwrap().sd_bus, SdBus::Spi(0));
+        }
+        let board = parse(&["a.bin", "SD_BUS=SPI1", "SD_CS=43"]).unwrap();
+        assert_eq!((board.sd_bus, board.sd_cs), (SdBus::Spi(1), 43));
+        assert_eq!(parse(&["a.bin", "SD_BUS=PIO"]).unwrap().sd_bus, SdBus::Pio);
+        assert!(parse(&["a.bin", "SD_BUS=SPI2"]).is_err());
     }
 
     #[test]

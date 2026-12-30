@@ -372,6 +372,32 @@ fn the_pins_above_31() {
     assert_eq!(bus.read32(0xD000_0010, 0), 0, "the other bank");
 }
 
+#[test]
+fn spi1_chip_select_uses_the_physical_high_pad() {
+    const SPI1: u32 = 0x4008_8000;
+    let (_, mut bus) = core_and_bus();
+    bus.spi[1].attach(Box::new(Echo(0)), 43);
+    bus.write32(SPI1 + 0x10, 2, 0);
+    bus.write32(SPI1, 7, 0);
+    bus.write32(SPI1 + 4, 2, 0);
+    let receive = |bus: &mut Bus| {
+        bus.write32(SPI1 + 8, 0, 0);
+        bus.tick_peripherals(2000);
+        bus.read32(SPI1 + 8, 0)
+    };
+    bus.write32(0xd000_003c, 1 << 11, 0);
+    bus.write32(GPIO_CTRL + 43 * 8, 5, 0);
+    assert_eq!(
+        receive(&mut bus),
+        0xff,
+        "an isolated output cannot select SPI1"
+    );
+    bus.write32(GPIO_PAD + 43 * 4, 0x16, 0);
+    assert_eq!(receive(&mut bus), 0x11);
+    bus.write32(0xd000_001c, 1 << 11, 0);
+    assert_eq!(receive(&mut bus), 0xff);
+}
+
 struct Echo(u8);
 impl SpiDevice for Echo {
     fn select(&mut self, selected: bool) {
@@ -390,6 +416,8 @@ fn spi_receives_what_it_sends_for() {
     const SPI0: u32 = 0x4008_0000;
     let (_, mut bus) = core_and_bus();
     bus.spi[0].attach(Box::new(Echo(0)), 5);
+    bus.write32(GPIO_CTRL + 5 * 8, 5, 0);
+    bus.write32(GPIO_PAD + 5 * 4, 0x56, 0);
     bus.write32(SPI0 + 0x10, 2, 0); // CPSR
     bus.write32(SPI0, 7, 0); // CR0: 8 bits
     bus.write32(SPI0 + 4, 2, 0); // CR1.SSE

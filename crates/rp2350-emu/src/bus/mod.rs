@@ -1228,10 +1228,9 @@ impl Bus {
         if !self.is_held_in_reset_bit(RESET_UART1) {
             self.uart[1].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }
-        // An output that is not driven is pulled up
-        let pins = self.sio.gpio_out | !self.sio.gpio_oe;
-        self.spi[0].set_pins(pins);
-        self.spi[1].set_pins(pins);
+        let pins = self.pads_bank0.chip_select_levels();
+        self.spi[0].set_gpio_levels(pins);
+        self.spi[1].set_gpio_levels(pins);
         if !self.is_held_in_reset_bit(RESET_SPI0) {
             self.spi[0].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }

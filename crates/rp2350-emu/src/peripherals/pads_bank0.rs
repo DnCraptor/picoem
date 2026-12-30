@@ -57,6 +57,11 @@ impl PadsBank0Regs {
         self.pulled_up
     }
 
+    /// External active-low chip selects have pull-ups when the pad is undriven.
+    pub(crate) fn chip_select_levels(&self) -> u64 {
+        self.output | !self.drive
+    }
+
     pub(crate) fn can_drive(&self, pin: u8) -> bool {
         self.output_enabled & !self.isolated & (1 << pin) != 0
     }
