@@ -8,6 +8,8 @@ mod keys;
 mod outside;
 mod png;
 mod script;
+mod serial;
+mod usb;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -153,8 +155,21 @@ fn run_console(
     let mut hz = emu.sys_clk_hz();
     let mut remaining = keys.ms as f64 * f64::from(hz) / 1000.0;
     let mut now_ns = 0;
+    // The console, unless UART0 is at the pins of SERIAL
+    let console = outside.serial.as_ref().is_none_or(|w| w.uart != 0);
     loop {
-        let heard = emu.uart_take_heard(0);
+        let mut heard = if console {
+            emu.uart_take_heard(0)
+        } else {
+            Vec::new()
+        };
+        if let Some(mut desk) = outside.usb.desk() {
+            heard.append(&mut desk.heard);
+            // Its terminal is the console as soon as it has one
+            if desk.serial {
+                desk.typed.extend(input.drain(..));
+            }
+        }
         if !heard.is_empty() {
             out.write_all(&heard)
                 .and_then(|_| out.flush())
@@ -181,7 +196,7 @@ fn run_console(
             eprintln!("\nrp2350-run: both cores are halted");
             break;
         }
-        if !input.is_empty() {
+        if console && !input.is_empty() {
             let taken = input
                 .iter()
                 .take_while(|&&b| emu.uart_receive(0, b))
@@ -235,7 +250,7 @@ fn run(keys: &Keys) -> Result<bool, String> {
         None => None,
     };
     let mut emu = board(keys)?;
-    let mut outside = Outside::new(keys, &mut emu);
+    let mut outside = Outside::new(keys, &mut emu)?;
     let started = std::time::Instant::now();
     let (mut good, elapsed_ms) = run_console(
         &mut emu,
@@ -256,6 +271,12 @@ fn run(keys: &Keys) -> Result<bool, String> {
     if good && let Some(line) = script.as_ref().and_then(Script::line) {
         eprintln!("rp2350-run: the script got to its line {line}");
         good = false;
+    }
+    if let Some(adapter) = outside.usb.adapter()
+        && adapter.lost != 0
+    {
+        let lost = adapter.lost;
+        eprintln!("rp2350-run: the serial adapter had no room for {lost} bytes");
     }
     let saved = [
         keys.picture.as_ref().map(|p| outside.save_picture(p)),
@@ -310,7 +331,7 @@ mod tests {
             core.set_reg(1, 12 << 16);
             core.wake();
         }
-        let mut outside = Outside::new(&keys, &mut emu);
+        let mut outside = Outside::new(&keys, &mut emu).unwrap();
         let (found, ms) =
             run_console(&mut emu, &keys, &mut outside, None, &mut std::io::sink()).unwrap();
         assert!(found);

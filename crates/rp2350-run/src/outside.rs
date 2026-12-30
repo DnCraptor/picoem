@@ -1,6 +1,6 @@
 //! What the keys plug into the board beside the memories: a monitor, a
-//! listener at the sound, a keyboard, a mouse and a pad. The pins are the
-//! Murmulator 2.0's.
+//! listener at the sound, a keyboard, a mouse, a pad, the USB port and a serial
+//! line. The pins are the Murmulator 2.0's.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -12,6 +12,8 @@ use picoem_devices::{Keyboard, Link, Monitor, Mouse, NesPad, Picture};
 use rp2350_emu::{Emulator, HstxSent};
 
 use crate::keys::{Keys, Screen, Sound};
+use crate::serial::Wire;
+use crate::usb::Port;
 
 /// CLK; DATA is the next one.
 const KEYBOARD_CLK: u32 = 2;
@@ -99,6 +101,9 @@ pub struct Outside {
     pub keyboard: Option<Keyboard>,
     pub mouse: Option<Mouse>,
     pub pad: Option<NesPad>,
+    pub usb: Port,
+    pub serial: Option<Wire>,
+    now: u64,
     /// Pins that are held low all the time.
     low: u64,
     /// One of them has to look at the pins in each step.
@@ -106,7 +111,7 @@ pub struct Outside {
 }
 
 impl Outside {
-    pub fn new(keys: &Keys, emu: &mut Emulator) -> Self {
+    pub fn new(keys: &Keys, emu: &mut Emulator) -> Result<Self, String> {
         let monitor = keys.screen.map(|screen| MonitorInput {
             link: match screen {
                 Screen::Hdmi => Link::Dvi,
@@ -141,20 +146,27 @@ impl Outside {
             low |= PWM_PINS;
         }
         emu.gpio_wire(low, 0);
-        Self {
+        Ok(Self {
             monitor,
             listener,
             keyboard: keys.keyboard.then(Keyboard::new),
             mouse: keys.mouse.then(Mouse::new),
             pad: keys.pad.then(NesPad::new),
+            usb: Port::new(keys.usb, keys.stick.clone(), keys.usb_serial, emu)?,
+            serial: match keys.serial {
+                Some((tx, port)) => Some(Wire::new(tx, port, emu)?),
+                None => None,
+            },
+            now: 0,
             low,
             busy: keys.keyboard || keys.mouse || keys.pad || keys.sound == Some(Sound::I2s),
-        }
+        })
     }
 
     /// After each step of the emulator, at `now` in ns.
     #[inline]
     pub fn step(&mut self, emu: &mut Emulator, now: u64) {
+        self.now = now;
         if self.busy {
             self.wires(emu, now);
         }
@@ -207,6 +219,12 @@ impl Outside {
 
     /// Now and then: takes what the chip has sent.
     pub fn collect(&mut self, emu: &mut Emulator) {
+        if let Some(wire) = &mut self.serial {
+            wire.exchange(emu);
+        }
+        if let Some(mut adapter) = self.usb.adapter() {
+            adapter.exchange(self.now);
+        }
         if let Some(monitor) = &mut self.monitor {
             monitor.keep(emu.hstx_take_sent());
         }
@@ -223,10 +241,11 @@ impl Outside {
         }
     }
 
-    /// The keyboard, the mouse and the pad have told the chip all.
+    /// The keyboard, the mouse, the pad and the USB port have told the chip all.
     pub fn is_idle(&self) -> bool {
         self.keyboard.as_ref().is_none_or(Keyboard::is_idle)
             && self.mouse.as_ref().is_none_or(Mouse::is_idle)
+            && self.usb.is_idle()
     }
 
     /// The screen into a PNG file; `Err` too if there is no picture.

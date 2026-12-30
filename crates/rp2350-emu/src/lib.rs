@@ -153,6 +153,7 @@ pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
 pub use self::peripherals::hstx::{HstxSent, HstxWiring};
 pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard, SdPins};
+pub use self::peripherals::usb::{UsbDevice, UsbHost, UsbPacket, UsbPlug, UsbReply};
 pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
@@ -522,6 +523,7 @@ impl Emulator {
         // yields a unique sequence post-reset.
         self.bus.sha256.reset();
         self.bus.hstx.reset();
+        self.bus.usbctrl.reset();
         // GLITCH_DETECTOR quiesces on warm reset (pico-sdk
         // `glitch_detector.h`): ARM returns to `ARM_RESET = 0x5bad` and
         // other registers return to 0. Re-seeds the backing HashMap via
@@ -703,6 +705,12 @@ impl Emulator {
         self.bus.uart[n].listen();
     }
 
+    /// Puts `plug` into the USB port, or empties it. Not modelled by the
+    /// threaded runtime: there nothing happens on the bus.
+    pub fn plug_usb(&mut self, plug: Option<UsbPlug>) {
+        self.bus.usbctrl.plug(plug);
+    }
+
     /// What UART `n` has sent since the last call.
     pub fn uart_take_heard(&mut self, n: usize) -> Vec<u8> {
         self.bus.uart[n].take_heard()
@@ -711,6 +719,22 @@ impl Emulator {
     /// A byte for UART `n`; `false` if it has no room, or is off.
     pub fn uart_receive(&mut self, n: usize, byte: u8) -> bool {
         self.bus.uart[n].receive(byte)
+    }
+
+    /// Bytes on the wire to the RX pin of UART `n`: they come at the baud
+    /// rate, and are lost if nobody takes them.
+    pub fn uart_arrive(&mut self, n: usize, bytes: &[u8]) {
+        self.bus.uart[n].arrive(bytes);
+    }
+
+    /// How many bytes are still on that wire.
+    pub fn uart_on_the_line(&self, n: usize) -> usize {
+        self.bus.uart[n].on_the_line()
+    }
+
+    /// The baud rate of UART `n`, 0 if it is off.
+    pub fn uart_baud(&self, n: usize) -> u64 {
+        self.bus.uart[n].baud(&self.bus.clock_tree)
     }
 
     /// A host at the HSTX's pins, GPIO 12 to 19, from now on. Not modelled by

@@ -17,6 +17,15 @@ outside the chip, off if not given or 0:
   KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
   MOUSE=1      a PS/2 mouse on GPIO 0 and 1, where the console's UART is too
   PAD=1        an NES pad on GPIO 20, 21 and 26
+  USB=KEYBOARD what is in the USB port at the start (KEYBOARD, MOUSE, STICK,
+               COMPUTER, and the serial adapters ACM and CH340); a script can
+               change it
+  STICK=PATH   what the USB stick holds: an image or a folder, as with SD
+  USB_SERIAL=PORT
+               what is behind the USB port's serial adapter: a program at
+               that TCP port of this computer
+  SERIAL=38:PORT
+               the same at the chip's pins: TX is GPIO 38, RX the next one
 the run:
   MS=1000      so much of the chip's time, 1000 if not given
   UNTIL=TEXT   until the console says that; exit code 1 if it does not in MS
@@ -41,6 +50,26 @@ pub enum Sound {
     I2s,
 }
 
+/// What can be in the USB port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usb {
+    Keyboard,
+    Mouse,
+    Stick,
+    Acm,
+    Ch340,
+    Computer,
+}
+
+pub const USB: [(&str, Usb); 6] = [
+    ("KEYBOARD", Usb::Keyboard),
+    ("MOUSE", Usb::Mouse),
+    ("STICK", Usb::Stick),
+    ("ACM", Usb::Acm),
+    ("CH340", Usb::Ch340),
+    ("COMPUTER", Usb::Computer),
+];
+
 #[derive(Debug)]
 pub struct Keys {
     pub image: String,
@@ -60,6 +89,11 @@ pub struct Keys {
     pub keyboard: bool,
     pub mouse: bool,
     pub pad: bool,
+    pub usb: Option<Usb>,
+    pub stick: Option<String>,
+    pub usb_serial: Option<u16>,
+    /// The GPIO of TX, and the TCP port.
+    pub serial: Option<(u32, u16)>,
     pub ms: u64,
     pub until: Option<Vec<u8>>,
     pub input: Vec<u8>,
@@ -83,6 +117,14 @@ fn megabytes(key: &str, value: &str, sizes: &[u64]) -> Result<usize, String> {
     }
 }
 
+/// A TCP port; 0: none.
+fn tcp(key: &str, value: &str) -> Result<Option<u16>, String> {
+    let port: u16 = value
+        .parse()
+        .map_err(|_| format!("{key}={value}: a TCP port, or 0 for none"))?;
+    Ok((port != 0).then_some(port))
+}
+
 fn on(key: &str, value: &str) -> Result<bool, String> {
     match value {
         "0" => Ok(false),
@@ -92,7 +134,7 @@ fn on(key: &str, value: &str) -> Result<bool, String> {
 }
 
 /// One of the names in `of`; `0` or nothing: none.
-fn one_of<T: Copy>(key: &str, value: &str, of: &[(&str, T)]) -> Result<Option<T>, String> {
+pub fn one_of<T: Copy>(key: &str, value: &str, of: &[(&str, T)]) -> Result<Option<T>, String> {
     if matches!(value, "" | "0") {
         return Ok(None);
     }
@@ -124,6 +166,10 @@ impl Keys {
             keyboard: false,
             mouse: false,
             pad: false,
+            usb: None,
+            stick: None,
+            usb_serial: None,
+            serial: None,
             ms: 1000,
             until: None,
             input: Vec::new(),
@@ -168,6 +214,19 @@ impl Keys {
                 "KEYBOARD" => keys.keyboard = on(key, value)?,
                 "MOUSE" => keys.mouse = on(key, value)?,
                 "PAD" => keys.pad = on(key, value)?,
+                "USB" => keys.usb = one_of(key, value, &USB)?,
+                "STICK" => keys.stick = (!matches!(value, "" | "0")).then(|| value.into()),
+                "USB_SERIAL" => keys.usb_serial = tcp(key, value)?,
+                "SERIAL" if matches!(value, "" | "0") => keys.serial = None,
+                "SERIAL" => {
+                    let wrong = || format!("{key}={value}: GPIO:PORT, and TX's GPIO is even");
+                    let (tx, port) = value.split_once(':').ok_or_else(wrong)?;
+                    let tx = tx.parse().map_err(|_| wrong())?;
+                    if tx % 2 != 0 || tx > 46 {
+                        return Err(wrong());
+                    }
+                    keys.serial = tcp(key, port)?.map(|port| (tx, port));
+                }
                 "SCRIPT" => keys.script = Some(value.into()),
                 "PICTURE" => keys.picture = Some(value.into()),
                 "RECORD" => keys.record = Some(value.into()),
@@ -191,6 +250,12 @@ impl Keys {
         }
         if keys.record.is_some() && keys.sound.is_none() {
             return Err("RECORD without SOUND".into());
+        }
+        if keys.usb == Some(Usb::Stick) && keys.stick.is_none() {
+            return Err("USB=STICK without STICK".into());
+        }
+        if matches!(keys.usb, Some(Usb::Acm | Usb::Ch340)) && keys.usb_serial.is_none() {
+            return Err("a serial adapter without USB_SERIAL".into());
         }
         Ok(keys)
     }
@@ -218,7 +283,15 @@ mod tests {
         );
         let k = parse(&["a.uf2", "SCREEN=vga", "SOUND=0", "MOUSE=1"]).unwrap();
         assert_eq!((k.screen, k.sound), (Some(Screen::Vga), None));
-        assert!(k.mouse);
+        assert!(k.mouse && k.usb.is_none());
+        let k = parse(&["a.uf2", "USB=stick", "STICK=files"]).unwrap();
+        assert_eq!(
+            (k.usb, k.stick.as_deref()),
+            (Some(Usb::Stick), Some("files"))
+        );
+        assert_eq!((k.serial, k.usb_serial), (None, None));
+        let k = parse(&["a.uf2", "SERIAL=38:5000", "USB=ch340", "USB_SERIAL=5002"]).unwrap();
+        assert_eq!((k.serial, k.usb_serial), (Some((38, 5000)), Some(5002)));
     }
 
     #[test]
@@ -234,5 +307,10 @@ mod tests {
         assert!(parse(&["a.uf2", "PICTURE=p.png"]).is_err());
         assert!(parse(&["a.uf2", "SOUND=0", "RECORD=s.wav"]).is_err());
         assert!(parse(&["a.uf2", "UNTIL="]).is_err());
+        assert!(parse(&["a.uf2", "USB=HUB"]).is_err());
+        assert!(parse(&["a.uf2", "USB=STICK"]).is_err());
+        assert!(parse(&["a.uf2", "USB=ACM"]).is_err());
+        assert!(parse(&["a.uf2", "SERIAL=5000"]).is_err());
+        assert!(parse(&["a.uf2", "SERIAL=39:5000"]).is_err());
     }
 }
