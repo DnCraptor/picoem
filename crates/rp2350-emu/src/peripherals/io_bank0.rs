@@ -1,95 +1,96 @@
-//! RP2350 IO_BANK0 — GPIO pin-mux and interrupt registers (datasheet
-//! §9.11, base `0x4002_8000`).
-//!
-//! Phase 2 of the RP2350 peripheral coverage plan (HLD V5 §5.8). 48
-//! user GPIOs — each has:
-//!
-//! * `GPIOn_STATUS` at `0x00 + n*0x08` — read-only mirror of CTRL.
-//!   For V5 scope we return the stored CTRL word; firmware writes to
-//!   STATUS are ignored.
-//! * `GPIOn_CTRL` at `0x04 + n*0x08` — plain-storage 32-bit word
-//!   covering FUNCSEL, OUTOVER, OEOVER, INOVER, IRQOVER (datasheet
-//!   §9.11.2.1). **No active pin routing** — peripherals do not drive
-//!   pin state through FUNCSEL in V5 (§4 observability constraint).
-//!
-//! After the 48-pin CTRL/STATUS pairs, the per-proc interrupt registers:
-//!
-//! * `INTRn` (0x230..0x240) — interrupt raw status per 8 GPIOs.
-//! * `PROC0_INTEn` / `PROC0_INTFn` / `PROC0_INTSn` — proc0 mask / force
-//!   / status for 8-GPIO groups.
-//! * `PROC1_INTEn` / `PROC1_INTFn` / `PROC1_INTSn` — ditto for proc1.
-//! * `DORMANT_WAKE_INTEn` / `DORMANT_WAKE_INTFn` / `DORMANT_WAKE_INTSn`.
-//!
-//! For V5 scope these are all plain-storage u32 arrays. No GPIO IRQ
-//! routing — firmware that reads them back sees the stored bits. When a
-//! scenario needs active GPIO IRQs, that's a later phase.
+//! RP2350 user GPIO mux, overrides and interrupts (DS-4 §9.4–9.6).
 
-use super::apply_alias_rmw;
+use super::{IrqMask, apply_alias_rmw, pads_bank0::PadsBank0Regs};
 
-/// IO_BANK0 base (RP2350 datasheet §9.11).
 pub const IO_BANK0_BASE: u32 = 0x4002_8000;
-
-/// Number of user GPIOs on RP2350.
 pub const GPIO_COUNT: usize = 48;
+const GPIO_STRIDE: u32 = 8;
+const GPIO_STATUS_OFFSET: u32 = 0;
+const GPIO_CTRL_OFFSET: u32 = 4;
+const GPIO_CTRL_MASK: u32 = 0x3003_f01f;
+const FUNC_NULL: u32 = 31;
+const FUNC_SIO: usize = 5;
+const FUNC_XIP_CS1: usize = 9;
+const CS1_PINS: u64 = 1 | (1 << 8) | (1 << 19) | (1 << 47);
 
-/// Stride between consecutive GPIO banks.
-const GPIO_STRIDE: u32 = 0x08;
-/// `GPIOn_STATUS` offset within a bank.
-const GPIO_STATUS_OFFSET: u32 = 0x00;
-/// `GPIOn_CTRL` offset within a bank.
-const GPIO_CTRL_OFFSET: u32 = 0x04;
+pub(crate) fn supports_cs1(pin: u8) -> bool {
+    pin < GPIO_COUNT as u8 && CS1_PINS & (1 << pin) != 0
+}
 
-/// End of the per-GPIO bank region. `0x04 + 47*0x08 = 0x17C + 4 = 0x180`.
-const GPIO_BANK_END: u32 = (GPIO_COUNT as u32) * GPIO_STRIDE;
+const SUMMARY_OFFSET: u32 = 0x200;
+const INTR_OFFSET: u32 = 0x230;
+const GROUPS: usize = GPIO_COUNT / 8;
+const BANK_BYTES: u32 = GROUPS as u32 * 4;
+const PROC0_INTE_OFFSET: u32 = INTR_OFFSET + BANK_BYTES;
+const DESTINATIONS: usize = 3;
+const LOW_LEVELS: u32 = 0x1111_1111;
+const EDGE_BITS: u32 = 0xcccc_cccc;
 
-/// Start of the interrupt-register block (INTR[0..5]). Datasheet §9.11.2
-/// places it immediately after the 48-GPIO bank; each INTRn covers 8
-/// GPIOs (4 bits per pin = 32 bits per group).
-const INT_BLOCK_START: u32 = 0x230;
-/// Number of 8-GPIO INT groups (48 ÷ 8).
-const INT_GROUP_COUNT: usize = 6;
-const INT_GROUP_BYTES: u32 = 4;
+#[derive(Default)]
+struct Override {
+    force: u64,
+    invert: u64,
+}
 
-/// Offsets for each grouped IRQ register set. Six words per section.
-const INTR_OFFSET: u32 = INT_BLOCK_START;
-const PROC0_INTE_OFFSET: u32 = INT_BLOCK_START + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const PROC0_INTF_OFFSET: u32 = PROC0_INTE_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const PROC0_INTS_OFFSET: u32 = PROC0_INTF_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const PROC1_INTE_OFFSET: u32 = PROC0_INTS_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const PROC1_INTF_OFFSET: u32 = PROC1_INTE_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const PROC1_INTS_OFFSET: u32 = PROC1_INTF_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const DORMANT_WAKE_INTE_OFFSET: u32 = PROC1_INTS_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const DORMANT_WAKE_INTF_OFFSET: u32 =
-    DORMANT_WAKE_INTE_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-const DORMANT_WAKE_INTS_OFFSET: u32 =
-    DORMANT_WAKE_INTF_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
+impl Override {
+    fn set(&mut self, bit: u64, mode: u32) {
+        self.force = (self.force & !bit) | if mode & 2 != 0 { bit } else { 0 };
+        self.invert = (self.invert & !bit) | if mode & 1 != 0 { bit } else { 0 };
+    }
 
-/// Plain-storage IO_BANK0 register set.
+    fn apply(&self, value: u64) -> u64 {
+        (value & !self.force) ^ self.invert
+    }
+}
+
+pub(crate) fn pin_bits(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high & 0xffff) << 32)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pins {
+    pub value: u64,
+    pub mask: u64,
+}
+
+impl Pins {
+    fn apply(self, previous: u64) -> u64 {
+        (self.value & self.mask) | (previous & !self.mask)
+    }
+}
+
 pub struct IoBank0Regs {
-    /// CTRL per GPIO.
     ctrl: [u32; GPIO_COUNT],
-    /// INTR / per-proc / dormant interrupt words. 6 groups × 9 sections
-    /// = 54 words total.
-    intr: [u32; INT_GROUP_COUNT],
-    proc0_inte: [u32; INT_GROUP_COUNT],
-    proc0_intf: [u32; INT_GROUP_COUNT],
-    proc1_inte: [u32; INT_GROUP_COUNT],
-    proc1_intf: [u32; INT_GROUP_COUNT],
-    dormant_wake_inte: [u32; INT_GROUP_COUNT],
-    dormant_wake_intf: [u32; INT_GROUP_COUNT],
+    functions: [u64; 32],
+    out_override: Override,
+    oe_override: Override,
+    in_override: Override,
+    irq_override: Override,
+    out: u64,
+    oe: u64,
+    input: u64,
+    irq_level: u64,
+    intr: [u32; GROUPS],
+    irq: [[IrqMask; GROUPS]; DESTINATIONS],
+    summary: [u64; DESTINATIONS],
 }
 
 impl IoBank0Regs {
     pub fn new() -> Self {
         Self {
-            ctrl: [0; GPIO_COUNT],
-            intr: [0; INT_GROUP_COUNT],
-            proc0_inte: [0; INT_GROUP_COUNT],
-            proc0_intf: [0; INT_GROUP_COUNT],
-            proc1_inte: [0; INT_GROUP_COUNT],
-            proc1_intf: [0; INT_GROUP_COUNT],
-            dormant_wake_inte: [0; INT_GROUP_COUNT],
-            dormant_wake_intf: [0; INT_GROUP_COUNT],
+            ctrl: [FUNC_NULL; GPIO_COUNT],
+            functions: [0; 32],
+            out_override: Override::default(),
+            oe_override: Override::default(),
+            in_override: Override::default(),
+            irq_override: Override::default(),
+            out: 0,
+            oe: 0,
+            input: 0,
+            irq_level: 0,
+            intr: [LOW_LEVELS; GROUPS],
+            irq: [[IrqMask::default(); GROUPS]; DESTINATIONS],
+            summary: [0; DESTINATIONS],
         }
     }
 
@@ -97,143 +98,159 @@ impl IoBank0Regs {
         *self = Self::new();
     }
 
-    /// Decode an offset into `(gpio, field)` if it lands in the per-GPIO
-    /// bank area. `field` is 0 for STATUS and 4 for CTRL.
-    fn decode_gpio_offset(offset: u32) -> Option<(usize, u32)> {
-        if offset >= GPIO_BANK_END {
-            return None;
-        }
-        let gpio = (offset / GPIO_STRIDE) as usize;
-        let field = offset % GPIO_STRIDE;
-        Some((gpio, field))
+    pub(crate) fn routes_cs1(&self, pin: u8) -> bool {
+        let bit = 1 << pin;
+        self.functions[FUNC_XIP_CS1] & bit != 0
+            && (self.out_override.invert | self.out_override.force) & bit == 0
+            && self.oe_override.apply(bit) & bit != 0
     }
 
-    /// Decode an interrupt-block offset into `(section, group)`. Section
-    /// tells which array (INTR/PROC0_INTE/..); group indexes 0..6.
-    fn decode_int_offset(offset: u32) -> Option<(u8, usize)> {
-        let group_size = INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
-        let table = [
-            (0u8, INTR_OFFSET),
-            (1, PROC0_INTE_OFFSET),
-            (2, PROC0_INTF_OFFSET),
-            (3, PROC0_INTS_OFFSET),
-            (4, PROC1_INTE_OFFSET),
-            (5, PROC1_INTF_OFFSET),
-            (6, PROC1_INTS_OFFSET),
-            (7, DORMANT_WAKE_INTE_OFFSET),
-            (8, DORMANT_WAKE_INTF_OFFSET),
-            (9, DORMANT_WAKE_INTS_OFFSET),
-        ];
-        for (section, start) in table {
-            let end = start + group_size;
-            if offset >= start && offset < end {
-                let group = ((offset - start) / INT_GROUP_BYTES) as usize;
-                return Some((section, group));
+    pub(crate) fn irq_pending(&self, core: usize) -> bool {
+        self.summary[core] != 0
+    }
+
+    // Function selection affects the driver. All peripherals can sample the input.
+    pub(crate) fn sample(
+        &mut self,
+        pads: &mut PadsBank0Regs,
+        sources: [Pins; 4],
+        cs1_asserted: bool,
+        wired: Pins,
+        external: Pins,
+    ) -> u64 {
+        let select = self.functions[FUNC_XIP_CS1] & CS1_PINS;
+        let mut out = if cs1_asserted { 0 } else { select };
+        let mut oe = select;
+        for (index, source) in sources.iter().enumerate() {
+            let mux = self.functions[FUNC_SIO + index];
+            out |= source.value & mux;
+            oe |= source.mask & mux;
+        }
+        self.out = self.out_override.apply(out);
+        self.oe = self.oe_override.apply(oe);
+        // RP2350-E9: on A2 an undriven high input can defeat the internal pull-down.
+        let idle = wired.apply(pads.pulled_up() | self.input);
+        self.input = external.apply(pads.levels(self.out, self.oe, idle));
+        self.update_irq_levels();
+        self.in_override.apply(self.input)
+    }
+
+    fn set_ctrl(&mut self, pin: usize, value: u32, alias: u32) {
+        let bit = 1 << pin;
+        let mut ctrl = self.ctrl[pin];
+        self.functions[(ctrl & 31) as usize] &= !bit;
+        apply_alias_rmw(&mut ctrl, value, alias);
+        self.ctrl[pin] = ctrl & GPIO_CTRL_MASK;
+        self.functions[(ctrl & 31) as usize] |= bit;
+        self.out_override.set(bit, ctrl >> 12);
+        self.oe_override.set(bit, ctrl >> 14);
+        self.in_override.set(bit, ctrl >> 16);
+        self.irq_override.set(bit, ctrl >> 28);
+        self.update_irq_levels();
+    }
+
+    fn update_irq_levels(&mut self) {
+        let next = self.irq_override.apply(self.input);
+        let mut changed = self.irq_level ^ next;
+        self.irq_level = next;
+        while changed != 0 {
+            let pin = changed.trailing_zeros();
+            changed &= changed - 1;
+            let group = pin as usize / 8;
+            let shift = (pin % 8) * 4;
+            let level_and_edge = if next & (1 << pin) != 0 {
+                0b1010
+            } else {
+                0b0101
+            };
+            let raw = &mut self.intr[group];
+            *raw = (*raw & !(3 << shift)) | (level_and_edge << shift);
+            self.update_summary(group);
+        }
+    }
+
+    fn update_summary(&mut self, group: usize) {
+        for (masks, summary) in self.irq.iter().zip(&mut self.summary) {
+            let mut status = masks[group].status(self.intr[group]);
+            let mut pins = 0u64;
+            while status != 0 {
+                let pin = status.trailing_zeros() / 4;
+                pins |= 1 << pin;
+                status &= !(15 << (pin * 4));
             }
+            let shift = group * 8;
+            *summary = (*summary & !(0xff << shift)) | pins << shift;
         }
-        None
     }
 
-    /// Derive PROCn_INTS = (INTR | PROCn_INTF) & PROCn_INTE per group.
-    fn proc_ints(&self, proc: usize, group: usize) -> u32 {
-        let (inte, intf) = match proc {
-            0 => (self.proc0_inte[group], self.proc0_intf[group]),
-            _ => (self.proc1_inte[group], self.proc1_intf[group]),
+    pub(crate) fn high_input(&self, external: u32) -> u32 {
+        (self.in_override.apply(u64::from(external) << 32) >> 32) as u32
+    }
+
+    fn status(&self, pin: usize) -> u32 {
+        let bit = |word: u64| (word >> pin & 1) as u32;
+        bit(self.out) << 9 | bit(self.oe) << 13 | bit(self.input) << 17 | bit(self.irq_level) << 26
+    }
+
+    fn interrupt_register(offset: u32) -> Option<(usize, usize, u32)> {
+        let relative = offset.checked_sub(PROC0_INTE_OFFSET)?;
+        let bank = relative / BANK_BYTES;
+        let destination = (bank / 3) as usize;
+        let group = (relative % BANK_BYTES / 4) as usize;
+        (destination < DESTINATIONS).then_some((destination, group, bank % 3))
+    }
+
+    pub fn read32(&self, offset: u32) -> u32 {
+        let pin = (offset / GPIO_STRIDE) as usize;
+        if pin < GPIO_COUNT {
+            return match offset % GPIO_STRIDE {
+                GPIO_STATUS_OFFSET => self.status(pin),
+                GPIO_CTRL_OFFSET => self.ctrl[pin],
+                _ => 0,
+            };
+        }
+        if (SUMMARY_OFFSET..INTR_OFFSET).contains(&offset) {
+            // Secure routing is the reset state. ACCESSCTRL is not modelled.
+            let dest = ((offset - SUMMARY_OFFSET) / 16) as usize;
+            return match offset & 15 {
+                0 => self.summary[dest] as u32,
+                4 => (self.summary[dest] >> 32) as u32,
+                _ => 0,
+            };
+        }
+        if (INTR_OFFSET..PROC0_INTE_OFFSET).contains(&offset) {
+            return self.intr[((offset - INTR_OFFSET) / 4) as usize];
+        }
+        let Some((dest, group, field)) = Self::interrupt_register(offset) else {
+            return 0;
         };
-        (self.intr[group] | intf) & inte
-    }
-
-    fn dormant_wake_ints(&self, group: usize) -> u32 {
-        (self.intr[group] | self.dormant_wake_intf[group]) & self.dormant_wake_inte[group]
-    }
-
-    pub fn read32(&mut self, offset: u32) -> u32 {
-        if let Some((gpio, field)) = Self::decode_gpio_offset(offset) {
-            return match field {
-                GPIO_STATUS_OFFSET => self.ctrl[gpio], // STATUS mirrors CTRL in V5
-                GPIO_CTRL_OFFSET => self.ctrl[gpio],
-                _ => 0,
-            };
+        let mask = self.irq[dest][group];
+        match field {
+            0 => mask.enable,
+            1 => mask.force,
+            _ => mask.status(self.intr[group]),
         }
-        if let Some((section, group)) = Self::decode_int_offset(offset) {
-            return match section {
-                0 => self.intr[group],
-                1 => self.proc0_inte[group],
-                2 => self.proc0_intf[group],
-                3 => self.proc_ints(0, group),
-                4 => self.proc1_inte[group],
-                5 => self.proc1_intf[group],
-                6 => self.proc_ints(1, group),
-                7 => self.dormant_wake_inte[group],
-                8 => self.dormant_wake_intf[group],
-                9 => self.dormant_wake_ints(group),
-                _ => 0,
-            };
-        }
-        0
     }
 
     pub fn write32(&mut self, offset: u32, value: u32, alias: u32) {
-        if let Some((gpio, field)) = Self::decode_gpio_offset(offset) {
+        let pin = (offset / GPIO_STRIDE) as usize;
+        if pin < GPIO_COUNT && offset % GPIO_STRIDE == GPIO_CTRL_OFFSET {
+            self.set_ctrl(pin, value, alias);
+        } else if (INTR_OFFSET..PROC0_INTE_OFFSET).contains(&offset) {
+            // On A2, normal, XOR and CLR writes acknowledge edges. SET leaves them pending.
+            let group = ((offset - INTR_OFFSET) / 4) as usize;
+            if alias != 2 {
+                self.intr[group] &= !(value & EDGE_BITS);
+                self.update_summary(group);
+            }
+        } else if let Some((dest, group, field)) = Self::interrupt_register(offset) {
+            let mask = &mut self.irq[dest][group];
             match field {
-                GPIO_STATUS_OFFSET => {} // read-only
-                GPIO_CTRL_OFFSET => {
-                    let mut stored = self.ctrl[gpio];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.ctrl[gpio] = stored;
-                }
-                _ => {}
+                0 => mask.write_enable(value, alias, u32::MAX),
+                1 => mask.write_force(value, alias, u32::MAX),
+                _ => return,
             }
-            return;
-        }
-        if let Some((section, group)) = Self::decode_int_offset(offset) {
-            match section {
-                0 => {
-                    // INTR is nominally W1C on the "edge" bits (0,1,4,5)
-                    // per datasheet §9.11.2.6. Plain storage in V5: we
-                    // accept writes as alias-applied storage updates so
-                    // firmware round-trip works; the per-bit W1C
-                    // semantics are a future enhancement once a scenario
-                    // depends on it.
-                    let mut stored = self.intr[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.intr[group] = stored;
-                }
-                1 => {
-                    let mut stored = self.proc0_inte[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.proc0_inte[group] = stored;
-                }
-                2 => {
-                    let mut stored = self.proc0_intf[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.proc0_intf[group] = stored;
-                }
-                3 => {} // INTS is read-only (derived)
-                4 => {
-                    let mut stored = self.proc1_inte[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.proc1_inte[group] = stored;
-                }
-                5 => {
-                    let mut stored = self.proc1_intf[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.proc1_intf[group] = stored;
-                }
-                6 => {} // read-only
-                7 => {
-                    let mut stored = self.dormant_wake_inte[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.dormant_wake_inte[group] = stored;
-                }
-                8 => {
-                    let mut stored = self.dormant_wake_intf[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.dormant_wake_intf[group] = stored;
-                }
-                9 => {} // read-only
-                _ => {}
-            }
+            self.update_summary(group);
         }
     }
 }
@@ -257,9 +274,9 @@ mod tests {
     }
 
     #[test]
-    fn reset_defaults_all_zero() {
+    fn reset_disconnects_all_functions() {
         let b = IoBank0Regs::new();
-        assert_eq!(b.ctrl.iter().sum::<u32>(), 0);
+        assert_eq!(b.ctrl, [31; GPIO_COUNT]);
     }
 
     #[test]
@@ -274,22 +291,22 @@ mod tests {
     fn gpio_ctrl_roundtrips_for_last_pin() {
         let mut b = IoBank0Regs::new();
         b.write32(gpio_ctrl_offset(47), 0xDEAD_BEEF, 0);
-        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0xDEAD_BEEF);
+        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0x1001_b00f);
     }
 
     #[test]
-    fn status_reads_cap_ctrl_in_v5() {
+    fn ctrl_bits_outside_the_register_read_zero() {
         let mut b = IoBank0Regs::new();
-        b.write32(gpio_ctrl_offset(5), 0x0000_1234, 0);
-        // STATUS mirrors CTRL — V5 plain-storage model.
-        assert_eq!(b.read32(gpio_status_offset(5)), 0x0000_1234);
+        b.write32(gpio_ctrl_offset(5), u32::MAX, 0);
+        assert_eq!(b.read32(gpio_ctrl_offset(5)), 0x3003_f01f);
     }
 
     #[test]
     fn status_writes_dropped() {
         let mut b = IoBank0Regs::new();
+        let before = b.read32(gpio_status_offset(0));
         b.write32(gpio_status_offset(0), 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(gpio_status_offset(0)), 0);
+        assert_eq!(b.read32(gpio_status_offset(0)), before);
     }
 
     #[test]
@@ -309,23 +326,54 @@ mod tests {
     }
 
     #[test]
-    fn int_registers_plain_storage_roundtrip() {
+    fn enable_and_force_roundtrip() {
         let mut b = IoBank0Regs::new();
         b.write32(PROC0_INTE_OFFSET, 0x1234, 0);
         assert_eq!(b.read32(PROC0_INTE_OFFSET), 0x1234);
-        b.write32(DORMANT_WAKE_INTF_OFFSET + 4, 0x5678, 0);
-        assert_eq!(b.read32(DORMANT_WAKE_INTF_OFFSET + 4), 0x5678);
+        b.write32(0x2f0 + 4, 0x5678, 0);
+        assert_eq!(b.read32(0x2f0 + 4), 0x5678);
     }
 
     #[test]
-    fn proc0_ints_is_derived_read_only() {
+    fn isolation_holds_the_pad_while_status_tracks_the_new_signal() {
+        let mut io = IoBank0Regs::new();
+        let mut pads = PadsBank0Regs::new();
+        io.write32(gpio_ctrl_offset(46), 5, 0);
+        let bit = 1 << 46;
+        let pad = 4 + 46 * 4;
+        let empty = Pins::default();
+        let mut drive = |value, pad_ctrl| {
+            pads.write32(pad, pad_ctrl, 0);
+            let sio = Pins { value, mask: bit };
+            let input = io.sample(&mut pads, [sio, empty, empty, empty], false, empty, empty);
+            (input, io.read32(gpio_status_offset(46)))
+        };
+        assert_eq!(drive(bit, 0x56), (bit, 0x0402_2200));
+        assert_eq!(drive(0, 0x156), (bit, 0x0402_2000));
+        assert_eq!(drive(0, 0x56), (0, 0x2000));
+        assert_eq!(drive(bit, 0x156), (0, 0x2200));
+    }
+
+    #[test]
+    fn independent_overrides_and_edge_latches() {
         let mut b = IoBank0Regs::new();
-        b.write32(INTR_OFFSET, 0xF0, 0);
-        b.write32(PROC0_INTE_OFFSET, 0xC0, 0);
-        // INTS = (INTR | INTF) & INTE = 0xC0.
-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
-        // Write to INTS is ignored.
-        b.write32(PROC0_INTS_OFFSET, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
+        let pin = gpio_ctrl_offset(46);
+        let mut pad = PadsBank0Regs::new();
+        b.write32(0x25c, 15 << 24, 0);
+        b.write32(pin, 31 | 3 << 16, 0);
+        let empty = Pins::default();
+        let input = b.sample(&mut pad, [empty; 4], false, empty, empty);
+        assert_eq!(input, 1 << 46);
+        assert_eq!(b.read32(0x28c), 1 << 24);
+        b.write32(pin, 31 | 3 << 28, 0);
+        assert_eq!(b.read32(0x28c), 0xa << 24);
+        assert_eq!(b.read32(0x204), 1 << 14);
+        assert_eq!(b.read32(0x214), 0);
+        b.write32(pin, 31, 0);
+        assert_eq!(b.read32(0x28c), 0xd << 24);
+        b.write32(0x244, 4 << 24, 0);
+        assert_eq!(b.read32(0x28c), 9 << 24);
+        b.write32(0x244, u32::MAX, 0);
+        assert_eq!(b.read32(0x28c), 1 << 24);
     }
 }

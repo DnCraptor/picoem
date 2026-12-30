@@ -9,6 +9,7 @@
 //! existing single-cycle oracle tests keep identical cycle counts until a caller
 //! enables external-memory latency modeling.
 
+use super::qmi_timing::QmiTiming;
 use std::sync::OnceLock;
 
 /// XIP_CTRL peripheral base address (RP2350 datasheet §4.4.5).
@@ -41,8 +42,7 @@ const PSRAM_UNCACHED_WRITE_CYCLES: u32 = 16;
 pub struct XipTimingConfig {
     /// Master enable. When `false`, all XIP/CS1 accesses incur 0 extra wait states.
     pub enabled: bool,
-    /// When `true`, writes to QMI `M0_TIMING` (`0x00C`) or `M1_TIMING` (`0x020`)
-    /// automatically recompute wait states via [`Self::from_qmi_timing`].
+    /// Follow the QMI timing and read/write format registers in the serial runtime.
     pub auto_qmi_timing: bool,
     /// Extra cycles for a cold CS0 flash 8-byte cache-line fill.
     pub cs0_read_miss_cycles: u32,
@@ -76,9 +76,10 @@ impl XipTimingConfig {
     /// `CLKDIV` [7:0], `RXDELAY` [10:8], `MIN_DESELECT` [16:12],
     /// `PAGEBREAK` [29:28], and `COOLDOWN` [31:30].
     ///
-    /// Wait states match RP2350 A2 silicon DWT measurements for standard QSPI
+    /// This fixed profile assumes standard QSPI
     /// flash (`0xEB`, 1-bit prefix, 4 dummy cycles) and QPI PSRAM (`0xEB`/`0x38`,
-    /// 6 dummy cycles).
+    /// 6 dummy cycles). For firmware that programs the QMI registers, use
+    /// `auto_qmi_timing` to track the actual formats and time between transfers.
     pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
         let decode = |reg: u32| -> (u32, u32, u32, u32, bool) {
             let clkdiv = match reg & 0xFF {
@@ -244,8 +245,27 @@ pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cs1 {
+    Connected,
+    Open { quad: bool },
+}
+
+impl Cs1 {
+    pub(super) fn read(self, bytes: &mut [u8], psram: &[u8], address: usize) {
+        match self {
+            Self::Connected => bytes.copy_from_slice(&psram[address..address + bytes.len()]),
+            // A2, 126 MHz: the undriven quad bus retains the final address nibble.
+            Self::Open { quad: true } => bytes.fill((address as u8 & 15) * 0x11),
+            Self::Open { quad: false } => bytes.fill(0),
+        }
+    }
+}
+
 /// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
 pub struct XipCache {
+    pub(super) cs1: Cs1,
+    pub(crate) qmi: Option<QmiTiming>,
     ways: Box<[[CacheWay; 2]]>,
     replacement: u32,
     /// Host snapshots include dirty writes without changing what the QMI sees.
@@ -263,6 +283,8 @@ pub struct XipCache {
 impl XipCache {
     pub fn new() -> Self {
         Self {
+            cs1: Cs1::Connected,
+            qmi: None,
             ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS].into_boxed_slice(),
             replacement: 1,
             host_view: OnceLock::new(),
@@ -307,6 +329,9 @@ impl XipCache {
             *set = [CacheWay::EMPTY; 2];
         }
         self.replacement = 1;
+        if let Some(qmi) = &mut self.qmi {
+            qmi.end_burst();
+        }
         self.host_view.take();
         self.last_read_line = None;
     }
@@ -372,13 +397,13 @@ impl XipCache {
     /// Account for a read access without an attached memory.
     pub fn access_read(&mut self, offset: u32, is_cs1: bool, cached: bool) -> u32 {
         let address = offset | if is_cs1 { CS1 } else { 0 };
-        self.access(address, offset as usize, cached, false, &mut [])
+        self.access(address, offset as usize, cached, false, 4, &mut [])
             .0
     }
 
     /// Account for a CS1 write without an attached memory.
     pub fn access_write_cs1(&mut self, offset: u32, cached: bool) -> u32 {
-        self.access(offset | CS1, offset as usize, cached, true, &mut [])
+        self.access(offset | CS1, offset as usize, cached, true, 4, &mut [])
             .0
     }
 
@@ -388,9 +413,10 @@ impl XipCache {
         address: u32,
         physical: usize,
         cached: bool,
+        width: u32,
         psram: &mut [u8],
     ) -> (u32, Option<[u8; 8]>) {
-        let (wait, slot) = self.access(address, physical, cached, false, psram);
+        let (wait, slot) = self.access(address, physical, cached, false, width, psram);
         let data = slot.and_then(|(set, way)| {
             let line = &self.ways[set][way];
             (line.psram_base.is_some() || line.pinned).then_some(line.data)
@@ -406,7 +432,7 @@ impl XipCache {
         bytes: &[u8],
         psram: &mut [u8],
     ) -> u32 {
-        let (wait, slot) = self.access(address, physical, cached, true, psram);
+        let (wait, slot) = self.access(address, physical, cached, true, bytes.len() as u32, psram);
         if let Some((set, way)) = slot {
             let line = &mut self.ways[set][way];
             let start = physical & 7;
@@ -414,16 +440,18 @@ impl XipCache {
             if !line.pinned {
                 line.psram_base = Some(physical & !7);
             }
-        } else {
+        } else if self.cs1 == Cs1::Connected {
             psram[physical..physical + bytes.len()].copy_from_slice(bytes);
         }
         self.refresh_host_line(physical & !7, psram);
         wait
     }
 
-    fn direct_wait(&mut self, cs1: bool, write: bool) -> u32 {
+    fn direct_wait(&mut self, cs1: bool, physical: usize, width: u32, write: bool) -> u32 {
         self.last_read_line = None;
-        if !self.timing.enabled {
+        if let Some(qmi) = &mut self.qmi {
+            qmi.wait(cs1, physical as u32, width, write)
+        } else if !self.timing.enabled {
             0
         } else if !cs1 {
             self.timing.cs0_uncached_read_cycles
@@ -440,11 +468,12 @@ impl XipCache {
         physical: usize,
         cached: bool,
         write: bool,
+        width: u32,
         psram: &mut [u8],
     ) -> (u32, Option<(usize, usize)>) {
         let cs1 = address & CS1 != 0;
         if !cached || !self.cache_enabled() {
-            return (self.direct_wait(cs1, write), None);
+            return (self.direct_wait(cs1, physical, width, write), None);
         }
         if !self.timing.enabled && psram.is_empty() {
             return (0, None);
@@ -468,7 +497,7 @@ impl XipCache {
 
         let way = self.victim(set);
         if self.ways[set][way].pinned {
-            return (self.direct_wait(cs1, write), None);
+            return (self.direct_wait(cs1, physical, width, write), None);
         }
         let dirty = self.ways[set][way].dirty;
         let mut wait = self.clean(set, way, psram);
@@ -480,13 +509,15 @@ impl XipCache {
         if cs1 && !psram.is_empty() {
             let base = physical & !7;
             let len = (psram.len() - base).min(8);
-            line.data[..len].copy_from_slice(&psram[base..base + len]);
+            self.cs1.read(&mut line.data[..len], psram, base);
             line.psram_base = Some(base);
         }
         self.ways[set][way] = line;
 
-        if self.timing.enabled {
-            let line_base = (physical as u32) & !7;
+        let line_base = (physical as u32) & !7;
+        if let Some(qmi) = &mut self.qmi {
+            wait += qmi.wait(cs1, line_base, 8, false);
+        } else if self.timing.enabled {
             let (cold, sequential, page) = if cs1 {
                 (
                     self.timing.cs1_read_miss_cycles,
@@ -536,14 +567,20 @@ impl XipCache {
         if !line.dirty {
             return 0;
         }
-        line.copy_to(psram);
+        if self.cs1 == Cs1::Connected {
+            line.copy_to(psram);
+        }
         line.dirty = false;
-        if let Some(base) = line.psram_base {
+        let base = line.psram_base;
+        if let Some(base) = base {
             self.refresh_host_line(base, psram);
         }
         self.last_read_line = None;
         if self.timing.enabled {
             self.dirty_evictions += 1;
+            if let (Some(qmi), Some(base)) = (&mut self.qmi, base) {
+                return qmi.wait(true, base as u32, 8, true);
+            }
             self.timing.cs1_writeback_cycles
         } else {
             0
@@ -1056,10 +1093,10 @@ mod tests {
         bus.write32(0x400D_000C, 3, 0);
         bus.write32(0x400D_0020, 6, 0);
         assert!(bus.xip_cache().timing.cs1_read_miss_cycles > before);
-        assert_eq!(
-            bus.xip_cache().timing.cs1_read_miss_cycles,
-            XipTimingConfig::from_qmi_timing(3, 6).cs1_read_miss_cycles
-        );
+        // Default 03h serial format. 8 command, 24 address and 64 data bits.
+        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 96 * 6);
+        bus.write32(0x400D_0024, 0x612aa, 0);
+        assert_eq!(bus.xip_cache().timing.cs1_read_miss_cycles, 30 * 6);
     }
 
     #[test]

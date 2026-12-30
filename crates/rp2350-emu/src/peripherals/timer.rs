@@ -28,7 +28,7 @@
 //! | `0x3C` | `INTR`     | R/W1C  | Writing 1 clears.                       |
 //! | `0x40` | `INTE`     | R/W    | Plain storage (alias-aware).            |
 //! | `0x44` | `INTF`     | R/W    | Plain storage (alias-aware).            |
-//! | `0x48` | `INTS`     | R      | `(intr \| intf) & inte`.                |
+//! | `0x48` | `INTS`     | R      | `(intr & inte) \| intf`.                |
 //!
 //! # Tick source and lazy scheduling
 //!
@@ -44,7 +44,7 @@
 //! rate (HLD V5 §5.4) — the bus calls [`TimerRegs::invalidate_lazy`]
 //! for both timers after any TICKS write that can shift the rate.
 
-use super::apply_alias_rmw;
+use super::{IrqMask, apply_alias_rmw};
 
 /// TIMER0 base (RP2350 datasheet §12.8).
 pub const TIMER0_BASE: u32 = 0x400B_0000;
@@ -114,10 +114,7 @@ pub struct TimerRegs {
     armed: u8,
     /// Latched pending bits per alarm.
     intr: u8,
-    /// Interrupt enable mask.
-    inte: u8,
-    /// Interrupt force mask.
-    intf: u8,
+    irq: IrqMask,
     /// PAUSE[0] — plain storage.
     pause: bool,
     /// DBGPAUSE[2:0] — plain storage.
@@ -141,8 +138,7 @@ impl TimerRegs {
             alarm_fire_us: [None; 4],
             armed: 0,
             intr: 0,
-            inte: 0,
-            intf: 0,
+            irq: IrqMask::default(),
             pause: false,
             dbgpause: 0,
             timehr_latched: 0,
@@ -179,7 +175,6 @@ impl TimerRegs {
     /// INTE enabled. The caller OR's the result into `bus.irq_pending`
     /// / `bus.assert_irq_shared` per HLD V5 §5.3.
     pub fn poll_alarms(&mut self) -> u64 {
-        let mut nvic_bits = 0u64;
         for n in 0..4 {
             if self.armed & (1 << n) == 0 {
                 continue;
@@ -192,16 +187,7 @@ impl TimerRegs {
                 self.alarm_fire_us[n] = None;
             }
         }
-        // Level re-assert: any alarm whose INTR bit is still latched
-        // AND whose INTE is set re-raises the NVIC line on every poll.
-        // The CPU clears the NVIC pending bit on dispatch; level-triggered
-        // sources are expected to re-assert until the ISR W1Cs INTR.
-        let live = (self.intr & self.inte) as u64 & ALARM_MASK_4BITS as u64;
-        nvic_bits |= live << self.irq_base;
-        // INTF forces the NVIC line even without a match.
-        let forced = (self.intf & self.inte) as u64 & ALARM_MASK_4BITS as u64;
-        nvic_bits |= forced << self.irq_base;
-        nvic_bits
+        u64::from(self.irq.status(u32::from(self.intr))) << self.irq_base
     }
 
     /// No-op cache invalidation for TIMER's lazy schedule. Retained as
@@ -257,9 +243,9 @@ impl TimerRegs {
             LOCKED_OFFSET => 0, // V5: unmodelled (RAZ)
             SOURCE_OFFSET => SOURCE_TICKS,
             INTR_OFFSET => (self.intr & 0xF) as u32,
-            INTE_OFFSET => (self.inte & 0xF) as u32,
-            INTF_OFFSET => (self.intf & 0xF) as u32,
-            INTS_OFFSET => ((self.intr | self.intf) & self.inte) as u32 & ALARM_MASK_4BITS,
+            INTE_OFFSET => self.irq.enable,
+            INTF_OFFSET => self.irq.force,
+            INTS_OFFSET => self.irq.status(u32::from(self.intr)),
             _ => 0,
         }
     }
@@ -325,16 +311,8 @@ impl TimerRegs {
                 let clr = (stored as u8) & 0xF;
                 self.intr &= !clr;
             }
-            INTE_OFFSET => {
-                let mut stored = self.inte as u32;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.inte = (stored & ALARM_MASK_4BITS) as u8;
-            }
-            INTF_OFFSET => {
-                let mut stored = self.intf as u32;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.intf = (stored & ALARM_MASK_4BITS) as u8;
-            }
+            INTE_OFFSET => self.irq.write_enable(value, alias, ALARM_MASK_4BITS),
+            INTF_OFFSET => self.irq.write_force(value, alias, ALARM_MASK_4BITS),
             INTS_OFFSET => {} // read-only
             _ => {}
         }
@@ -344,7 +322,7 @@ impl TimerRegs {
     /// Analogous to RP2040's `is_idle`. Kept on the public surface for
     /// a future fast-path gate (HLD V5 §5.5 — deferred in V5).
     pub fn is_idle(&self) -> bool {
-        self.intr == 0 && (self.intf & self.inte) == 0
+        self.intr == 0 && self.irq.force == 0
     }
 }
 
@@ -369,8 +347,8 @@ mod tests {
         assert_eq!(t.count_us, 0);
         assert_eq!(t.armed, 0);
         assert_eq!(t.intr, 0);
-        assert_eq!(t.inte, 0);
-        assert_eq!(t.intf, 0);
+        assert_eq!(t.irq.enable, 0);
+        assert_eq!(t.irq.force, 0);
         assert!(!t.pause);
         assert_eq!(t.dbgpause, 0);
         assert!(t.alarm_fire_us.iter().all(|x| x.is_none()));
@@ -561,15 +539,15 @@ mod tests {
     fn ints_reads_latched_and_inte_gated() {
         let mut t = timer0();
         t.intr = 0x3;
-        t.inte = 0x1;
+        t.irq.enable = 0x1;
         assert_eq!(t.read32(INTS_OFFSET), 0x1);
     }
 
     #[test]
     fn intf_forces_ints_even_without_match() {
         let mut t = timer0();
-        t.inte = 0x4;
-        t.intf = 0x4;
+        t.irq.force = 0x4;
+        assert_eq!(t.poll_alarms(), 0x4);
         assert_eq!(t.read32(INTS_OFFSET), 0x4);
     }
 
@@ -670,16 +648,16 @@ mod tests {
     fn inte_bitset_alias() {
         let mut t = timer0();
         t.write32(INTE_OFFSET, 0x2, 2);
-        assert_eq!(t.inte, 0x2);
+        assert_eq!(t.irq.enable, 0x2);
         t.write32(INTE_OFFSET, 0x4, 2);
-        assert_eq!(t.inte, 0x6);
+        assert_eq!(t.irq.enable, 0x6);
     }
 
     #[test]
     fn inte_bitclr_alias() {
         let mut t = timer0();
-        t.inte = 0xF;
+        t.irq.enable = 0xF;
         t.write32(INTE_OFFSET, 0x5, 3);
-        assert_eq!(t.inte, 0xA);
+        assert_eq!(t.irq.enable, 0xA);
     }
 }

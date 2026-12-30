@@ -9,6 +9,7 @@ outside the chip, off if not given or 0:
                what the flash holds, from the last run: read at the start if
                the file is there, the image over it, and written at the end
   PSRAM=8      a PSRAM chip of 8 MB on chip select 1 (2, 4, 8, 16)
+  PSRAM_CS=47  check CS1n wiring on GPIO 0, 8, 19 or 47 (omit to skip the check)
   SD=PATH      an SD card on SPI0: an image, which is written to as well, or
                a folder, whose files are copied to a FAT32 card in memory
   SD_CS=5      the GPIO of its chip select, 5 if not given
@@ -78,6 +79,7 @@ pub struct Keys {
     pub flash: usize,
     pub flash_file: Option<String>,
     pub psram: usize,
+    pub psram_cs: Option<u8>,
     pub sd: Option<String>,
     pub sd_cs: u8,
     /// Wait states of the flash and the PSRAM, by the QMI registers.
@@ -157,6 +159,7 @@ impl Keys {
             flash: 0,
             flash_file: None,
             psram: 0,
+            psram_cs: None,
             sd: None,
             sd_cs: 5,
             sd_pio: false,
@@ -192,6 +195,13 @@ impl Keys {
                     keys.flash_file = (!matches!(value, "" | "0")).then(|| value.into())
                 }
                 "PSRAM" => keys.psram = megabytes(key, value, &[2, 4, 8, 16])?,
+                "PSRAM_CS" => {
+                    keys.psram_cs = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("{key}={value}: expected a GPIO number"))?,
+                    );
+                }
                 "SD" => keys.sd = (!matches!(value, "" | "0")).then(|| value.into()),
                 "SD_CS" => {
                     keys.sd_cs = match number(key, value)? {
@@ -245,6 +255,9 @@ impl Keys {
         if keys.flash_file.is_some() && keys.flash == 0 {
             return Err("FLASH_FILE without FLASH".into());
         }
+        if keys.psram_cs.is_some() && keys.psram == 0 {
+            return Err("PSRAM_CS without PSRAM".into());
+        }
         if keys.picture.is_some() && keys.screen.is_none() {
             return Err("PICTURE without SCREEN".into());
         }
@@ -292,6 +305,17 @@ mod tests {
         assert_eq!((k.serial, k.usb_serial), (None, None));
         let k = parse(&["a.uf2", "SERIAL=38:5000", "USB=ch340", "USB_SERIAL=5002"]).unwrap();
         assert_eq!((k.serial, k.usb_serial), (Some((38, 5000)), Some(5002)));
+    }
+
+    #[test]
+    fn psram_cs_zero_is_a_pin() {
+        assert_eq!(parse(&["a.bin", "PSRAM=8"]).unwrap().psram_cs, None);
+        assert_eq!(
+            parse(&["a.bin", "PSRAM_CS=0", "PSRAM=8"]).unwrap().psram_cs,
+            Some(0)
+        );
+        assert!(parse(&["a.bin", "PSRAM_CS=47"]).is_err());
+        assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=256"]).is_err());
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub struct AtomicGpio {
     oe: [AtomicU32; 2],
     /// Packed merged input state: low32 = GPIO0..31, high32 = GPIO32..47.
     in_pins: AtomicU64,
+    #[cfg(feature = "threading")]
+    pub(super) bank_irq: AtomicU32,
     pio_pads: [AtomicPadSnapshot; 3],
     /// Packed external stimulus for GPIOs 0..31: `(val << 32) | mask`.
     external: AtomicU64,
@@ -108,6 +110,8 @@ impl AtomicGpio {
         Self {
             out: [AtomicU32::new(0), AtomicU32::new(0)],
             oe: [AtomicU32::new(0), AtomicU32::new(0)],
+            #[cfg(feature = "threading")]
+            bank_irq: AtomicU32::new(0),
             in_pins: AtomicU64::new(0),
             pio_pads: std::array::from_fn(|_| AtomicPadSnapshot::new()),
             external: AtomicU64::new(0),
@@ -143,6 +147,8 @@ impl AtomicGpio {
         Self {
             out: [AtomicU32::new(gpio_out), AtomicU32::new(0)],
             oe: [AtomicU32::new(gpio_oe), AtomicU32::new(0)],
+            #[cfg(feature = "threading")]
+            bank_irq: AtomicU32::new(0),
             in_pins: AtomicU64::new(pack_banks(gpio_in, gpio_in_hi)),
             pio_pads: std::array::from_fn(|_| AtomicPadSnapshot::new()),
             external: AtomicU64::new(external),
@@ -292,14 +298,14 @@ impl AtomicGpio {
     #[inline]
     pub fn write_out(&self, bank: usize, val: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].store(val, Relaxed);
+        self.out[bank].store(val & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// SET: `out[bank] |= mask`.
     #[inline]
     pub fn set_out(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].fetch_or(mask, Relaxed);
+        self.out[bank].fetch_or(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// CLR: `out[bank] &= !mask`.
@@ -313,7 +319,7 @@ impl AtomicGpio {
     #[inline]
     pub fn xor_out(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].fetch_xor(mask, Relaxed);
+        self.out[bank].fetch_xor(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     // ---- OE (output enable) ------------------------------------------------
@@ -329,14 +335,14 @@ impl AtomicGpio {
     #[inline]
     pub fn write_oe(&self, bank: usize, val: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].store(val, Relaxed);
+        self.oe[bank].store(val & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// SET: `oe[bank] |= mask`.
     #[inline]
     pub fn set_oe(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].fetch_or(mask, Relaxed);
+        self.oe[bank].fetch_or(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// CLR: `oe[bank] &= !mask`.
@@ -350,7 +356,7 @@ impl AtomicGpio {
     #[inline]
     pub fn xor_oe(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].fetch_xor(mask, Relaxed);
+        self.oe[bank].fetch_xor(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     // ---- Pin-level helpers -------------------------------------------------

@@ -1,6 +1,7 @@
 pub mod clocks;
 pub mod peripherals;
 pub mod ppb;
+mod qmi_timing;
 mod stream;
 pub mod xip;
 use stream::{XIP_AUX_BASE, XipStream};
@@ -26,7 +27,7 @@ use crate::irq::{
     IRQ_SPI0_IRQ, IRQ_SPI1_IRQ, IRQ_TIMER0_IRQ_0, IRQ_TIMER1_IRQ_0, IRQ_UART0_IRQ, IRQ_UART1_IRQ,
     PERIPH_IRQ_MASK,
 };
-use crate::memory::{Memory, SRAM_SIZE, bank_for_address};
+use crate::memory::{Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
 use crate::peripherals::adc::{ADC_BASE, AdcRegs};
 use crate::peripherals::bootram::{BOOTRAM_BASE, BootRam};
 use crate::peripherals::coresight_trace::{CORESIGHT_TRACE_BASE, CoresightTraceRegs};
@@ -41,7 +42,7 @@ use crate::peripherals::pads_bank0::{PADS_BANK0_BASE, PadsBank0Regs};
 use crate::peripherals::powman::{POWMAN_BASE, PowmanRegs};
 use crate::peripherals::psm::{PSM_BASE, Psm};
 use crate::peripherals::pwm::{PWM_BASE, PwmRegs};
-use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
+use crate::peripherals::qmi::Qmi;
 use crate::peripherals::sha256::{SHA256_BASE, Sha256Regs};
 use crate::peripherals::spi::{SPI0_BASE, SPI1_BASE, SpiRegs};
 use crate::peripherals::ticks::{TICKS_BASE, TicksRegs};
@@ -302,6 +303,7 @@ pub struct Bus {
     pub memory: Memory,
     /// Optional QMI CS1 PSRAM backing store (`0x1100_0000` cached, `0x1500_0000` uncached).
     pub(crate) psram: Vec<u8>,
+    pub(crate) psram_cs: Option<u8>,
     /// 16 KiB 2-way set-associative XIP cache and opt-in CS0/CS1 latency model.
     pub(crate) xip_cache: XipCache,
     /// XIP streaming reads. Not modelled by the threaded runtime.
@@ -357,7 +359,7 @@ pub struct Bus {
     pub(crate) pwm: PwmRegs,
     /// HSTX — the serialiser of GPIO 12 to 19.
     pub(crate) hstx: Hstx,
-    /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
+    /// GPIO mux and per-core interrupt routing.
     pub(crate) io_bank0: IoBank0Regs,
     /// PADS_BANK0 storage of pad drive/pull control; the pull-ups count.
     pub(crate) pads_bank0: PadsBank0Regs,
@@ -631,6 +633,7 @@ impl Bus {
         Self {
             memory: Memory::new(),
             psram: Vec::new(),
+            psram_cs: None,
             xip_cache: XipCache::new(),
             xip_stream: XipStream::default(),
             last_access_cycles: 0,
@@ -700,7 +703,7 @@ impl Bus {
             xosc_regs: [0u32; 5],
             gpio_hi_noise_state: 0xA5A5_A5A5,
             sio: Sio::new(),
-            pio: [PioBlock::new(), PioBlock::new(), PioBlock::new()],
+            pio: std::array::from_fn(|_| PioBlock::new_rp2350()),
             gpio_in: AtomicU32::new(0),
             gpio_in_hi: AtomicU32::new(0),
             gpio_external_in: AtomicU32::new(0),
@@ -1463,8 +1466,10 @@ impl Bus {
         let base =
             (self.gpio_in_hi.load(Ordering::Relaxed) & 0x0000_FFFF) | (qspi_noise & 0xFFFF_0000);
         let ext_mask = self.gpio_external_mask_hi;
-        let ext_val = self.gpio_external_in_hi.load(Ordering::Relaxed);
-        (base & !ext_mask) | (ext_val & ext_mask)
+        let ext_val = self
+            .io_bank0
+            .high_input(self.gpio_external_in_hi.load(Ordering::Relaxed));
+        ((base & !ext_mask) | (ext_val & ext_mask)) & crate::sio::GPIO_HI_MASK
     }
 
     /// Load flash data into XIP memory and mark flash as loaded. Sets
@@ -1500,6 +1505,8 @@ impl Bus {
     /// Attach a QMI CS1 PSRAM backing store mapped at `0x1100_0000` (cached)
     /// and `0x1500_0000` (uncached). Size is clamped to 16 MiB.
     pub fn attach_psram(&mut self, size_bytes: usize) {
+        self.psram_cs = None;
+        self.xip_cache.cs1 = xip::Cs1::Connected;
         self.psram.clear();
         self.psram.resize(size_bytes.min(xip::QMI_WINDOW_SIZE), 0);
         self.xip_cache.flush_all();
@@ -1526,6 +1533,11 @@ impl Bus {
     /// Configure opt-in XIP/CS1 wait-state timing model.
     pub fn set_xip_timing(&mut self, cfg: XipTimingConfig) {
         self.xip_cache.timing = cfg;
+        self.xip_cache.qmi = None;
+        self.dma_cs1_run = None;
+        if cfg.auto_qmi_timing {
+            self.sync_xip_timing_from_qmi();
+        }
     }
 
     /// Read-only access to XIP cache state and hit/miss counters.
@@ -1533,13 +1545,11 @@ impl Bus {
         &self.xip_cache
     }
 
-    /// Recompute `XipTimingConfig` wait states from the current QMI
-    /// `M0_TIMING` (`0x00C`) and `M1_TIMING` (`0x020`) registers.
+    /// Sample the current QMI timing and transfer formats for both windows.
     pub fn sync_xip_timing_from_qmi(&mut self) {
-        let auto = self.xip_cache.timing.auto_qmi_timing;
-        let mut cfg = XipTimingConfig::from_qmi_timing(self.qmi.read32(M0_TIMING), self.qmi.read32(M1_TIMING));
-        cfg.auto_qmi_timing = auto;
-        self.xip_cache.timing = cfg;
+        let live = qmi_timing::QmiTiming::new(&self.qmi, self.master_cycle);
+        self.xip_cache.timing = live.profile(self.xip_cache.timing.auto_qmi_timing);
+        self.xip_cache.qmi = Some(live);
     }
 
     /// Override `clk_sys` (and `clk_peri`) frequency directly for overclocked
@@ -1576,8 +1586,8 @@ impl Bus {
         }
         let (mut wait, _) =
             self.xip_cache
-                .read(pc & 0x03ff_ffff, physical, cached, &mut self.psram);
-        if is_wide && (off & 7) == 6 {
+                .read(pc & 0x03ff_ffff, physical, cached, 2, &mut self.psram);
+        if is_wide && (!cached || !self.xip_cache.cache_enabled() || (off & 7) == 6) {
             wait += self.xip_fetch_wait(pc.wrapping_add(2), false);
         }
         wait
@@ -1634,6 +1644,9 @@ impl Bus {
         if !self.xip_cache.timing.enabled {
             return 0;
         }
+        if self.xip_cache.qmi.is_some() {
+            return command;
+        }
         if !self.dma_active || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
@@ -1678,7 +1691,7 @@ impl Bus {
             }
             let (command, line) =
                 self.xip_cache
-                    .read(addr & 0x03ff_ffff, p, cached, &mut self.psram);
+                    .read(addr & 0x03ff_ffff, p, cached, width, &mut self.psram);
             let wait = if is_cs1 {
                 self.cs1_wait(off, width, false, line.is_some(), command)
             } else {
@@ -1691,7 +1704,7 @@ impl Bus {
                 let start = p & 7;
                 buf[..w].copy_from_slice(&data[start..start + w]);
             } else if is_cs1 {
-                buf[..w].copy_from_slice(&self.psram[p..p + w]);
+                self.xip_cache.cs1.read(&mut buf[..w], &self.psram, p);
             } else {
                 return Some(self.read_flash_width(off, width));
             }
@@ -1908,7 +1921,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset < 0x8000 => self.memory.rom_read8(offset),
+            0x0 if offset < ROM_SIZE as u32 => self.memory.rom_read8(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read8(addr),
             0x1 => match self.xip_read_word(addr, 1, core) {
                 Some(v) => v as u8,
@@ -1988,7 +2001,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -2226,14 +2239,11 @@ impl Bus {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
                         }
                         0x400D_0000 => {
-                            // QMI: do RMW on the word
-                            let word_addr = canonical & !3;
-                            let byte_idx = (canonical & 3) as usize;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
-                            let mut bytes = old_word.to_le_bytes();
-                            bytes[byte_idx] = val;
-                            self.qmi_write(reg_offset, u32::from_le_bytes(bytes), alias);
+                            self.qmi_write(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
                         }
                         0x4001_0000 | 0x4005_0000 | 0x4005_8000 | 0x4004_8000 | 0x400E_8000 => {
                             // CLOCKS / PLL_SYS / PLL_USB / XOSC / ROSC:
@@ -2410,8 +2420,16 @@ impl Bus {
                                 }
                             }
                         }
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(
+                                base,
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
+                        }
                         UART0_BASE | UART1_BASE | SPI0_BASE | SPI1_BASE | I2C0_BASE | I2C1_BASE
-                        | ADC_BASE | PWM_BASE | IO_BANK0_BASE | PADS_BANK0_BASE => {
+                        | ADC_BASE | PWM_BASE => {
                             // Phase 2 peripherals that don't need narrow
                             // byte dispatch (already intercepted above for
                             // UART_DR / SSPDR / IC_DATA_CMD). Use the same
@@ -2429,9 +2447,7 @@ impl Bus {
                                     I2C0_BASE => self.i2c[0].read32(reg_offset),
                                     I2C1_BASE => self.i2c[1].read32(reg_offset),
                                     ADC_BASE => self.adc.read32(reg_offset),
-                                    PWM_BASE => self.pwm.read32(reg_offset),
-                                    IO_BANK0_BASE => self.io_bank0.read32(reg_offset),
-                                    _ => self.pads_bank0.read32(reg_offset),
+                                    _ => self.pwm.read32(reg_offset),
                                 };
                                 let mut bytes = old_word.to_le_bytes();
                                 bytes[byte_idx] = val;
@@ -2483,16 +2499,12 @@ impl Bus {
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                PWM_BASE => self.pwm.write32(
+                                _ => self.pwm.write32(
                                     reg_offset,
                                     word_val,
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                IO_BANK0_BASE => {
-                                    self.io_bank0.write32(reg_offset, word_val, pass_alias)
-                                }
-                                _ => self.pads_bank0.write32(reg_offset, word_val, pass_alias),
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
@@ -2503,48 +2515,12 @@ impl Bus {
                             self.hstx.write_fifo(word_offset_for_narrow, word_val);
                         }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
-                            // PIO narrow writes — silicon widens to 32-bit
-                            // with the byte in every lane. Only TXF
-                            // (offsets 0x010..=0x01C) is a meaningful
-                            // narrow-write target in firmware: DMA
-                            // byte-mode pacing pushes one byte per
-                            // transfer to TXF for the OneROM CPU-serve
-                            // idiom.
-                            //
-                            // Every other PIO register has either a
-                            // destructive read side effect (RXF: read
-                            // pops the FIFO) or a destructive write
-                            // side effect that the standard subword-
-                            // alias RMW would trigger incorrectly:
-                            //   - FDEBUG / IRQ are W1C and read live
-                            //     state, so RMW splice clears unchanged
-                            //     byte lanes (UART/SPI/I2C templates
-                            //     avoid this because their W1C registers
-                            //     read as 0).
-                            //   - SMn_INSTR force-executes on write, so
-                            //     RMW would run `(last_insn[31:8] | val)`
-                            //     instead of silicon's `(0x0000 | val)`.
-                            //   - CTRL byte 1 holds self-clearing
-                            //     SM_RESTART bits.
-                            //   - SHIFTCTRL byte 3 holds FJOIN bits that
-                            //     drop FIFO contents on change.
-                            // Drop narrow writes to non-TXF PIO
-                            // registers — matches the rp2040-emu sibling
-                            // crate's design philosophy.
-                            let word_addr = canonical & !3;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            if (0x010..=0x01C).contains(&reg_offset) {
-                                let pio_idx = match base {
-                                    0x5020_0000 => 0,
-                                    0x5030_0000 => 1,
-                                    _ => 2,
-                                };
-                                // The bus has the byte in all four lanes, and the FIFO
-                                // takes the word: pico-examples' SPI program shifts a
-                                // byte out from bit 31 on
-                                let word_val = u32::from(val) * 0x0101_0101;
-                                self.pio[pio_idx].write32(reg_offset, word_val, alias);
-                            }
+                            let block = ((base - 0x5020_0000) >> 20) as usize;
+                            self.pio[block].write32(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
                         }
                         // USBCTRL regs word-only — drop byte writes.
                         // DPRAM is plain memory and accepts byte writes.
@@ -2685,7 +2661,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset + 1 < 0x8000 => self.memory.rom_read16(offset),
+            0x0 if offset + 1 < ROM_SIZE as u32 => self.memory.rom_read16(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read16(addr),
             0x1 => match self.xip_read_word(addr, 2, core) {
                 Some(v) => v as u16,
@@ -2765,7 +2741,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -3009,16 +2985,9 @@ impl Bus {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
                         }
                         0x400D_0000 => {
-                            // QMI: do RMW on the word
-                            let word_addr = canonical & !3;
-                            let half_idx = ((canonical >> 1) & 1) as usize;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
-                            let mut halves: [u16; 2] = [old_word as u16, (old_word >> 16) as u16];
-                            halves[half_idx] = val;
                             self.qmi_write(
-                                reg_offset,
-                                (halves[0] as u32) | ((halves[1] as u32) << 16),
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
                                 alias,
                             );
                         }
@@ -3184,8 +3153,16 @@ impl Bus {
                                 }
                             }
                         }
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(
+                                base,
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
+                                alias,
+                            );
+                        }
                         UART0_BASE | UART1_BASE | SPI0_BASE | SPI1_BASE | I2C0_BASE | I2C1_BASE
-                        | ADC_BASE | PWM_BASE | IO_BANK0_BASE | PADS_BANK0_BASE => {
+                        | ADC_BASE | PWM_BASE => {
                             // Phase 2 peripherals halfword path — subword
                             // alias preservation.
                             let word_addr = canonical & !3;
@@ -3200,9 +3177,7 @@ impl Bus {
                                     I2C0_BASE => self.i2c[0].read32(reg_offset),
                                     I2C1_BASE => self.i2c[1].read32(reg_offset),
                                     ADC_BASE => self.adc.read32(reg_offset),
-                                    PWM_BASE => self.pwm.read32(reg_offset),
-                                    IO_BANK0_BASE => self.io_bank0.read32(reg_offset),
-                                    _ => self.pads_bank0.read32(reg_offset),
+                                    _ => self.pwm.read32(reg_offset),
                                 };
                                 let mut halves: [u16; 2] =
                                     [old_word as u16, (old_word >> 16) as u16];
@@ -3255,16 +3230,12 @@ impl Bus {
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                PWM_BASE => self.pwm.write32(
+                                _ => self.pwm.write32(
                                     reg_offset,
                                     word_val,
                                     pass_alias,
                                     &mut ext_irqs,
                                 ),
-                                IO_BANK0_BASE => {
-                                    self.io_bank0.write32(reg_offset, word_val, pass_alias)
-                                }
-                                _ => self.pads_bank0.write32(reg_offset, word_val, pass_alias),
                             }
                             self.raise_irqs_u64(ext_irqs);
                         }
@@ -3275,24 +3246,12 @@ impl Bus {
                             self.hstx.write_fifo(word_offset_for_narrow, word_val);
                         }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
-                            // PIO narrow halfword: same AHB-widening
-                            // story and same TXF-only-widen policy as
-                            // the byte arm. See the `write8` PIO arm
-                            // above for the full rationale (FDEBUG/IRQ
-                            // W1C, SMn_INSTR force-execute, CTRL byte 1
-                            // SM_RESTART, SHIFTCTRL byte 3 FJOIN, RXF
-                            // destructive read).
-                            let word_addr = canonical & !3;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            if (0x010..=0x01C).contains(&reg_offset) {
-                                let pio_idx = match base {
-                                    0x5020_0000 => 0,
-                                    0x5030_0000 => 1,
-                                    _ => 2,
-                                };
-                                let word_val = u32::from(val) * 0x0001_0001;
-                                self.pio[pio_idx].write32(reg_offset, word_val, alias);
-                            }
+                            let block = ((base - 0x5020_0000) >> 20) as usize;
+                            self.pio[block].write32(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
+                                alias,
+                            );
                         }
                         // USBCTRL regs are word-only; halfword writes are
                         // dropped (matches PIO policy). DPRAM accepts
@@ -3384,7 +3343,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset + 3 < 0x8000 => self.memory.rom_read32(offset),
+            0x0 if offset + 3 < ROM_SIZE as u32 => self.memory.rom_read32(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read32(addr),
             0x1 => match self.xip_read_word(addr, 4, core) {
                 Some(v) => v,
@@ -3411,7 +3370,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -3527,6 +3486,8 @@ impl Bus {
 
         let offset = addr & 0x00FF_FFFF;
         match region {
+            // TinyUSB writes through a null endpoint-control pointer on EP0.
+            0x0 if addr + 3 < ROM_SIZE as u32 => {}
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write32(addr, val);
                 self.invalidate_pc_range(addr, 4);
@@ -3626,8 +3587,9 @@ impl Bus {
                             self.pwm.write32(offset, val, alias, &mut ext_irqs);
                             self.raise_irqs_u64(ext_irqs);
                         }
-                        IO_BANK0_BASE => self.io_bank0.write32(offset, val, alias),
-                        PADS_BANK0_BASE => self.pads_bank0.write32(offset, val, alias),
+                        IO_BANK0_BASE | PADS_BANK0_BASE => {
+                            self.bank0_write(base, offset, val, alias);
+                        }
                         HSTX_CTRL_BASE => self.hstx.write_ctrl(offset, val, alias),
                         HSTX_FIFO_BASE => self.hstx.write_fifo(offset, val),
                         DMA_BASE => self.dma.write32(offset, val, alias),
@@ -3779,8 +3741,15 @@ impl Bus {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
         self.dma_active = true;
+        if let Some(qmi) = &mut self.xip_cache.qmi {
+            qmi.cycle = self.master_cycle;
+            qmi.dma = true;
+        }
         dma.tick_n(clocks, self);
         self.dma_active = false;
+        if let Some(qmi) = &mut self.xip_cache.qmi {
+            qmi.dma = false;
+        }
         dma.route_irqs(&self.atomics);
         self.dma = dma;
         // The cores keep running during these waits, so the clock takes them, not the current instruction.
@@ -3911,6 +3880,7 @@ impl CoreBus for Bus {
 
     #[inline(always)]
     fn gpio_write(&mut self, oe: bool, bank: usize, op: GpioOp, value: u32) {
+        let value = value & crate::sio::gpio_mask(bank);
         let register = self.sio.gpio_register_mut(oe, bank);
         match op {
             GpioOp::Put => *register = value,
@@ -3925,7 +3895,7 @@ impl CoreBus for Bus {
         if bank == 0 {
             self.gpio_in.load(Ordering::Relaxed)
         } else {
-            self.gpio_in_hi.load(Ordering::Relaxed)
+            self.gpio_in_hi.load(Ordering::Relaxed) & crate::sio::GPIO_HI_MASK
         }
     }
 

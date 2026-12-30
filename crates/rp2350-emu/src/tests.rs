@@ -5229,12 +5229,20 @@ fn bus_writes_to_rom_are_silently_ignored() {
     let (_, mut bus) = core_and_bus();
     let rom_data = vec![0x42; 16];
     bus.memory.load_rom(&rom_data);
-    // Attempt to write to ROM address — should be ignored
-    bus.write8(0x0000_0000, 0xFF, 0);
-    bus.write32(0x0000_0004, 0xFFFF_FFFF, 0);
-    // Original data preserved
-    assert_eq!(bus.read8(0x0000_0000, 0), 0x42);
-    assert_eq!(bus.read32(0x0000_0004, 0), 0x42424242);
+    let end = crate::memory::ROM_SIZE as u32;
+    bus.write8(0, 0xff, 0);
+    bus.write16(2, 0xffff, 0);
+    bus.write32(0, 0x2000_0000, 0);
+    bus.write32(end - 4, u32::MAX, 0);
+    assert!(!bus.bus_fault(0));
+    assert_eq!(bus.read32(0, 0), 0x4242_4242);
+
+    for addr in [end, 0x0100_0000] {
+        bus.write32(addr, 0, 0);
+        assert!(bus.bus_fault(0));
+        assert_eq!(bus.bus_fault_addr(0), addr);
+        bus.clear_bus_fault(0);
+    }
 }
 
 #[test]
@@ -7594,10 +7602,10 @@ fn bootrom_diagnostic_run() {
 #[test]
 fn test_qmi_registers_on_the_bus() {
     let (_, mut bus) = core_and_bus();
-    // M0_RFMT and the atomic aliases
+    // M0_RCMD and the atomic aliases
     bus.write32(0x400D_0014, 0x0001_02A0, 0);
     bus.write32(0x400D_2014, 0x0000_0003, 0);
-    assert_eq!(bus.read32(0x400D_0014, 0), 0x0001_02A3);
+    assert_eq!(bus.read32(0x400D_0014, 0), 0x0000_02A3);
     // DIRECT_CSR: nothing in the FIFOs (TXEMPTY, RXEMPTY), not busy
     assert_eq!(bus.read32(0x400D_0000, 0) & 0x0003_0C02, 0x0001_0800);
 }
@@ -9428,13 +9436,11 @@ fn gpio_external_stimulus_overlays_masked_bits() {
     use crate::{Config, Emulator};
 
     let mut emu = Emulator::new(Config::default());
+    crate::pio_tests::select_gpio(&mut emu, 0, 6);
 
     // Bring PIO0 out of reset so its pad_out/pad_oe updates propagate.
-    emu.bus.write32(
-        0x4002_0000 | (3 << 12),
-        (1 << 15) | (1 << 16) | (1 << 17),
-        0,
-    );
+    emu.bus
+        .write32(0x4002_0000 | (3 << 12), 1 << crate::bus::RESET_PIO0, 0);
 
     // Force PIO0 to drive bit 0 (unmasked) high. We poke pad_out / pad_oe
     // directly — we're only interested in what `update_gpio` composes.
@@ -9473,11 +9479,11 @@ fn gpio_external_mask_zero_is_noop() {
     use crate::{Config, Emulator};
 
     let mut emu = Emulator::new(Config::default());
-    emu.bus.write32(
-        0x4002_0000 | (3 << 12),
-        (1 << 15) | (1 << 16) | (1 << 17),
-        0,
-    );
+    for pin in 0..8 {
+        crate::pio_tests::select_gpio(&mut emu, pin, 6);
+    }
+    emu.bus
+        .write32(0x4002_0000 | (3 << 12), 1 << crate::bus::RESET_PIO0, 0);
 
     emu.bus.pio[0].pad_oe = 0x0000_00FF;
     emu.bus.pio[0].pad_out = 0x0000_005A;
@@ -9605,11 +9611,8 @@ fn gpio_external_in_low_and_high_independent() {
 
     // Bring PIO0 out of reset so its pad updates propagate (low-half
     // path needs `update_gpio` to run via `emu.run(1)`).
-    emu.bus.write32(
-        0x4002_0000 | (3 << 12),
-        (1 << 15) | (1 << 16) | (1 << 17),
-        0,
-    );
+    emu.bus
+        .write32(0x4002_0000 | (3 << 12), 1 << crate::bus::RESET_PIO0, 0);
 
     // Drive the low half: GPIO 5 stim-high, mask = 1 << 5.
     emu.bus.gpio_external_mask = 1 << 5;
@@ -10279,6 +10282,9 @@ fn sio_gpio_out_byte_write_replicates_across_lanes() {
     use crate::{Config, Emulator};
 
     let mut emu = Emulator::new(Config::default());
+    for pin in 0..30 {
+        crate::pio_tests::select_gpio(&mut emu, pin, 5);
+    }
 
     // Enable OE for all 30 valid pins so `update_gpio` can surface the
     // replicated output on `gpio_in`.
@@ -10401,58 +10407,18 @@ fn mtime_stays_zero_at_post_reset_matches_silicon() {
 // SYSINFO read-only register readback
 // ============================================================================
 //
-// RP2350 datasheet §12.11 SYSINFO. Four documented read-only registers.
-// Field layout and constants from pico-sdk master
-// (src/rp2350/hardware_regs/include/hardware/regs/sysinfo.h +
-//  src/rp2350/pico_platform/platform.c):
-//
-//   0x00 CHIP_ID      — REVISION[31:28] | PART[27:12]
-//                       | MANUFACTURER[11:1] | STOP_BIT[0]
-//   0x04 PACKAGE_SEL  — 0 = RP2350A QFN60, 1 = RP2350B QFN80
-//   0x08 PLATFORM     — bit 0 = FPGA, bit 1 = ASIC
-//   0x14 GITREF_RP2350 — 32-bit git-sha prefix baked into silicon
-//
-// SYSINFO sits at APB base 0x4000_0000. It is not reset-gated at the bus
-// fabric (see `reset_bit_for_base`) so a fresh `Bus` exposes the values
-// immediately. The matching silicon scenario (`sysinfo_readonly_fields`
-// in `silicon_scenarios.rs`) captures the same words against real silicon
-// and diffs — CHIP_ID's REV nibble is masked on that path until Stage 5
-// pre-flight records the chip-revision-specific value per the Coverage
-// Gap Fill V11 HLD §3.1 / §8.
-
 #[test]
-fn sysinfo_reads_hardcoded_readonly_fields() {
+fn sysinfo_matches_rp2350b_a2() {
     let (_, mut bus) = core_and_bus();
-    // CHIP_ID: live RP2354 silicon value (V12 Stage 3, probe
-    // E46410955F614129). PART=0x0004 (RP2354) occupies bits [14:12]
-    // → 0x4 << 12 = 0x4000; MAN=0x927 (Raspberry Pi); REV=0 (masked).
-    assert_eq!(
-        bus.read32(0x4000_0000, 0),
-        0x0000_4927,
-        "SYSINFO.CHIP_ID: expected PART<<12 | MAN = 0x4000 | 0x927 \
-         (REV nibble masked by silicon scenario)"
-    );
-    // PACKAGE_SEL: 0 = RP2350A QFN60 (Pico 2 baseline).
-    assert_eq!(
-        bus.read32(0x4000_0004, 0),
-        0x0000_0000,
-        "SYSINFO.PACKAGE_SEL: RP2350A"
-    );
-    // PLATFORM: live RP2354 silicon reads 0 (V12 Stage 3, probe
-    // E46410955F614129).
-    assert_eq!(
-        bus.read32(0x4000_0008, 0),
-        0x0000_0000,
-        "SYSINFO.PLATFORM: silicon-measured value"
-    );
-    // GITREF_RP2350: chip-revision-specific 32-bit constant. Emulator
-    // exposes 0 as a placeholder; Stage 5 silicon pre-flight records the
-    // true value and re-adds the silicon-scenario observe entry.
-    assert_eq!(
-        bus.read32(0x4000_0014, 0),
-        0x0000_0000,
-        "SYSINFO.GITREF_RP2350: placeholder (silicon pre-flight pending)"
-    );
+    for (addr, value) in [
+        (0x4000_0000, 0x2000_4927),
+        (0x4000_0004, 0),
+        (0x4000_0008, 0),
+        (0x4000_0014, 0x5a09_d5a2),
+    ] {
+        bus.write32(addr, !value, 0);
+        assert_eq!(bus.read32(addr, 0), value);
+    }
 }
 
 // ============================================================================
@@ -14185,9 +14151,13 @@ mod stage2_bus_coverage {
             emu.bus.write32(pad(n), 0x56, 0); // IE, PDE
             assert_eq!(pin(&mut emu, n), 1, "a wire is stronger");
             emu.gpio_wire(0, 0);
+            assert_eq!(pin(&mut emu, n), 1, "A2 leakage holds GPIO {n} high");
+            emu.bus.write32(pad(n), 0x16, 0);
+            assert_eq!(pin(&mut emu, n), 0);
+            emu.bus.write32(pad(n), 0x56, 0);
             assert_eq!(pin(&mut emu, n), 0, "pull-down of GPIO {n}");
         }
-        // An output is stronger than all
+        crate::pio_tests::select_gpio(&mut emu, 5, 5);
         emu.bus.write32(pad(5), 0x5A, 0);
         emu.gpio_wire(1 << 5, 1 << 5);
         emu.bus.write32(0xD000_0038, 1 << 5, 0); // GPIO_OE_SET
@@ -15813,8 +15783,8 @@ mod stage2_pwm_coverage {
     fn intf1_and_inte1_slice_8_wrap1_force_path() {
         let mut p = new_pwm();
         let mut irqs = 0u64;
-        p.write32(INTE1, 1, 0, &mut irqs); // bit 0 of INTE1 = slice 8
-        p.write32(INTF1, 1, 0, &mut irqs);
+        p.write32(INTE1, 1 << 8, 0, &mut irqs);
+        p.write32(INTF1, 1 << 8, 0, &mut irqs);
         p.tick(1, &tree(), &mut irqs);
         assert_ne!(irqs & (1u64 << IRQ_PWM_IRQ_WRAP_1), 0);
     }
@@ -20689,9 +20659,13 @@ mod stage7_lib_coverage {
     #[test]
     fn gpio_read_write_and_read_all() {
         let mut emu = Emulator::new(Config::default());
-        emu.gpio_write(0, true); // stub — no-op
-        let _ = emu.gpio_read(0);
-        let _ = emu.gpio_read_all();
+        for pin in [0, 31, 32, 47] {
+            emu.gpio_write(pin, true);
+            assert!(emu.gpio_read(pin));
+        }
+        assert_eq!(emu.gpio_read_all(), 0x8001_8000_0001);
+        emu.gpio_write(47, false);
+        assert!(!emu.gpio_read(47));
     }
 
     #[test]
@@ -28113,81 +28087,47 @@ mod stage3_timer_misc_residue {
     }
 
     // =====================================================================
-    // IO_BANK0 — INTR W1C-ish via alias, dormant_wake INTS, PROC1 INTS
+    // IO_BANK0 edge acknowledgement and per-destination masks
     // =====================================================================
 
     fn new_io_bank0() -> io_bank0::IoBank0Regs {
         io_bank0::IoBank0Regs::new()
     }
 
-    /// INTR write via BITCLR alias clears named bits in storage. Confirms
-    /// the section=0 arm in `write32`.
     #[test]
     fn io_bank0_intr_write_alias_bitclr() {
         let mut b = new_io_bank0();
-        // Plain-write INTR group 0 to 0xFF.
-        b.write32(0x230, 0xFF, 0);
-        // BITCLR alias — clear the low 4 bits.
-        b.write32(0x230, 0x0F, 3);
-        assert_eq!(b.read32(0x230), 0xF0);
+        b.write32(0x04, 3 << 28, 0);
+        b.write32(0x0c, 3 << 28, 0);
+        assert_eq!(b.read32(0x230) & 0xff, 0xaa);
+        b.write32(0x230, 0x0f, 2);
+        assert_eq!(b.read32(0x230) & 0xff, 0xaa);
+        b.write32(0x230, 0x0f, 3);
+        assert_eq!(b.read32(0x230) & 0xff, 0xa2);
     }
 
-    /// PROC1 INTS read derives `(intr | proc1_intf) & proc1_inte`.
-    /// Section layout (each section is 6*4 = 0x18 bytes):
-    ///   INTR        = 0x230
-    ///   PROC0_INTE  = 0x248
-    ///   PROC0_INTF  = 0x260
-    ///   PROC0_INTS  = 0x278
-    ///   PROC1_INTE  = 0x290
-    ///   PROC1_INTF  = 0x2A8
-    ///   PROC1_INTS  = 0x2C0
     #[test]
-    fn io_bank0_proc1_ints_derived() {
+    fn io_bank0_core_and_dormant_masks_are_independent() {
         let mut b = new_io_bank0();
-        b.write32(0x230, 0xF, 0); // INTR group 0
-        let proc1_inte = 0x290u32;
-        let proc1_ints = 0x2C0u32;
-        b.write32(proc1_inte, 0xC, 0);
-        // INTS = (INTR | INTF) & INTE = (0xF | 0) & 0xC = 0xC.
-        assert_eq!(b.read32(proc1_ints), 0xC);
-        // Writing PROC1_INTS is read-only (section 6 in write match).
-        b.write32(proc1_ints, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(proc1_ints), 0xC);
+        b.write32(0x290, 1, 0);
+        b.write32(0x2a8, 4, 0);
+        b.write32(0x2f0, 0x80, 0);
+        b.write32(0x308, u32::MAX, 0);
+        b.write32(0x2c0, u32::MAX, 0);
+        assert_eq!(b.read32(0x278), 0);
+        assert_eq!(b.read32(0x2c0), 5);
+        assert_eq!(b.read32(0x308), 0x80);
+        assert_eq!(b.read32(0x210), 1);
+        assert_eq!(b.read32(0x220), 2);
+        assert!(!b.irq_pending(0));
+        assert!(b.irq_pending(1));
     }
 
-    /// Dormant-wake INTS read derives `(intr | dwake_intf) & dwake_inte`.
-    /// DWAKE_INTE start: PROC1_INTS + 6*4 = 0x278 + 0x18 + 0x18 + 0x18 = ...
-    /// Use the public offset arithmetic: groups 7/8/9 = DWAKE INTE/INTF/INTS.
     #[test]
-    fn io_bank0_dormant_wake_ints_derived_and_readonly() {
+    fn io_bank0_has_no_registers_between_gpio_and_summary() {
         let mut b = new_io_bank0();
-        // Compute offsets from the section table layout.
-        // INTR = 0x230; PROC0_INTE = 0x248; PROC0_INTF = 0x260;
-        // PROC0_INTS = 0x278; PROC1_INTE = 0x290; PROC1_INTF = 0x2A8;
-        // PROC1_INTS = 0x2C0; DWAKE_INTE = 0x2D8; DWAKE_INTF = 0x2F0;
-        // DWAKE_INTS = 0x308.
-        let dwake_inte = 0x2D8u32;
-        let dwake_intf = 0x2F0u32;
-        let dwake_ints = 0x308u32;
-        b.write32(0x230, 0xF0, 0); // INTR group 0 = 0xF0
-        b.write32(dwake_inte, 0xC0, 0);
-        b.write32(dwake_intf, 0x00, 0);
-        // INTS = (0xF0 | 0) & 0xC0 = 0xC0.
-        assert_eq!(b.read32(dwake_ints), 0xC0);
-        // Write to DWAKE_INTS is read-only (section 9 in write).
-        b.write32(dwake_ints, 0xFFFF_FFFF, 0);
-        assert_eq!(b.read32(dwake_ints), 0xC0);
-    }
-
-    /// Offset between GPIO_BANK_END and INT_BLOCK_START — neither
-    /// `decode_gpio_offset` nor `decode_int_offset` matches; read returns
-    /// 0 and write is a no-op.
-    #[test]
-    fn io_bank0_offset_between_gpio_and_int_block_is_inert() {
-        let mut b = new_io_bank0();
-        // 0x180 (GPIO_BANK_END) .. 0x230 (INT_BLOCK_START).
-        b.write32(0x200, 0xDEAD_BEEF, 0);
-        assert_eq!(b.read32(0x200), 0);
+        b.write32(0x180, u32::MAX, 0);
+        assert_eq!(b.read32(0x180), 0);
     }
 
     /// Offset past the entire interrupt-block region — both decoders
@@ -32173,12 +32113,10 @@ mod stage6_periph_long_tail {
         fn inte1_intf1_high_byte_paths() {
             let mut p = new_pwm();
             let mut irqs = 0u64;
-            p.write32(INTE1, 0xF, 0, &mut irqs); // bits 0..3 of INTE1 = slices 8..11
-            // INTE1 read returns the 4-bit value (high nibble in inte
-            // shifted down). Round-trip.
-            assert_eq!(p.read32(INTE1) & 0xF, 0xF);
-            p.write32(INTF1, 0x3, 0, &mut irqs);
-            assert_eq!(p.read32(INTF1) & 0xF, 0x3);
+            p.write32(INTE1, 0xffff, 0, &mut irqs);
+            assert_eq!(p.read32(INTE1), 0xfff);
+            p.write32(INTF1, 0x803, 0, &mut irqs);
+            assert_eq!(p.read32(INTF1), 0x803);
         }
 
         // INTS0 + INTS1 read-only — writes ignored.

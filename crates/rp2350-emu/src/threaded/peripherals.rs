@@ -454,7 +454,7 @@ pub struct ApbState {
     pub adc: AdcRegs,
     /// PWM — 12-slice block at 0x4005_0000.
     pub pwm: PwmRegs,
-    /// IO_BANK0 plain-storage GPIO control.
+    /// GPIO mux and per-core interrupt routing.
     pub io_bank0: IoBank0Regs,
     /// PADS_BANK0 plain-storage pad drive/pull control.
     pub pads_bank0: PadsBank0Regs,

@@ -16,9 +16,8 @@
 //!   enable target channel (if not self).
 //! * `CH_ABORT`: writing 1-bits clears `BUSY` immediately on those
 //!   channels.
-//! * `INTE0`/`INTE1`/`INTS0`/`INTS1`/`INTR`: per-channel enable masks.
-//!   `INTR` latches on transfer completion; `INTS0`/`INTS1` are W1C on
-//!   `INTR` bits. `DMA_IRQ_0` / `DMA_IRQ_1` on NVIC lines 10 / 11.
+//! * Four interrupt outputs with independent channel masks and force registers.
+//!   Writing INTS clears the corresponding raw completion flags.
 //! * One transfer per clock. Each round gives all high-priority channels
 //!   a turn, then one low-priority channel.
 //! * Per-channel byte swap and address steps of -1, 0, 1 or 2 transfers.
@@ -34,11 +33,12 @@
 //! ### Ordering contract
 //!
 //! Per V5 §5.6: peripherals tick first (produce DREQ), then `tick_dma`
-//! looks at the DREQs (`Bus::dreq`) of the channels at work. DMA writes
-//! take effect the cycle they issue — real AHB is N+1 due to address /
-//! data phases, but no corpus scenario distinguishes.
+//! looks at the DREQs (`Bus::dreq`) of the channels at work. Live QMI
+//! timing separates the data beat from channel completion. The controller
+//! models one outstanding beat, without separate read and write pipelines.
 
 use crate::bus::Bus;
+use crate::peripherals::IrqMask;
 use crate::dreq::{DREQ_FORCE, DREQ_PIO2_RX3, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
 use crate::peripherals::pwm::PWM_SLICE_COUNT;
@@ -54,7 +54,7 @@ pub const DMA_BASE: u32 = 0x5000_0000;
 
 /// Size of the DMA register aperture as decoded by `Bus::read32`/`write32`
 /// (16 KB — one 4 KB page at 0x5000_0000 plus three APB alias mirrors at
-/// `+0x1000`/`+0x2000`/`+0x3000`). Used by [`Dma::issue_transfer`] to
+/// `+0x1000`/`+0x2000`/`+0x3000`). Used by [`Dma::dma_routed_read`] and [`Dma::dma_routed_write`] to
 /// detect DMA-to-DMA transfers and route them through `self` instead of
 /// the bus, which would otherwise land on the empty stand-in left by
 /// [`crate::bus::Bus::tick_dma`]'s `mem::take`.
@@ -97,6 +97,7 @@ const CH_DBG_CTDREQ_OFFSET: u32 = 0x800;
 // reset, DREQ_TIMER0 never asserted, BUSY never cleared (Residual
 // C.2.1, 2026-04-17).
 const REG_INTR: u32 = 0x400;
+const IRQ_STRIDE: u32 = 0x10;
 const REG_INTE0: u32 = 0x404;
 const REG_INTF0: u32 = 0x408;
 const REG_INTS0: u32 = 0x40C;
@@ -284,7 +285,7 @@ impl DmaChannel {
 
 /// Test-only observable: snapshot of the most recent transfer issued
 /// on a channel. Updated atomically with the bus write inside
-/// [`Dma::issue_transfer`]. Behind `#[cfg(feature = "testing")]` so
+/// [`Dma::write_beat`]. Behind `#[cfg(feature = "testing")]` so
 /// release builds don't ship the field.
 ///
 /// The reader contract: pair `push_count` (a monotonically-increasing
@@ -311,23 +312,31 @@ pub struct ChannelTransferEvent {
     pub last_src_addr: u32,
 }
 
+// A2, measured from the trigger. The first beat includes pipeline fill.
+// The last write reaches SRAM one clock before BUSY clears.
+const FIRST_BEAT_CYCLES: u32 = 4;
+const COMPLETION_CYCLES: u32 = 1;
+
+enum BeatStage {
+    Read,
+    Write(u32),
+    Complete,
+}
+
+struct PendingBeat {
+    channel: usize,
+    remaining: u32,
+    stage: BeatStage,
+}
+
 /// DMA controller state — 16 channels + global registers.
 pub struct Dma {
     channels: [DmaChannel; NUM_CHANNELS],
-    /// Raw interrupt status. Bit N latches when channel N's
-    /// `trans_count` hits 0 (or via `INTF` force). Low 16 bits used.
+    starting: u16,
+    pending: Option<PendingBeat>,
+    /// Raw channel completions. Each output can force additional IRQs.
     intr: u32,
-    inte0: u32,
-    inte1: u32,
-    intf0: u32,
-    intf1: u32,
-    /// INTE2/INTF2/INTE3/INTF3: added by Residual C.2.1.  Reads of
-    /// INTS2/INTS3 return `(intr | intfN) & inteN` so firmware's
-    /// read-modify-write sequences round-trip correctly.
-    inte2: u32,
-    inte3: u32,
-    intf2: u32,
-    intf3: u32,
+    irq: [IrqMask; 4],
     timer: [u32; 4],
     /// Fractional accumulators for the four DMA-internal pacing timers
     /// (TREQ 59..62). Each timer's register is `X[31:16]:Y[15:0]`;
@@ -346,7 +355,7 @@ pub struct Dma {
     sniff_ctrl: u32,
     sniff_data: u32,
     /// Test-only per-channel observable. Updated inside
-    /// [`Self::issue_transfer`] atomically with the bus write that
+    /// [`Self::write_beat`] atomically with the bus write that
     /// completes a transfer. See [`ChannelTransferEvent`] for the
     /// reader contract; this exists solely so harness oracles can
     /// observe push edges + the source address that produced each
@@ -368,15 +377,10 @@ impl Dma {
     pub fn new() -> Self {
         Self {
             channels: [DmaChannel::default(); NUM_CHANNELS],
+            starting: 0,
+            pending: None,
             intr: 0,
-            inte0: 0,
-            inte1: 0,
-            intf0: 0,
-            intf1: 0,
-            inte2: 0,
-            inte3: 0,
-            intf2: 0,
-            intf3: 0,
+            irq: [IrqMask::default(); 4],
             timer: [0; 4],
             timer_accum: [0; 4],
             timer_dreq_asserted: [false; 4],
@@ -403,7 +407,9 @@ impl Dma {
     /// IRQ is latched.
     #[inline]
     pub fn is_idle(&self) -> bool {
-        !self.channels.iter().any(|c| c.busy) && self.intr == 0
+        !self.channels.iter().any(|c| c.busy)
+            && self.intr == 0
+            && self.irq.iter().all(|mask| mask.force == 0)
     }
 
     /// True iff `tick()` could observably change state on this cycle.
@@ -443,7 +449,7 @@ impl Dma {
     /// before the channel has issued any transfers.
     ///
     /// The returned `(push_count, last_src_addr)` pair is updated
-    /// atomically with the bus write inside [`Self::issue_transfer`];
+    /// atomically with the bus write inside [`Self::write_beat`];
     /// callers that observe a `push_count` edge see the source
     /// address that fed exactly that transfer (as opposed to whatever
     /// `CH_n.READ_ADDR` MMIO holds by the time of observation, which
@@ -480,21 +486,18 @@ impl Dma {
         }
         match offset {
             REG_INTR => self.intr,
-            REG_INTE0 => self.inte0,
-            REG_INTE1 => self.inte1,
-            REG_INTF0 => self.intf0,
-            REG_INTF1 => self.intf1,
-            REG_INTS0 => (self.intr | self.intf0) & self.inte0,
-            REG_INTS1 => (self.intr | self.intf1) & self.inte1,
-            // IRQ2/IRQ3 (Residual C.2.1).  Read-side produces the
-            // same pattern as IRQ0/IRQ1 so firmware read-modify-write
-            // sequences round-trip.
-            REG_INTE2 => self.inte2,
-            REG_INTE3 => self.inte3,
-            REG_INTF2 => self.intf2,
-            REG_INTF3 => self.intf3,
-            REG_INTS2 => (self.intr | self.intf2) & self.inte2,
-            REG_INTS3 => (self.intr | self.intf3) & self.inte3,
+            REG_INTE0 => self.irq[0].enable,
+            REG_INTF0 => self.irq[0].force,
+            REG_INTS0 => self.irq[0].status(self.intr),
+            REG_INTE1 => self.irq[1].enable,
+            REG_INTF1 => self.irq[1].force,
+            REG_INTS1 => self.irq[1].status(self.intr),
+            REG_INTE2 => self.irq[2].enable,
+            REG_INTF2 => self.irq[2].force,
+            REG_INTS2 => self.irq[2].status(self.intr),
+            REG_INTE3 => self.irq[3].enable,
+            REG_INTF3 => self.irq[3].force,
+            REG_INTS3 => self.irq[3].status(self.intr),
             REG_TIMER0 => self.timer[0],
             REG_TIMER1 => self.timer[1],
             REG_TIMER2 => self.timer[2],
@@ -554,33 +557,16 @@ impl Dma {
                 let stored = apply_alias(self.intr, value, alias);
                 self.intr &= !stored;
             }
-            REG_INTE0 => self.inte0 = apply_alias(self.inte0, value, alias) & CHANNEL_MASK,
-            REG_INTE1 => self.inte1 = apply_alias(self.inte1, value, alias) & CHANNEL_MASK,
-            REG_INTF0 => self.intf0 = apply_alias(self.intf0, value, alias) & CHANNEL_MASK,
-            REG_INTF1 => self.intf1 = apply_alias(self.intf1, value, alias) & CHANNEL_MASK,
-            REG_INTS0 => {
-                // INTS is W1C on INTR bits (datasheet §12.6.6).
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTE0 | REG_INTE1 | REG_INTE2 | REG_INTE3 => {
+                let irq = ((offset - REG_INTE0) / IRQ_STRIDE) as usize;
+                self.irq[irq].write_enable(value, alias, CHANNEL_MASK);
             }
-            REG_INTS1 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTF0 | REG_INTF1 | REG_INTF2 | REG_INTF3 => {
+                let irq = ((offset - REG_INTF0) / IRQ_STRIDE) as usize;
+                self.irq[irq].write_force(value, alias, CHANNEL_MASK);
             }
-            // IRQ2/IRQ3 storage-only writes (Residual C.2.1).  Same RMW
-            // semantics as IRQ0/IRQ1 so firmware round-trips but no
-            // NVIC fan-out (tracked in tech_debt.md).
-            REG_INTE2 => self.inte2 = apply_alias(self.inte2, value, alias) & CHANNEL_MASK,
-            REG_INTE3 => self.inte3 = apply_alias(self.inte3, value, alias) & CHANNEL_MASK,
-            REG_INTF2 => self.intf2 = apply_alias(self.intf2, value, alias) & CHANNEL_MASK,
-            REG_INTF3 => self.intf3 = apply_alias(self.intf3, value, alias) & CHANNEL_MASK,
-            REG_INTS2 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
-            }
-            REG_INTS3 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTS0 | REG_INTS1 | REG_INTS2 | REG_INTS3 => {
+                self.intr &= !apply_alias(0, value, alias);
             }
             REG_TIMER0 => self.timer[0] = apply_alias(self.timer[0], value, alias),
             REG_TIMER1 => self.timer[1] = apply_alias(self.timer[1], value, alias),
@@ -600,6 +586,14 @@ impl Dma {
             REG_SNIFF_DATA => self.sniff_data = apply_alias(self.sniff_data, value, alias),
             REG_CHAN_ABORT => {
                 let mask = apply_alias(0, value, alias) & CHANNEL_MASK;
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|beat| mask & (1 << beat.channel) != 0)
+                {
+                    self.pending = None;
+                }
+                self.starting &= !(mask as u16);
                 for i in 0..NUM_CHANNELS {
                     if (mask >> i) & 1 != 0 {
                         self.channels[i].busy = false;
@@ -674,6 +668,9 @@ impl Dma {
         }
         ch.trans_count = ch.trans_count_reload;
         ch.busy = ch.trans_count & TRANS_COUNT_MASK != 0;
+        if ch.busy {
+            self.starting |= 1 << ch_idx;
+        }
     }
 
     /// The PWM slices have wrapped so many times: a request each for every
@@ -755,6 +752,19 @@ impl Dma {
             }
         }
 
+        if let Some(beat) = &mut self.pending {
+            beat.remaining -= 1;
+            if beat.remaining == 0 {
+                let beat = self.pending.take().unwrap();
+                match beat.stage {
+                    BeatStage::Read => self.issue_transfer(beat.channel, bus),
+                    BeatStage::Write(value) => self.write_beat(beat.channel, value, bus),
+                    BeatStage::Complete => self.complete_beat(beat.channel),
+                }
+            }
+            return true;
+        }
+
         let mut pending = high & !self.high_served;
         if pending == 0 {
             self.high_served = 0;
@@ -775,12 +785,14 @@ impl Dma {
         } else {
             return false;
         } as usize;
-        self.credits[index] -= 1;
-        let treq = self.channels[index].treq_sel();
-        self.issue_transfer(index, bus);
-        if treq <= DREQ_PIO2_RX3 && treq == self.channels[index].treq_sel() {
-            // A new word may replace the one just consumed before the next clock.
-            self.pio_available[index] = Self::pio_requests(treq, bus);
+        if self.starting & (1 << index) != 0 && bus.xip_cache.qmi.is_some() {
+            self.pending = Some(PendingBeat {
+                channel: index,
+                remaining: FIRST_BEAT_CYCLES,
+                stage: BeatStage::Read,
+            });
+        } else {
+            self.issue_transfer(index, bus);
         }
         true
     }
@@ -790,6 +802,9 @@ impl Dma {
         let mut left = clocks;
         while left > 0 {
             bus.advance_xip_stream(1);
+            if let Some(qmi) = &mut bus.xip_cache.qmi {
+                qmi.cycle = bus.master_cycle + u64::from(clocks - left);
+            }
             left -= 1;
             if !self.tick(bus) {
                 let idle = self
@@ -863,46 +878,47 @@ impl Dma {
     }
 
     fn issue_transfer(&mut self, ch_idx: usize, bus: &mut Bus) {
-        let ch = &self.channels[ch_idx];
-        let read_addr = ch.read_addr;
-        let write_addr = ch.write_addr;
+        // A level DREQ stays asserted until the read consumes the FIFO entry.
+        self.credits[ch_idx] = self.credits[ch_idx].saturating_sub(1);
+        let ch = self.channels[ch_idx];
+        let first = self.starting & (1 << ch_idx) != 0;
+        self.starting &= !(1 << ch_idx);
         let size = ch.transfer_size();
-        let read_step = ch.address_step(size, CTRL_INCR_READ, CTRL_INCR_READ_REV);
-        let write_step = ch.address_step(size, CTRL_INCR_WRITE, CTRL_INCR_WRITE_REV);
-        let (read_ring, write_ring) = if ch.ring_on_write() {
-            (0, ch.ring_size())
-        } else {
-            (ch.ring_size(), 0)
-        };
-
-        // Issue one transfer. DMA-to-DMA transfers (read_addr or
-        // write_addr falling inside the DMA register aperture) must
-        // bypass `bus.read*` / `bus.write*` and route through `self`
-        // directly: `Bus::tick_dma` `mem::take`s `self.dma` for the
-        // duration of the tick, so the bus's `DMA_BASE` dispatch arm
-        // would land on the empty stand-in and the access would be
-        // silently dropped (read returns 0, write goes to /dev/null).
-        // Real silicon's AHB carries DMA self-accesses to the DMA
-        // peripheral the same as any other master would; this branch
-        // emulates that.
-        let mut value = self.dma_routed_read(read_addr, size, bus);
+        let before = bus.extra_wait_states;
+        let mut value = self.dma_routed_read(ch.read_addr, size, bus);
+        let treq = ch.treq_sel();
+        if treq <= DREQ_PIO2_RX3 && treq & 4 != 0 {
+            self.pio_available[ch_idx] = Self::pio_requests(treq, bus);
+        }
         if ch.ctrl & CTRL_BSWAP != 0 {
             value = swap_bytes(value, size);
         }
+        if bus.xip_cache.qmi.is_some() && bus.extra_wait_states > before {
+            self.pending = Some(PendingBeat {
+                channel: ch_idx,
+                remaining: bus.extra_wait_states - before + u32::from(first),
+                stage: BeatStage::Write(value),
+            });
+            bus.extra_wait_states = before;
+        } else {
+            self.write_beat(ch_idx, value, bus);
+        }
+    }
+
+    fn write_beat(&mut self, ch_idx: usize, value: u32, bus: &mut Bus) {
+        let ch = self.channels[ch_idx];
+        let size = ch.transfer_size();
+        let before = bus.extra_wait_states;
         if ch.ctrl & CTRL_SNIFF_EN != 0 {
             self.sniff(ch_idx, value, size);
         }
-        self.dma_routed_write(write_addr, value, size, bus);
-
-        // Test-only push-event observable. Recorded inside
-        // `issue_transfer` synchronously with the bus write that
-        // completes the transfer, BEFORE the increment-read step
-        // bumps `read_addr`. Harness oracles read the pair
-        // `(push_count, last_src_addr)` to detect a push edge and
-        // recover the source address atomically — a guarantee that
-        // polling `CH_n.READ_ADDR` MMIO from outside the DMA cannot
-        // make, because CH0 in a chained pump may already have
-        // advanced READ_ADDR by the time the harness samples.
+        self.dma_routed_write(ch.write_addr, value, size, bus);
+        let treq = ch.treq_sel();
+        if treq <= DREQ_PIO2_RX3 && treq & 4 == 0 && treq == self.channels[ch_idx].treq_sel() {
+            self.pio_available[ch_idx] = Self::pio_requests(treq, bus);
+        }
+        let read_addr = ch.read_addr;
+        // The harness needs the source of this push before the address advances.
         #[cfg(feature = "testing")]
         {
             let prev = self.last_transfer_event[ch_idx].push_count;
@@ -912,7 +928,14 @@ impl Dma {
             };
         }
 
-        // Update addresses.
+        let read_step = ch.address_step(size, CTRL_INCR_READ, CTRL_INCR_READ_REV);
+        let write_step = ch.address_step(size, CTRL_INCR_WRITE, CTRL_INCR_WRITE_REV);
+        let write_addr = ch.write_addr;
+        let (read_ring, write_ring) = if ch.ring_on_write() {
+            (0, ch.ring_size())
+        } else {
+            (ch.ring_size(), 0)
+        };
         let ch = &mut self.channels[ch_idx];
         if read_step != 0 {
             ch.read_addr = DmaChannel::apply_ring(read_addr, read_ring, read_step);
@@ -921,6 +944,24 @@ impl Dma {
             ch.write_addr = DmaChannel::apply_ring(write_addr, write_ring, write_step);
         }
 
+        if bus.xip_cache.qmi.is_some() {
+            let last = ch.trans_count & TRANS_COUNT_MASK == 1;
+            let wait = bus.extra_wait_states - before + if last { COMPLETION_CYCLES } else { 0 };
+            bus.extra_wait_states = before;
+            if wait != 0 && ch.busy {
+                self.pending = Some(PendingBeat {
+                    channel: ch_idx,
+                    remaining: wait,
+                    stage: BeatStage::Complete,
+                });
+                return;
+            }
+        }
+        self.complete_beat(ch_idx);
+    }
+
+    fn complete_beat(&mut self, ch_idx: usize) {
+        let ch = &mut self.channels[ch_idx];
         let mode = ch.trans_count & !TRANS_COUNT_MASK;
         if mode == TRANS_ENDLESS || !ch.busy {
             return;
@@ -1013,18 +1054,11 @@ impl Dma {
     /// after [`Self::tick`] so both cores' NVICs latch any just-completed
     /// transfer. Phase 3 Stage 1 migrated the storage off `Bus`.
     pub fn route_irqs(&self, atomics: &crate::threaded::CoreAtomics) {
-        if (self.intr | self.intf0) & self.inte0 != 0 {
-            // DMA IRQs are shared — both cores see them.
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_0);
-        }
-        if (self.intr | self.intf1) & self.inte1 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_1);
-        }
-        if (self.intr | self.intf2) & self.inte2 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_2);
-        }
-        if (self.intr | self.intf3) & self.inte3 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_3);
+        let lines = [IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3];
+        for (mask, line) in self.irq.iter().zip(lines) {
+            if mask.status(self.intr) != 0 {
+                atomics.assert_irq_shared(line);
+            }
         }
     }
 }
@@ -1238,6 +1272,89 @@ mod tests {
         use crate::bus::RESET_DMA;
         // CLR alias at RESETS: offset 0x3000.
         bus.write32(0x4002_0000 + 0x3000, 1u32 << RESET_DMA, 0);
+    }
+
+    fn timed_dma() -> Bus {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        bus.attach_psram(4096);
+        bus.write32(0x400d_0020, 0x201e_2201, 0);
+        bus.write32(0x400d_0024, 0x612aa, 0);
+        bus.set_xip_timing(crate::XipTimingConfig {
+            auto_qmi_timing: true,
+            ..Default::default()
+        });
+        bus
+    }
+
+    fn start_word(bus: &mut Bus, src: u32, dst: u32, request: u8, chain: u32) {
+        bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, dst, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
+        bus.write32(
+            DMA_BASE + CH_CTRL_TRIG,
+            make_ctrl(true, 2, true, true, request, chain, 0, false),
+            0,
+        );
+    }
+
+    #[test]
+    fn timed_dma_keeps_the_channel_busy_until_the_last_beat() {
+        const DST: u32 = 0x2000_1000;
+        for (source, before_write) in [(0x2000_0100, 4), (0x1500_0100, 29)] {
+            let mut bus = timed_dma();
+            bus.psram_mut()[0x100] = 42;
+            bus.write32(0x2000_0100, 42, 0);
+            bus.write32(DMA_BASE + 0x40 + CH_AL1_CTRL, CTRL_EN, 0);
+            bus.write32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 1, 0);
+            start_word(&mut bus, source, DST, DREQ_FORCE, 1);
+            bus.tick_dma_n(before_write);
+            assert_eq!(bus.read32(DST, 0), 0);
+            bus.tick_dma();
+            assert_eq!(bus.read32(DST, 0), 42);
+            assert!(bus.dma.channel(0).busy);
+            assert!(!bus.dma.channel(1).busy);
+            assert_eq!(bus.dma.channel(0).trans_count, 1);
+            assert_eq!(bus.dma.intr(), 0);
+            bus.tick_dma();
+            assert!(!bus.dma.channel(0).busy);
+            assert!(bus.dma.channel(1).busy);
+            assert_eq!(bus.dma.channel(0).trans_count, 0);
+            assert_eq!(bus.dma.intr(), 1);
+            assert_eq!(bus.take_dma_wait_cycles(), 0);
+        }
+    }
+
+    #[test]
+    fn reset_cancels_a_pending_qmi_read() {
+        let mut bus = timed_dma();
+        bus.psram_mut()[0] = 42;
+        start_word(&mut bus, 0x1500_0000, 0x2000_1000, DREQ_FORCE, 0);
+        bus.tick_dma_n(10);
+        bus.write32(0x4002_2000, 1 << crate::bus::RESET_DMA, 0);
+        release_dma(&mut bus);
+        bus.tick_dma_n(50);
+        assert_eq!(bus.read32(0x2000_1000, 0), 0);
+        assert_eq!(bus.dma.intr(), 0);
+        assert!(bus.dma.is_idle());
+    }
+
+    #[test]
+    fn one_stream_word_cannot_satisfy_two_dma_requests() {
+        let mut bus = timed_dma();
+        let dst = 0x2000_1000;
+        bus.psram_mut()[0] = 42;
+        for available in [true, false] {
+            bus.write32(dst, 0, 0);
+            start_word(&mut bus, 0x5050_0000, dst, crate::dreq::DREQ_XIP_STREAM, 0);
+            if available {
+                bus.write32(0x400c_8014, 0x1100_0000, 0);
+                bus.write32(0x400c_8018, 1, 0);
+            }
+            bus.tick_dma_n(100);
+            assert_eq!(bus.read32(dst, 0), if available { 42 } else { 0 });
+            assert_eq!(bus.dma.channel(0).busy, !available);
+        }
     }
 
     #[test]

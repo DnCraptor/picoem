@@ -77,7 +77,9 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
             emu.program_flash(0, &held);
         }
     }
-    if keys.psram != 0 {
+    if let Some(gpio) = keys.psram_cs {
+        emu.attach_psram_on_cs(keys.psram * MB, gpio)?;
+    } else if keys.psram != 0 {
         emu.attach_psram(keys.psram * MB);
     }
     let parts = image::parts(&keys.image, &read(&keys.image)?)?;
@@ -121,11 +123,12 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     emu.uart_listen(0);
     emu.reset();
     if keys.timing {
+        // BUSY and IRQ can change between consecutive CPU accesses.
+        emu.step_quantum = 1;
         emu.bus.set_xip_timing(XipTimingConfig {
             auto_qmi_timing: true,
             ..Default::default()
         });
-        emu.bus.sync_xip_timing_from_qmi();
     }
     Ok(emu)
 }

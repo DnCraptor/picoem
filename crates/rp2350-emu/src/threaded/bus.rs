@@ -66,10 +66,9 @@ pub(crate) const PENDING_INVALIDATION_CAPACITY: usize = 16;
 // WorkerBus
 // =======================================================================
 
-/// TXF0..TXF3 of a PIO block, by any of the atomic aliases.
-fn is_pio_txf_addr(addr: u32) -> bool {
+/// PIO writes replicate a subword across the data bus, including at atomic aliases.
+fn is_pio_addr(addr: u32) -> bool {
     matches!(addr & 0xFFFF_0000, 0x5020_0000 | 0x5030_0000 | 0x5040_0000)
-        && (0x010..=0x01F).contains(&(addr & 0xFFF))
 }
 
 /// Per-CPU-thread bus view. Holds a clone of [`SharedState`] plus the
@@ -208,7 +207,7 @@ impl WorkerBus {
                 .unwrap()
                 .resets_read(offset),
             0x400D_0000 => self.shared.peripherals.qmi.lock().unwrap().qmi_read(offset),
-            0x4000_0000 => sysinfo_read(offset),
+            0x4000_0000 => crate::bus::peripherals::sysinfo_read(offset),
 
             TIMER0_BASE => self
                 .shared
@@ -346,13 +345,20 @@ impl WorkerBus {
                 .unwrap()
                 .rosc_write(offset, val, alias),
 
-            0x4002_0000 => self
-                .shared
-                .peripherals
-                .resets
-                .lock()
-                .unwrap()
-                .resets_write(offset, val, alias),
+            0x4002_0000 => {
+                let state = {
+                    let mut resets = self.shared.peripherals.resets.lock().unwrap();
+                    resets.resets_write(offset, val, alias);
+                    resets.resets_state
+                };
+                let mut apb = self.shared.peripherals.apb.lock().unwrap();
+                if state & (1 << crate::bus::RESET_IO_BANK0) != 0 {
+                    apb.io_bank0.reset();
+                }
+                if state & (1 << crate::bus::RESET_PADS_BANK0) != 0 {
+                    apb.pads_bank0.reset_registers();
+                }
+            }
             0x400D_0000 => self
                 .shared
                 .peripherals
@@ -536,6 +542,9 @@ impl WorkerBus {
                 match offset {
                     0x000 => self.shared.pio.read_sm_enabled(block) as u32,
                     0x030 => self.shared.pio.read_irq_flags(block) as u32,
+                    0x03c => self.shared.pio.read_pads(block).0,
+                    0x040 => self.shared.pio.read_pads(block).1,
+                    0x044 => crate::pio::PioBlock::RP2350_CFGINFO,
                     0x168 => self.shared.pio.read_gpio_base(block) as u32,
                     _ => {
                         // FSTAT / FLEVEL / RXFn / DBG_* / per-SM
@@ -754,7 +763,7 @@ impl WorkerBus {
     fn gpio_hi_in_fresh(&self) -> u32 {
         let base = self.shared.gpio.read_in_hi();
         let (ext_val, ext_mask) = self.shared.gpio.read_external_hi();
-        (base & !ext_mask) | (ext_val & ext_mask)
+        ((base & !ext_mask) | (ext_val & ext_mask)) & crate::sio::GPIO_HI_MASK
     }
 
     /// The core handles INTERP and TMDS reads before the shared bus.
@@ -1270,6 +1279,11 @@ impl CoreBus for WorkerBus {
                 // through word32 would read-then-write-back and pop
                 // the RX FIFO. Parity with `Bus::write8`
                 // (`bus/mod.rs:1319`).
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                    self.apb_write32(addr & !3, u32::from(val) * 0x0101_0101);
+                    self.shared.monitors.snoop(addr);
+                    return;
+                }
                 if self.try_narrow_write8(addr, val) {
                     self.shared.monitors.snoop(addr);
                     return;
@@ -1283,9 +1297,7 @@ impl CoreBus for WorkerBus {
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
             }
-            0x5 if is_pio_txf_addr(addr) => {
-                // The byte is in every lane, and the FIFO takes the word.
-                // Parity with `Bus::write8`.
+            0x5 if is_pio_addr(addr) => {
                 self.ahb_write32(addr & !3, u32::from(val) * 0x0101_0101);
             }
             0x5 => {
@@ -1345,6 +1357,11 @@ impl CoreBus for WorkerBus {
             }
             0x4 => {
                 // Narrow-write dispatch — same rationale as write8.
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                    self.apb_write32(addr & !3, u32::from(val) * 0x0001_0001);
+                    self.shared.monitors.snoop(addr);
+                    return;
+                }
                 if self.try_narrow_write16(addr, val) {
                     self.shared.monitors.snoop(addr);
                     return;
@@ -1356,9 +1373,7 @@ impl CoreBus for WorkerBus {
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
             }
-            0x5 if is_pio_txf_addr(addr) => {
-                // The halfword is in every lane, and the FIFO takes the word.
-                // Parity with `Bus::write16`.
+            0x5 if is_pio_addr(addr) => {
                 self.ahb_write32(addr & !3, u32::from(val) * 0x0001_0001);
             }
             0x5 => {
@@ -1552,17 +1567,6 @@ fn is_boot_ram_addr(addr: u32) -> bool {
 #[inline]
 fn is_xip_sram_addr(addr: u32) -> bool {
     (0x13FF_C000..0x1400_0000).contains(&addr)
-}
-
-/// SYSINFO (0x4000_0000) — read-only. Mirrors `Bus::sysinfo_read`.
-/// Free function so we don't need to lock any mutex for this.
-fn sysinfo_read(offset: u32) -> u32 {
-    match offset {
-        0x000 => 0x0000_0002, // CHIP_ID: RP2350
-        0x004 => 0x0000_0000, // PACKAGE_SEL
-        0x008 => 0x0000_0001, // PLATFORM: ASIC
-        _ => 0,
-    }
 }
 
 // =======================================================================
@@ -2000,10 +2004,11 @@ mod tests {
             let _ = bus.read32(0x4002_0000, 0); // RESETS
             let _ = bus.read32(0x400D_0000, 0); // QMI
             // SYSINFO CHIP_ID is deterministic.
-            assert_eq!(bus.read32(0x4000_0000, 0), 0x0000_0002);
+            assert_eq!(bus.read32(0x4000_0000, 0), 0x2000_4927);
             // SYSINFO PACKAGE_SEL + PLATFORM (cover sysinfo_read match).
             assert_eq!(bus.read32(0x4000_0004, 0), 0);
-            assert_eq!(bus.read32(0x4000_0008, 0), 0x1);
+            assert_eq!(bus.read32(0x4000_0008, 0), 0);
+            assert_eq!(bus.read32(0x4000_0014, 0), 0x5a09_d5a2);
             // SYSINFO unmapped offset → 0 (last sysinfo_read arm).
             assert_eq!(bus.read32(0x4000_0100, 0), 0);
         }

@@ -1,0 +1,369 @@
+//! QMI memory transfers, RP2350 DS-4 §12.14.2–3. Times are in clk_sys cycles.
+
+use super::xip::XipTimingConfig;
+use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
+
+const LINE_BYTES: u32 = 8;
+const WORD_BYTES: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct TransferFormat {
+    command: u32,
+    byte: u32,
+}
+
+impl TransferFormat {
+    fn decode(reg: u32, divider: u32) -> Self {
+        let width = |shift: u32| ((reg >> shift) & 3).min(2);
+        let prefix = (((reg >> 12) & 1) * 8) >> width(0);
+        let address = 24 >> width(2);
+        let suffix = (((reg >> 14) & 3) * 4) >> width(4);
+        let dummy = (((reg >> 16) & 7) * 4) >> width(6);
+        // DTR halves SCK. The prefix and dummy phases still use only rising edges.
+        let dtr = reg >> 28 & 1;
+        Self {
+            command: (((prefix + dummy) << dtr) + address + suffix) * divider,
+            byte: (8 >> width(8)) * divider,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    read: TransferFormat,
+    write: TransferFormat,
+    divider: u32,
+    sample: u32,
+    setup: u32,
+    hold: u32,
+    deselect: u32,
+    cooldown: u32,
+    max_select: u32,
+    page: u32,
+}
+
+impl Window {
+    fn decode(reg: u32, read: u32, write: u32) -> Self {
+        let divider = match reg & 255 {
+            0 => 256,
+            d => d,
+        };
+        let half = divider.div_ceil(2);
+        let rx_delay = (reg >> 8) & 7;
+        let cooldown = reg >> 30;
+        Self {
+            read: TransferFormat::decode(read, divider),
+            write: TransferFormat::decode(write, divider),
+            divider,
+            sample: (divider + rx_delay) / 2,
+            setup: reg >> 25 & 1,
+            hold: reg >> 23 & 3,
+            deselect: half + (reg >> 12 & 31),
+            cooldown: if cooldown == 0 {
+                0
+            } else {
+                64 * cooldown + half
+            },
+            max_select: (reg >> 17 & 63) * 64,
+            page: [0, 256, 1024, 4096][(reg >> 28 & 3) as usize],
+        }
+    }
+
+    // A2 DWT, relative to an SRAM access. Reads complete three cycles after the
+    // last sample. A store retires with four bits still in the output shifter.
+    fn cold(self, write: bool, bytes: u32) -> u32 {
+        self.setup
+            + if write {
+                self.write.command + self.write.byte * bytes - self.write.byte / 2
+            } else {
+                self.read.command + self.read.byte * bytes - self.divider + self.sample + 3
+            }
+    }
+
+    fn continued(self, write: bool, bytes: u32, master: Master) -> u32 {
+        if write {
+            self.write.byte * bytes + 3u32.saturating_sub(self.write.byte / 2).max(1)
+        } else {
+            let tail = (self.sample + 3).saturating_sub(self.divider);
+            let data = self.read.byte * bytes + tail;
+            match master {
+                Master::Cpu => data - 1,
+                Master::Stream => data,
+                Master::Dma => data + 1,
+            }
+        }
+    }
+
+    // Remaining chip-select hold and deselect time after the CPU can issue
+    // another access. A late RX sample postpones the start of the hold interval.
+    fn recovery(self, write: bool, kept: bool, master: Master) -> u32 {
+        let hold = self.hold.max(u32::from(kept));
+        let remaining = if write {
+            self.write.byte / 2 + 1 + hold
+        } else {
+            let tail = self.divider.saturating_sub(self.sample + 2) + hold;
+            tail.max(if kept { 2 } else { 0 })
+        };
+        (self.deselect + remaining).saturating_sub(if write || master != Master::Cpu {
+            0
+        } else {
+            2
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Master {
+    Cpu,
+    Dma,
+    Stream,
+}
+
+struct Burst {
+    chip: usize,
+    write: bool,
+    next: u32,
+    start: u64,
+    ready: u64,
+    hold_open: u32,
+    release: u32,
+}
+
+pub(crate) struct QmiTiming {
+    windows: [Window; 2],
+    previous: Option<Burst>,
+    pub(crate) cycle: u64,
+    pub(super) dma: bool,
+}
+
+impl QmiTiming {
+    pub(super) fn new(qmi: &Qmi, cycle: u64) -> Self {
+        let regs = qmi.regs();
+        let windows = [M0_TIMING, M1_TIMING].map(|base| {
+            let i = base as usize / 4;
+            Window::decode(regs[i], regs[i + 1], regs[i + 3])
+        });
+        Self {
+            windows,
+            previous: None,
+            cycle,
+            dma: false,
+        }
+    }
+
+    pub(super) fn profile(&self, auto_qmi_timing: bool) -> XipTimingConfig {
+        let [flash, ram] = self.windows;
+        let next = |w: Window| {
+            if w.cooldown == 0 {
+                w.cold(false, LINE_BYTES)
+            } else {
+                w.continued(false, LINE_BYTES, Master::Cpu)
+            }
+        };
+        XipTimingConfig {
+            enabled: true,
+            auto_qmi_timing,
+            cs0_read_miss_cycles: flash.cold(false, LINE_BYTES),
+            cs0_seq_read_miss_cycles: next(flash),
+            cs1_read_miss_cycles: ram.cold(false, LINE_BYTES),
+            cs1_seq_read_miss_cycles: next(ram),
+            cs1_writeback_cycles: ram.cold(true, LINE_BYTES),
+            cs0_uncached_read_cycles: flash.cold(false, WORD_BYTES),
+            cs1_uncached_read_cycles: ram.cold(false, WORD_BYTES),
+            cs1_uncached_write_cycles: ram.cold(true, WORD_BYTES),
+            cs1_uncached_dma_seq_cycles_per_byte: ram.read.byte,
+            cs0_pagebreak_bytes: flash.page,
+            cs1_pagebreak_bytes: ram.page,
+        }
+    }
+
+    pub(super) fn end_burst(&mut self) {
+        self.previous = None;
+    }
+
+    pub(super) fn wait(&mut self, cs1: bool, address: u32, bytes: u32, write: bool) -> u32 {
+        let master = if self.dma { Master::Dma } else { Master::Cpu };
+        self.transfer(master, cs1, address, bytes, write)
+    }
+
+    pub(super) fn stream_word(&mut self, cs1: bool, address: u32) -> u32 {
+        self.transfer(Master::Stream, cs1, address, WORD_BYTES, false)
+    }
+
+    fn transfer(
+        &mut self,
+        master: Master,
+        cs1: bool,
+        address: u32,
+        bytes: u32,
+        write: bool,
+    ) -> u32 {
+        let chip = usize::from(cs1);
+        let window = self.windows[chip];
+        let mut start = self.cycle;
+        let mut issue = start;
+        let mut cost = window.cold(write, bytes);
+        if let Some(prev) = &self.previous {
+            issue = issue.max(prev.ready);
+            let idle = issue - prev.ready;
+            let held = idle < u64::from(prev.hold_open);
+            if held && prev.chip == chip && prev.write == write && prev.next == address {
+                start = prev.start;
+                cost = window.continued(write, bytes, master);
+            } else {
+                let slack = idle.saturating_sub(u64::from(prev.hold_open));
+                let recovery = u64::from(prev.release).saturating_sub(slack) as u32;
+                start = issue + u64::from(recovery);
+                cost += recovery;
+            }
+        }
+        let next = address + bytes;
+        let ready = issue + u64::from(cost) + if master == Master::Cpu { 2 } else { 0 };
+        let mut hold_open = window.cooldown;
+        if window.page != 0 && next.is_multiple_of(window.page) {
+            hold_open = 0;
+        }
+        if window.max_select != 0 {
+            // The chip still sees the final data bits after a posted write retires.
+            let end = ready
+                + if write {
+                    u64::from(window.write.byte / 2)
+                } else {
+                    0
+                };
+            let remaining = (start + u64::from(window.max_select)).saturating_sub(end);
+            hold_open = hold_open.min(remaining as u32);
+        }
+        self.previous = Some(Burst {
+            chip,
+            write,
+            next,
+            start,
+            ready,
+            hold_open,
+            release: window.recovery(write, hold_open != 0, master),
+        });
+        // The DMA scheduler already accounts for the issue cycle.
+        cost.saturating_sub(u32::from(master == Master::Dma))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bus;
+
+    const QMI: u32 = 0x400d_0000;
+    const M1_READ: u32 = 0x612aa;
+    const M1_WRITE: u32 = 0x12aa;
+
+    fn timed_bus() -> Bus {
+        let mut bus = Bus::new();
+        bus.attach_flash(4096);
+        bus.attach_psram(4096);
+        bus.set_xip_timing(XipTimingConfig {
+            auto_qmi_timing: true,
+            ..Default::default()
+        });
+        bus
+    }
+
+    #[test]
+    fn flash_changes_format_at_runtime() {
+        let mut bus = timed_bus();
+        for (format, divider, cycles) in [
+            (0x01000, 4, [161, 193, 257, 385]),
+            (0x21000, 4, [193, 225, 289, 417]),
+            (0x492a8, 4, [89, 97, 113, 145]),
+            (0x492a8, 11, [239, 261, 305, 393]),
+        ] {
+            bus.write32(QMI + M0_TIMING, divider, 0);
+            bus.write32(QMI + 0x10, format, 0);
+            bus.write8(0x1800_0002, 0, 0);
+            bus.reset_extra_wait_states();
+            bus.read8(0x1400_0000, 0);
+            assert_eq!(bus.take_extra_wait_states(), cycles[0]);
+            bus.xip_cache.qmi.as_mut().unwrap().cycle += 2048;
+            bus.read16(0x1400_0004, 0);
+            assert_eq!(bus.take_extra_wait_states(), cycles[1]);
+            bus.xip_cache.qmi.as_mut().unwrap().cycle += 2048;
+            bus.read32(0x1400_0010, 0);
+            assert_eq!(bus.take_extra_wait_states(), cycles[2]);
+            bus.xip_cache.qmi.as_mut().unwrap().cycle += 2048;
+            bus.read32(0x1000_0000, 0);
+            assert_eq!(bus.take_extra_wait_states(), cycles[3]);
+            bus.xip_cache.qmi.as_mut().unwrap().cycle += 2048;
+            bus.read32(0x1000_0004, 0);
+            assert_eq!(bus.take_extra_wait_states(), 0);
+        }
+    }
+
+    #[test]
+    fn chip_select_recovery_and_transfer_chaining_on_a2() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + 0x24, M1_READ, 0);
+        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        // DWT deltas for isolated, adjacent and repeated word reads and adjacent stores.
+        for (reg, cold, adjacent, repeat, stores) in [
+            (0x201e_2201, 25, 51, 51, 35),
+            (0x601e_2201, 25, 35, 53, 25),
+            (0x601e_2204, 90, 123, 184, 93),
+            (0x607e_8604, 92, 127, 194, 93),
+            (0x221e_2204, 91, 184, 184, 131),
+            (0x219e_2204, 90, 185, 185, 132),
+        ] {
+            bus.write32(QMI + M1_TIMING, reg, 0);
+            let timing = bus.xip_cache.qmi.as_mut().unwrap();
+            assert_eq!(timing.wait(true, 0, 4, false), cold);
+            assert_eq!(cold + timing.wait(true, 4, 4, false), adjacent);
+            timing.end_burst();
+            assert_eq!(
+                timing.wait(true, 0, 4, false) + timing.wait(true, 0, 4, false),
+                repeat
+            );
+            timing.end_burst();
+            assert_eq!(
+                timing.wait(true, 0, 4, true) + timing.wait(true, 4, 4, true),
+                stores
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_addresses_need_a_live_burst() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + 0x24, M1_READ, 0);
+        bus.write32(QMI + M1_TIMING, 0x601e_2204, 0);
+        let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+        assert_eq!(qmi.wait(true, 0x3f8, 4, false), 90);
+        assert_eq!(qmi.wait(true, 0x3fc, 4, false), 33);
+        assert!(qmi.wait(true, 0x400, 4, false) >= 90);
+        qmi.cycle += 1024;
+        assert_eq!(qmi.wait(true, 0x404, 4, false), 90);
+        bus.write32(QMI + M1_TIMING, 0x6002_2204, 0);
+        let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+        assert_eq!(qmi.wait(true, 0, 4, false), 90);
+        assert!(qmi.wait(true, 4, 4, false) >= 90);
+    }
+
+    #[test]
+    fn zero_divider_and_dtr_keep_distinct_phase_lengths() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + M1_TIMING, 0, 0);
+        assert_eq!(
+            bus.xip_cache.timing.cs1_read_miss_cycles,
+            96 * 256 - 128 + 3
+        );
+        bus.write32(QMI + M1_TIMING, 0x201e_2201, 0);
+        bus.write32(QMI + 0x24, 1 << 28 | M1_READ, 0);
+        assert_eq!(bus.xip_cache.timing.cs1_uncached_read_cycles, 33);
+        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        assert_eq!(bus.xip_cache.timing.cs1_uncached_write_cycles, 15);
+        bus.write32(QMI + 0x202c, 1 << 28, 0);
+        assert_eq!(bus.xip_cache.timing.cs1_uncached_write_cycles, 17);
+        bus.write8(QMI + 0x21, 0x12, 0);
+        assert_eq!(bus.read32(QMI + M1_TIMING, 0), 0x1212_1212);
+        bus.write16(QMI + 0x26, 0x9284, 0);
+        assert_eq!(bus.read32(QMI + 0x24, 0), 0x1004_9284);
+    }
+}

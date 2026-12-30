@@ -1,13 +1,4 @@
-//! RP2350 PADS_BANK0 — pad drive strength / pull / input-enable
-//! (datasheet §9.11.3, base `0x4003_8000`).
-//!
-//! Phase 2 plain-storage per HLD V5 §5.8: one u32 per pad plus
-//! `VOLTAGE_SELECT` at offset 0. 48 pads after the VSEL word.
-//!
-//! V5 scope: writes land, reads return stored; of the pads' behaviour
-//! only the pull-ups are modelled ([`PadsBank0Regs::pulled_up`]). Scenarios observe UART/SPI/I2C via peripheral register
-//! state, not pin state (§4 constraint), so pad modelling is
-//! unnecessary for corpus coverage.
+//! RP2350 pad controls and digital input/output gating (DS-4 §9.6).
 
 use super::apply_alias_rmw;
 
@@ -29,6 +20,11 @@ const GPIO_PAD_END: u32 = GPIO_PAD_START + (PAD_COUNT as u32) * 4;
 /// Per-pad register mask. Bits: bit 0=slewfast, bit 1=schmitt,
 /// bit 2=pde, bit 3=pue, bits 4:5=drive, bit 6=ie, bit 7=od, bit 8=iso.
 const PAD_MASK: u32 = 0x1FF;
+const PAD_RESET: u32 = 0x116;
+const ALL_PADS: u64 = (1 << PAD_COUNT) - 1;
+const PAD_ISO: u32 = 1 << 8;
+const PAD_OD: u32 = 1 << 7;
+const PAD_IE: u32 = 1 << 6;
 const PAD_PDE: u32 = 1 << 2;
 const PAD_PUE: u32 = 1 << 3;
 
@@ -36,21 +32,51 @@ pub struct PadsBank0Regs {
     voltage_select: u32,
     pads: [u32; PAD_COUNT],
     pulled_up: u64,
+    isolated: u64,
+    output: u64,
+    drive: u64,
+    input_enabled: u64,
+    output_enabled: u64,
 }
 
 impl PadsBank0Regs {
     pub fn new() -> Self {
         Self {
             voltage_select: 0,
-            pads: [0; PAD_COUNT],
+            pads: [PAD_RESET; PAD_COUNT],
             pulled_up: 0,
+            isolated: ALL_PADS,
+            output: 0,
+            drive: 0,
+            input_enabled: 0,
+            output_enabled: 0,
         }
     }
 
-    /// The pads with the pull-up on, bit `n` GPIO `n`. With both pulls on a pad
-    /// keeps its last level, which is not modelled: it counts as pulled down.
     pub fn pulled_up(&self) -> u64 {
         self.pulled_up
+    }
+
+    pub(crate) fn can_drive(&self, pin: u8) -> bool {
+        self.output_enabled & !self.isolated & (1 << pin) != 0
+    }
+
+    pub(crate) fn levels(&mut self, value: u64, enable: u64, idle: u64) -> u64 {
+        // ISO holds the output and pad controls. The input path remains live (§9.7).
+        self.output = (self.output & self.isolated) | (value & !self.isolated);
+        self.drive = (self.drive & self.isolated) | (enable & !self.isolated & self.output_enabled);
+        ((self.output & self.drive) | (idle & !self.drive)) & self.input_enabled
+    }
+
+    pub(crate) fn reset_registers(&mut self) {
+        // Only a power-domain reset changes ISO.
+        self.voltage_select = 0;
+        for pad in &mut self.pads {
+            *pad = (PAD_RESET & !PAD_ISO) | (*pad & PAD_ISO);
+        }
+        self.input_enabled &= self.isolated;
+        self.pulled_up &= self.isolated;
+        self.output_enabled |= ALL_PADS & !self.isolated;
     }
 
     pub fn reset(&mut self) {
@@ -86,8 +112,16 @@ impl PadsBank0Regs {
             let mut stored = self.pads[idx];
             apply_alias_rmw(&mut stored, value, alias);
             self.pads[idx] = stored & PAD_MASK;
-            let up = stored & (PAD_PUE | PAD_PDE) == PAD_PUE;
-            self.pulled_up = self.pulled_up & !(1 << idx) | u64::from(up) << idx;
+            let bit = 1 << idx;
+            if stored & PAD_ISO != 0 {
+                self.isolated |= bit;
+                return;
+            }
+            self.isolated &= !bit;
+            let set = |mask: &mut u64, on| *mask = *mask & !bit | if on { bit } else { 0 };
+            set(&mut self.pulled_up, stored & (PAD_PUE | PAD_PDE) == PAD_PUE);
+            set(&mut self.input_enabled, stored & PAD_IE != 0);
+            set(&mut self.output_enabled, stored & PAD_OD == 0);
         }
     }
 }
@@ -110,7 +144,7 @@ mod tests {
     fn reset_defaults() {
         let p = PadsBank0Regs::new();
         assert_eq!(p.voltage_select, 0);
-        assert!(p.pads.iter().all(|&v| v == 0));
+        assert_eq!(p.pads, [0x116; PAD_COUNT]);
     }
 
     #[test]

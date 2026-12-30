@@ -10,11 +10,7 @@
 //! aliasing with PLL_SYS. Documented in the Phase 2 implementation
 //! journal for Arthur to reconcile with the HLD.
 //!
-//! RP2350 has **12 slices** (RP2040 had 8 — the extra 4 support the
-//! additional GPIOs). Slices 0..=7 route their wrap IRQ to
-//! [`crate::irq::IRQ_PWM_IRQ_WRAP_0`] (8); slices 8..=11 route to
-//! [`crate::irq::IRQ_PWM_IRQ_WRAP_1`] (9). The corpus `hello_pwm` uses
-//! slice 0 via `PWM_IRQ_WRAP_0` — slice-8+ IRQs exist for completeness.
+//! Both PWM interrupt outputs have independent masks for all 12 slices.
 //!
 //! Register map grows linearly: 12 slices × 5 registers = 60 words
 //! (0x00..0xEC), then the global `EN/INTR/INTE/INTF/INTS` block starts
@@ -27,12 +23,12 @@
 //! | `0x00+` | `CHn_CSR..TOP` | R/W | Per-slice 5-word bank (stride 0x14) |
 //! | `0xF0` | `EN`       | R/W    | The CSR.EN of all 12 slices         |
 //! | `0xF4` | `INTR`     | W1C    | Per-slice wrap latch (12 bits)      |
-//! | `0xF8` | `INTE0`    | R/W    | Interrupt enable (slices 0..7)      |
-//! | `0xFC` | `INTF0`    | R/W    | Interrupt force (slices 0..7)       |
-//! | `0x100`| `INTS0`    | R      | `(INTR | INTF) & INTE` for 0..7     |
-//! | `0x104`| `INTE1`    | R/W    | Interrupt enable (slices 8..11)     |
-//! | `0x108`| `INTF1`    | R/W    | Interrupt force (slices 8..11)      |
-//! | `0x10C`| `INTS1`    | R      | `(INTR | INTF) & INTE` for 8..11    |
+//! | `0xF8` | `INTE0`    | R/W    | Interrupt enable for output 0 |
+//! | `0xFC` | `INTF0`    | R/W    | Interrupt force for output 0  |
+//! | `0x100`| `INTS0`    | R      | Status for output 0           |
+//! | `0x104`| `INTE1`    | R/W    | Interrupt enable for output 1 |
+//! | `0x108`| `INTF1`    | R/W    | Interrupt force for output 1  |
+//! | `0x10C`| `INTS1`    | R      | Status for output 1           |
 //!
 //! # Counter cadence
 //!
@@ -46,7 +42,7 @@ use picoem_common::clocks::ClockTree;
 
 use crate::irq::{IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1};
 
-use super::apply_alias_rmw;
+use super::{IrqMask, apply_alias_rmw};
 
 /// PWM base (RP2350 datasheet §12.5 / §2.3 Table 6 / pico-sdk-pico2
 /// `addressmap.h`). Note that this is **not** `0x4005_0000` (that is
@@ -108,10 +104,6 @@ pub const DIV_RESET: u32 = 0x0010;
 
 /// Mask covering all 12 slice bits.
 const SLICE_MASK: u16 = 0x0FFF;
-/// Mask for slices 0..=7 (PWM_IRQ_WRAP_0 group).
-const WRAP0_MASK: u16 = 0x00FF;
-/// Mask for slices 8..=11 (PWM_IRQ_WRAP_1 group).
-const WRAP1_MASK: u16 = 0x0F00;
 
 #[derive(Clone, Copy)]
 pub struct PwmSlice {
@@ -146,12 +138,8 @@ impl Default for PwmSlice {
 pub struct PwmRegs {
     slices: [PwmSlice; PWM_SLICE_COUNT],
     intr: u16,
-    inte: u16,
-    intf: u16,
-    /// NVIC IRQ for slices 0..=7 (`IRQ_PWM_IRQ_WRAP_0`).
-    nvic_irq_wrap0: u32,
-    /// NVIC IRQ for slices 8..=11 (`IRQ_PWM_IRQ_WRAP_1`).
-    nvic_irq_wrap1: u32,
+    irq: [IrqMask; 2],
+    nvic: [u32; 2],
     /// Wraps of each slice that the DMA has not seen yet: its DREQs 32..=43.
     wraps: [u8; PWM_SLICE_COUNT],
     /// The levels of each period, for a host that listens.
@@ -163,10 +151,8 @@ impl PwmRegs {
         Self {
             slices: [PwmSlice::new(); PWM_SLICE_COUNT],
             intr: 0,
-            inte: 0,
-            intf: 0,
-            nvic_irq_wrap0,
-            nvic_irq_wrap1,
+            irq: [IrqMask::default(); 2],
+            nvic: [nvic_irq_wrap0, nvic_irq_wrap1],
             wraps: [0; PWM_SLICE_COUNT],
             heard: [const { None }; PWM_SLICE_COUNT],
         }
@@ -204,7 +190,7 @@ impl PwmRegs {
     }
 
     pub fn reset(&mut self) {
-        let (i0, i1) = (self.nvic_irq_wrap0, self.nvic_irq_wrap1);
+        let [i0, i1] = self.nvic;
         let heard = std::mem::take(&mut self.heard);
         *self = Self {
             heard,
@@ -213,7 +199,7 @@ impl PwmRegs {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.enabled() == 0 && self.intr == 0 && (self.intf & self.inte) == 0
+        self.enabled() == 0 && self.intr == 0 && self.irq.iter().all(|mask| mask.force == 0)
     }
 
     fn decode_slice_offset(offset: u32) -> Option<(usize, u32)> {
@@ -226,12 +212,10 @@ impl PwmRegs {
     }
 
     fn route_irq(&self, irqs: &mut u64) {
-        let pending = (self.intr | self.intf) & self.inte;
-        if (pending & WRAP0_MASK) != 0 {
-            *irqs |= 1u64 << self.nvic_irq_wrap0;
-        }
-        if (pending & WRAP1_MASK) != 0 {
-            *irqs |= 1u64 << self.nvic_irq_wrap1;
+        for (mask, line) in self.irq.iter().zip(self.nvic) {
+            if mask.status(u32::from(self.intr)) != 0 {
+                *irqs |= 1u64 << line;
+            }
         }
     }
 
@@ -255,12 +239,12 @@ impl PwmRegs {
         match offset {
             EN => self.enabled() as u32,
             INTR => self.intr as u32,
-            INTE0 => (self.inte & WRAP0_MASK) as u32,
-            INTF0 => (self.intf & WRAP0_MASK) as u32,
-            INTS0 => ((self.intr | self.intf) & self.inte & WRAP0_MASK) as u32,
-            INTE1 => ((self.inte & WRAP1_MASK) >> 8) as u32,
-            INTF1 => ((self.intf & WRAP1_MASK) >> 8) as u32,
-            INTS1 => (((self.intr | self.intf) & self.inte & WRAP1_MASK) >> 8) as u32,
+            INTE0 => self.irq[0].enable,
+            INTF0 => self.irq[0].force,
+            INTS0 => self.irq[0].status(self.intr.into()),
+            INTE1 => self.irq[1].enable,
+            INTF1 => self.irq[1].force,
+            INTS1 => self.irq[1].status(self.intr.into()),
             _ => 0,
         }
     }
@@ -319,32 +303,16 @@ impl PwmRegs {
                 self.intr &= !clr;
                 self.route_irq(irqs);
             }
-            INTE0 => {
-                let mut stored = (self.inte & WRAP0_MASK) as u32;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.inte = (self.inte & !WRAP0_MASK) | ((stored as u16) & WRAP0_MASK);
+            INTE0 | INTE1 => {
+                self.irq[usize::from(offset == INTE1)].write_enable(
+                    value,
+                    alias,
+                    SLICE_MASK.into(),
+                );
                 self.route_irq(irqs);
             }
-            INTF0 => {
-                let mut stored = (self.intf & WRAP0_MASK) as u32;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.intf = (self.intf & !WRAP0_MASK) | ((stored as u16) & WRAP0_MASK);
-                self.route_irq(irqs);
-            }
-            INTE1 => {
-                let hi_current = ((self.inte & WRAP1_MASK) >> 8) as u32;
-                let mut stored = hi_current;
-                apply_alias_rmw(&mut stored, value, alias);
-                let new_hi = ((stored as u16) << 8) & WRAP1_MASK;
-                self.inte = (self.inte & !WRAP1_MASK) | new_hi;
-                self.route_irq(irqs);
-            }
-            INTF1 => {
-                let hi_current = ((self.intf & WRAP1_MASK) >> 8) as u32;
-                let mut stored = hi_current;
-                apply_alias_rmw(&mut stored, value, alias);
-                let new_hi = ((stored as u16) << 8) & WRAP1_MASK;
-                self.intf = (self.intf & !WRAP1_MASK) | new_hi;
+            INTF0 | INTF1 => {
+                self.irq[usize::from(offset == INTF1)].write_force(value, alias, SLICE_MASK.into());
                 self.route_irq(irqs);
             }
             INTS0 | INTS1 => {} // read-only
@@ -532,20 +500,19 @@ mod tests {
     }
 
     #[test]
-    fn inte1_gates_wrap1_nvic_fire() {
+    fn both_outputs_can_select_the_same_upper_slice() {
         let mut p = new_pwm();
         let mut irqs = 0u64;
-        // Slice 8 — upper-group.
         let base = 8 * SLICE_STRIDE;
         p.write32(base + SLICE_CSR, CSR_EN, 0, &mut irqs);
         p.write32(base + SLICE_TOP, 50, 0, &mut irqs);
         p.write32(EN, 1u32 << 8, 0, &mut irqs);
-        p.write32(INTE1, 1, 0, &mut irqs); // bit 0 of INTE1 = slice 8
+        p.write32(INTE0, 1 << 8, 0, &mut irqs);
+        p.write32(INTE1, 1 << 8, 0, &mut irqs);
         p.tick(51, &default_tree(), &mut irqs);
-        // Slice 8 wraps, WRAP_1 fires, WRAP_0 stays clear.
         assert_ne!(p.intr & (1u16 << 8), 0);
         assert_ne!(irqs & (1u64 << IRQ_PWM_IRQ_WRAP_1), 0);
-        assert_eq!(irqs & (1u64 << IRQ_PWM_IRQ_WRAP_0), 0);
+        assert_ne!(irqs & (1u64 << IRQ_PWM_IRQ_WRAP_0), 0);
     }
 
     #[test]

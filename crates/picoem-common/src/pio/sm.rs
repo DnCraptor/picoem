@@ -41,6 +41,7 @@ pub struct StateMachine {
     pub(crate) last_insn: u16,
     pub(crate) pending_exec: Option<u16>,
     pub(crate) sm_id: u8,
+    pub(super) pio_v1: bool,
 
     // Stall context (for re-evaluating stall conditions)
     pub(crate) stall_kind: StallKind,
@@ -144,6 +145,7 @@ impl StateMachine {
             last_insn: 0,
             pending_exec: None,
             sm_id: 0,
+            pio_v1: false,
             stall_kind: StallKind::None,
             autopush_waits: false,
             clkdiv_int: 1,
@@ -169,9 +171,11 @@ impl StateMachine {
 
     /// Reset to power-on defaults.
     pub fn reset(&mut self) {
-        let id = self.sm_id;
-        *self = Self::new();
-        self.sm_id = id;
+        *self = Self {
+            sm_id: self.sm_id,
+            pio_v1: self.pio_v1,
+            ..Self::new()
+        };
     }
 
     /// Returns whether this SM is currently enabled (CTRL.SM_ENABLE bit).
@@ -304,10 +308,15 @@ impl StateMachine {
     #[inline]
     fn clock_threshold(&self) -> u32 {
         if self.clkdiv_int == 0 {
-            256u32
+            65536 * 256
         } else {
             (self.clkdiv_int as u32) * 256 + self.clkdiv_frac as u32
         }
+    }
+
+    pub(super) fn restart_divider(&mut self) {
+        // The first clock after CLKDIV_RESTART is an execution edge.
+        self.clkdiv_acc = self.clock_threshold() - 256;
     }
 
     /// For how many system clocks from now this SM does nothing but count
@@ -330,18 +339,22 @@ impl StateMachine {
     /// number of a SM that [`Self::rests`]. Returns the PIO cycles in them.
     #[inline]
     pub(super) fn pass(&mut self, clocks: u32) -> u32 {
+        let threshold = self.clock_threshold();
+        if !self.enabled && threshold == 256 {
+            self.clkdiv_acc = 0;
+            return 0;
+        }
+        let sum = u64::from(self.clkdiv_acc) + u64::from(clocks) * 256;
+        if sum < u64::from(threshold) {
+            self.clkdiv_acc = sum as u32;
+            return 0;
+        }
+        self.clkdiv_acc = (sum % u64::from(threshold)) as u32;
         if !self.enabled {
             return 0;
         }
-        let threshold = self.clock_threshold();
-        let sum = self.clkdiv_acc + 256 * clocks;
-        if sum < threshold {
-            self.clkdiv_acc = sum;
-            return 0;
-        }
-        self.clkdiv_acc = sum % threshold;
-        let cycles = sum / threshold;
-        self.delay_count -= self.delay_count.min(cycles as u8);
+        let cycles = (sum / u64::from(threshold)) as u32;
+        self.delay_count = u32::from(self.delay_count).saturating_sub(cycles) as u8;
         cycles
     }
 
@@ -382,16 +395,11 @@ impl StateMachine {
 
     /// Returns true if this SM should execute a PIO cycle this system clock.
     pub fn clock_tick(&mut self) -> bool {
-        if !self.enabled {
-            return false;
-        }
-
         let threshold = self.clock_threshold();
-
         self.clkdiv_acc += 256;
         if self.clkdiv_acc >= threshold {
             self.clkdiv_acc -= threshold;
-            true
+            self.enabled
         } else {
             false
         }
@@ -412,7 +420,6 @@ impl StateMachine {
             return;
         }
 
-        // Re-evaluate stall condition
         if self.stalled {
             let still_stalled = self.check_stall(irq_flags, gpio_in);
             if still_stalled {
@@ -446,10 +453,6 @@ impl StateMachine {
         // Decode
         let decoded = decode(insn, self.pinctrl, self.execctrl);
 
-        // Apply side-set ALWAYS (even if instruction will stall)
-        self.apply_sideset(&decoded);
-
-        // Execute — returns true if instruction set PC directly (JMP, OUT PC, MOV PC)
         let pc_set = self.execute_insn(
             &decoded,
             irq_flags,
@@ -458,8 +461,14 @@ impl StateMachine {
             shared_pin_dirs,
         );
 
-        // If not stalled, set delay and advance PC
-        if !self.stalled {
+        // Side-set wins over a simultaneous SET or OUT to the same pin (§11.5.6).
+        self.apply_sideset(&decoded, shared_pin_values, shared_pin_dirs);
+        // IRQ WAIT raises the flag and retires. It blocks the next fetch until acknowledgement.
+        let irq_wait = self.pio_v1 && matches!(self.stall_kind, StallKind::IrqWait { .. });
+        if self.pio_v1 && self.stalled && !irq_wait && is_forced {
+            self.pending_exec = Some(insn);
+        }
+        if !self.stalled || irq_wait {
             self.delay_count = decoded.delay;
             if !is_forced && !pc_set {
                 self.advance_pc();
@@ -522,16 +531,16 @@ impl StateMachine {
                 pin_val != polarity
             }
             StallKind::WaitPin { polarity, index } => {
-                let in_base = (self.pinctrl >> 15) & 0x1F;
-                let pin = (in_base + index as u32) & 31;
-                let pin_val = (gpio_in >> pin) & 1 != 0;
+                let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
                 pin_val != polarity
             }
             StallKind::WaitIrq { polarity, index } => {
                 let flag_set = (*irq_flags >> (index & 7)) & 1 != 0;
                 if flag_set == polarity {
-                    // Match — auto-clear the flag
-                    *irq_flags &= !(1 << (index & 7));
+                    // WAIT consumes the flag when it executes again.
+                    if !self.pio_v1 {
+                        *irq_flags &= !(1 << (index & 7));
+                    }
                     false
                 } else {
                     true
@@ -557,7 +566,7 @@ impl StateMachine {
     }
 
     /// Apply side-set values to pins.
-    fn apply_sideset(&mut self, decoded: &DecodedInsn) {
+    fn apply_sideset(&mut self, decoded: &DecodedInsn, values: &mut u32, dirs: &mut u32) {
         if let Some(ss_val) = decoded.sideset {
             let sideset_count = ((self.pinctrl >> 29) & 7) as u8;
             let side_en = (self.execctrl >> 30) & 1 != 0;
@@ -570,16 +579,14 @@ impl StateMachine {
                 return;
             }
             let sideset_base = ((self.pinctrl >> 10) & 0x1F) as u8;
-            let side_pindir = (self.execctrl >> 29) & 1 != 0;
-            if side_pindir {
-                let mut pd = self.sideset_dirs;
-                Self::write_pin_field(&mut pd, ss_val as u32, sideset_base, actual_pins);
-                self.sideset_dirs = pd;
-            } else {
-                let mut sp = self.sideset_pins;
-                Self::write_pin_field(&mut sp, ss_val as u32, sideset_base, actual_pins);
-                self.sideset_pins = sp;
-            }
+            let direction = self.execctrl & (1 << 29) != 0;
+            let target = match (self.pio_v1, direction) {
+                (true, false) => values,
+                (true, true) => dirs,
+                (false, false) => &mut self.sideset_pins,
+                (false, true) => &mut self.sideset_dirs,
+            };
+            Self::write_pin_field(target, ss_val as u32, sideset_base, actual_pins);
         }
     }
 
@@ -601,7 +608,13 @@ impl StateMachine {
     /// Read input pins relative to IN_BASE.
     fn read_pins(&self, gpio_in: u32) -> u32 {
         let in_base = (self.pinctrl >> 15) & 0x1F;
-        gpio_in.rotate_right(in_base)
+        let input = gpio_in.rotate_right(in_base);
+        let count = self.shiftctrl & 31;
+        if count == 0 {
+            input
+        } else {
+            input & ((1 << count) - 1)
+        }
     }
 
     /// Get the pull threshold from SHIFTCTRL. 0 means 32.
@@ -755,9 +768,7 @@ impl StateMachine {
             }
             // PIN (in_base-relative)
             1 => {
-                let in_base = (self.pinctrl >> 15) & 0x1F;
-                let pin = (in_base + index as u32) & 31;
-                let pin_val = (gpio_in >> pin) & 1 != 0;
+                let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
                 if pin_val != polarity {
                     self.stalled = true;
                     self.stall_kind = StallKind::WaitPin { polarity, index };
@@ -778,7 +789,16 @@ impl StateMachine {
                     };
                 }
             }
-            // JMPPIN stub (RP2350 extension) — treat as NOP
+            3 if self.pio_v1 && index < 4 => {
+                let pin = (((self.execctrl >> 24) & 31) as u8 + index) & 31;
+                if ((gpio_in >> pin) & 1 != 0) != polarity {
+                    self.stalled = true;
+                    self.stall_kind = StallKind::WaitGpio {
+                        polarity,
+                        index: pin,
+                    };
+                }
+            }
             _ => {}
         }
     }
@@ -1019,16 +1039,7 @@ impl StateMachine {
     ) -> bool {
         // Read source
         let mut val = match source {
-            0 => {
-                // PINS — RP2350 masks by IN_COUNT
-                let raw = self.read_pins(gpio_in);
-                let in_count = self.shiftctrl & 0x1F;
-                if in_count == 0 || in_count >= 32 {
-                    raw
-                } else {
-                    raw & ((1u32 << in_count) - 1)
-                }
-            }
+            0 => self.read_pins(gpio_in),
             1 => self.x, // X
             2 => self.y, // Y
             3 => 0,      // NULL
@@ -1336,19 +1347,17 @@ mod tests {
     // listed in `2026.04.23 - CC - Coverage Improvement Plan.md` Stage 4.
     // ====================================================================
 
-    /// Covers `clock_tick` with `clkdiv_int == 0` (threshold=256): this is
-    /// the documented "divide-by-256" fast-path used by firmware that
-    /// programs a zero integer divisor.
     #[test]
-    fn clock_tick_treats_int_zero_as_256() {
+    fn zero_divisor_is_65536() {
         let mut sm = StateMachine::new();
         sm.enabled = true;
-        sm.clkdiv_int = 0;
-        sm.clkdiv_frac = 0;
-        // With threshold=256 and +256 per tick, every call returns true.
-        for _ in 0..4 {
-            assert!(sm.clock_tick());
+        sm.write_clkdiv(0);
+        sm.restart_divider();
+        assert!(sm.clock_tick());
+        for _ in 0..65_535 {
+            assert!(!sm.clock_tick());
         }
+        assert!(sm.clock_tick());
     }
 
     /// Covers the `enabled = false` short-circuit in `clock_tick`.
@@ -1456,7 +1465,7 @@ mod tests {
             sm.pinctrl,
             sm.execctrl,
         );
-        sm.apply_sideset(&decoded);
+        sm.apply_sideset(&decoded, &mut 0, &mut 0);
         assert_ne!(sm.sideset_dirs & (1 << 4), 0, "sideset_dirs bit 4 set");
         assert_eq!(sm.sideset_pins, u32::MAX, "sideset_pins untouched");
     }

@@ -1,4 +1,5 @@
 use super::Bus;
+use super::xip::Cs1;
 use picoem_common::clocks::{pll_cs_read_with_lock, pll_should_arm_lock};
 
 /// Map a PLL register offset (`0x000`, `0x004`, `0x008`, `0x00C`) to
@@ -43,66 +44,17 @@ fn pll_write_into(regs: &mut [u32; 4], offset: u32, val: u32, alias: u32) {
     }
 }
 
-impl Bus {
-    // --- SYSINFO (0x40000000) — read-only ---
-    //
-    // RP2350 datasheet §12.11. Four documented read-only registers. Field
-    // layout and the `MANUFACTURER_RPI` / `PART_RP4` constants below are
-    // lifted verbatim from the pico-sdk master headers:
-    //
-    //   https://raw.githubusercontent.com/raspberrypi/pico-sdk/master/src/
-    //       rp2350/hardware_regs/include/hardware/regs/sysinfo.h
-    //   https://raw.githubusercontent.com/raspberrypi/pico-sdk/master/src/
-    //       rp2350/pico_platform/platform.c   (rp2350_chip_version)
-    //
-    //   0x00 CHIP_ID      — REVISION[31:28] | PART[27:12]
-    //                       | MANUFACTURER[11:1] | STOP_BIT[0]
-    //   0x04 PACKAGE_SEL  — 0 = RP2350A (QFN60), 1 = RP2350B (QFN80)
-    //   0x08 PLATFORM     — bit 0 = FPGA, bit 1 = ASIC
-    //   0x14 GITREF_RP2350 — 32-bit git-sha prefix (chip-revision-specific)
-    //
-    // The REVISION nibble and GITREF word are chip-revision-specific and
-    // not captured in the SDK headers; Stage 5 silicon pre-flight per
-    // Coverage Gap Fill V11 HLD §3.1/§8 reads them from Arthur's RP2354
-    // and updates this match arm + the matching silicon scenario mask in
-    // lockstep.
-    pub(crate) fn sysinfo_read(&self, offset: u32) -> u32 {
-        match offset {
-            // CHIP_ID: live RP2354 silicon value, measured V12 Stage 3
-            // against probe E46410955F614129 — register reads
-            // 0x0000_4927.
-            //
-            //   REVISION[31:28]    = 0      (masked by silicon scenario)
-            //   PART[27:12]        = 0x0004 (RP2354)
-            //                        — occupies register bits [14:12],
-            //                          contributing 0x4 << 12 = 0x4000
-            //   MANUFACTURER[11:0] = 0x927  (Raspberry Pi)
-            // => 0x0000_4927.
-            //
-            // V11 Stage 1 composed 0x524D from SDK field constants by
-            // shifting MANUFACTURER (wrong); V12 Stage 1 then over-
-            // corrected to 0x0004_0927 by mis-placing PART at bit 16
-            // instead of bit 12. The differential measurement is the
-            // ground truth — there is no header literal to source.
-            // Silicon-scenario observe mask 0x0FFF_FFFF drops the REV
-            // nibble (varies by die).
-            0x000 => 0x0000_4927,
-            // PACKAGE_SEL: RP2350A (Pico 2 baseline). Datasheet §12.11.2
-            // and SDK `SYSINFO_PACKAGE_SEL_RESET = 0x0`.
-            0x004 => 0x0000_0000,
-            // PLATFORM: live RP2354 silicon reads 0 (V12 Stage 3,
-            // probe E46410955F614129). The pico-sdk header
-            // `SYSINFO_PLATFORM_RESET = 0x0` was right all along; V11
-            // Stage 1's "ASIC silicon expected to read bit 1" guess
-            // was unsourced and silicon disproved it.
-            0x008 => 0x0000_0000,
-            // GITREF_RP2350: placeholder until Stage 5 silicon pre-flight.
-            // Datasheet §12.11.4. SDK header does not define a RESET macro.
-            0x014 => 0x0000_0000,
-            _ => 0,
-        }
+// SYSINFO values measured on RP2350B A2. PACKAGE_SEL 0 denotes QFN80 (DS-4 §12.15.1).
+pub(crate) fn sysinfo_read(offset: u32) -> u32 {
+    match offset {
+        0x000 => 0x2000_4927, // CHIP_ID
+        0x004 | 0x008 => 0,   // PACKAGE_SEL, PLATFORM
+        0x014 => 0x5a09_d5a2, // GITREF_RP2350
+        _ => 0,
     }
+}
 
+impl Bus {
     // --- RESETS (0x40020000) ---
     pub(crate) fn resets_read(&self, offset: u32) -> u32 {
         match offset {
@@ -122,6 +74,21 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            for (index, block) in self.pio.iter_mut().enumerate() {
+                if self.resets_state & (1 << (super::RESET_PIO0 + index as u8)) != 0 {
+                    block.reset();
+                }
+            }
+            if self.is_held_in_reset_bit(super::RESET_DMA) {
+                self.dma.reset();
+            }
+            if self.is_held_in_reset_bit(super::RESET_IO_BANK0) {
+                self.io_bank0.reset();
+            }
+            if self.is_held_in_reset_bit(super::RESET_PADS_BANK0) {
+                self.pads_bank0.reset_registers();
+            }
+            self.update_psram_cs();
             if self.is_held_in_reset_bit(super::RESET_HSTX) {
                 self.hstx.reset();
             }
@@ -466,6 +433,36 @@ impl Bus {
         self.pll_usb_write_at(offset, val, alias, master_cycle);
     }
 
+    pub(crate) fn update_psram_cs(&mut self) {
+        let Some(pin) = self.psram_cs else { return };
+        let route = if self.io_bank0.routes_cs1(pin) && self.pads_bank0.can_drive(pin) {
+            Cs1::Connected
+        } else {
+            Cs1::Open {
+                quad: self.qmi.cs1_quad_read(),
+            }
+        };
+        if self.xip_cache.cs1 != route {
+            self.qmi.end_psram_command();
+            self.xip_cache.cs1 = route;
+            if let Some(qmi) = &mut self.xip_cache.qmi {
+                qmi.end_burst();
+            }
+            self.dma_cs1_run = None;
+            // A decoded opcode can bypass the next external read. Hardware cache lines survive.
+            self.pending_invalidation_regions |= super::invalidation_regions::XIP;
+        }
+    }
+
+    pub(super) fn bank0_write(&mut self, base: u32, offset: u32, value: u32, alias: u32) {
+        if base == super::IO_BANK0_BASE {
+            self.io_bank0.write32(offset, value, alias);
+        } else {
+            self.pads_bank0.write32(offset, value, alias);
+        }
+        self.update_psram_cs();
+    }
+
     // --- QMI (0x400D0000) --- QSPI memory interface
     pub(crate) fn qmi_write(&mut self, offset: u32, val: u32, alias: u32) {
         let hz = self.clock_tree.sys_clk_hz;
@@ -475,10 +472,18 @@ impl Bus {
         } else {
             &mut []
         };
-        let effects = self
-            .qmi
-            .write32(offset, val, alias, now, hz, flash, &mut self.psram);
+        let psram: &mut [u8] = match self.xip_cache.cs1 {
+            Cs1::Connected => &mut self.psram,
+            Cs1::Open { .. } => &mut [],
+        };
+        let effects = self.qmi.write32(offset, val, alias, now, hz, flash, psram);
+        if offset == crate::peripherals::qmi::M1_RFMT {
+            self.update_psram_cs();
+        }
         if effects.contents {
+            if let Some(qmi) = &mut self.xip_cache.qmi {
+                qmi.end_burst();
+            }
             self.pending_invalidation_regions |= super::invalidation_regions::XIP;
         }
         if effects.timing && self.xip_cache.timing.auto_qmi_timing {

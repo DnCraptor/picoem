@@ -21,9 +21,10 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `FLASH=4` | a flash chip on chip select 0: 1, 2, 4, 8 or 16 MB. It can be erased and programmed; the file is not changed |
 | `FLASH_FILE=FILE` | what the flash holds from one run to the next: read at the start if the file is there, the image over it, and written at the end |
 | `PSRAM=8` | a PSRAM chip on chip select 1: 2, 4, 8 or 16 MB |
+| `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
 | `SD=PATH` | an SD card on SPI0. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
 | `SD_BUS=PIO` | the card is at SCK 6, MOSI 7, MISO 4 for a firmware that drives it by a PIO program; `SPI0` if not given |
-| `TIMING=1` | wait states of the flash and the PSRAM, by the QMI registers. Without it each access of theirs costs what one of SRAM does |
+| `TIMING=1` | Model flash and PSRAM wait states from the QMI registers. The default omits these wait states. |
 | `SD_CS=5` | the GPIO of the card's chip select, 5 if not given |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
@@ -34,6 +35,24 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
 | `USB_SERIAL=PORT` | what is at the other end of the serial adapter in the USB port: a program at that TCP port of this computer |
 | `SERIAL=38:PORT` | the same for a UART of the chip: TX is GPIO 38, RX the next one |
+
+Use `PSRAM=8 PSRAM_CS=8` for the M2P2 or `PSRAM=8 PSRAM_CS=47` for the
+WeAct RP2350B board wired as in RP8086. The firmware must route function 9
+to the selected pad and enable its output. A disconnected chip does not
+answer the ID command or receive writes. Cached reads can still hit, so
+verify the wiring through the uncached window at `0x15000000`.
+
+With `TIMING=1`, the runner advances peripherals every system clock.
+This costs more host time. DMA reads can remain in flight while the CPU
+continues to run. The model tracks one outstanding beat at a time.
+
+Firmware writes to either window's TIMING, RFMT and
+WFMT registers change the cost of later transfers. The model uses the
+divider, command and address widths, suffix, dummy clocks, data width,
+DTR and the actual transfer size. It accounts for receive delay, chip
+select setup, hold, deselect, cooldown, maximum select and page breaks.
+Cache hits do not start a transfer. This estimates digital timing and
+does not predict whether a board can operate at a given clock rate.
 
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,

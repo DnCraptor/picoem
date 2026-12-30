@@ -1027,32 +1027,20 @@ fn s65_pwm_intr_byte_write_no_fault() {
     assert!(!bus.bus_fault(0), "PWM_INTR byte write must not fault");
 }
 
-// --- §6.5 IO_BANK0_INTR0..5 (Shape B) ---
-
 #[test]
-#[ignore = "TODO: un-ignore once io_bank0 INTR W1C semantics land (HLD §4.7 \
-            catalogue entry requires peripheral-side W1C, not just bus-side \
-            mask). Current model is plain RW storage per \
-            `io_bank0.rs:192-200` (\"W1C is a future enhancement\"). A \
-            no-fault-only test cannot distinguish correct from incorrect \
-            behaviour and is worse than an ignored one."]
-fn s65_io_bank0_intr0_byte_write_no_fault() {
+fn io_bank0_byte_write_replicates_and_clears_only_edges() {
     let mut bus = Bus::new();
-    clear_bf(&mut bus);
-    bus.write32(IO_BANK0_INTR0, 0x0000_1133, 0);
-    bus.write8(IO_BANK0_INTR0, 0x03, 0); // clear edge bits of GPIO 0
-    assert!(!bus.bus_fault(0));
-}
-
-#[test]
-#[ignore = "TODO: un-ignore once io_bank0 INTR W1C semantics land (HLD §4.7 \
-            catalogue entry requires peripheral-side W1C, not just bus-side \
-            mask). See companion test on INTR0."]
-fn s65_io_bank0_intr5_byte_write_no_fault() {
-    let mut bus = Bus::new();
-    clear_bf(&mut bus);
-    bus.write8(IO_BANK0_INTR5, 0x03, 0);
-    assert!(!bus.bus_fault(0));
+    for (first, intr) in [(0, IO_BANK0_INTR0), (40, IO_BANK0_INTR5)] {
+        for pin in first..first + 8 {
+            bus.write32(0x4002_8004 + pin * 8, 3 << 28, 0);
+        }
+        assert_eq!(bus.read32(intr, 0), 0xaaaa_aaaa);
+        bus.write8(intr + 1, 8, 0);
+        assert_eq!(bus.read32(intr, 0), 0xa2a2_a2a2);
+        bus.write16(intr + 2, 0x8080, 0);
+        assert_eq!(bus.read32(intr, 0), 0x2222_2222);
+        assert!(!bus.bus_fault(0));
+    }
 }
 
 // --- §6.5 SIO FIFO_ST (Shape B) ---
