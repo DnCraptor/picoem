@@ -66,7 +66,7 @@ pub const DOMAIN_PROC1: usize = 1;
 pub const DOMAIN_TIMER0: usize = 2;
 /// Domain index: TIMER1 — drives the TIMER1 peripheral's 1 µs counter.
 pub const DOMAIN_TIMER1: usize = 3;
-/// Domain index: WATCHDOG (not yet modelled — stored for firmware round-trip).
+/// Domain index of the watchdog tick generator.
 pub const DOMAIN_WATCHDOG: usize = 4;
 /// Domain index: RISCV (not yet modelled).
 pub const DOMAIN_RISCV: usize = 5;
@@ -103,10 +103,7 @@ pub struct Domain {
     /// number of ref_clks consumed; when it reaches `cycles` an edge
     /// fires and it wraps back by `cycles`.
     pub ref_clks: u32,
-    /// Pending edge count for this domain since the consumer last
-    /// drained it. Only the TIMER0 / TIMER1 domains have a real
-    /// consumer today; others leave their edges to accumulate until
-    /// saturating (see [`Domain::add_edges`]).
+    /// Edges since the last peripheral update.
     pub pending_edges: u32,
 }
 
@@ -202,6 +199,10 @@ impl TicksRegs {
             self.ref_remainder %= sys;
             self.advance_all(ref_clks as u32);
         }
+    }
+
+    pub(crate) fn take_watchdog_edges(&mut self) -> u32 {
+        std::mem::take(&mut self.domains[DOMAIN_WATCHDOG].pending_edges)
     }
 
     /// Drain and return pending edges from the TIMER0 domain.

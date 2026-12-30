@@ -209,6 +209,12 @@ fn run_console(
         emu.step_quantum = quantum.min(remaining as u32);
         let before = emu.cycles();
         let advanced = emu.step().map_err(|e| format!("{e:?}"))? - before;
+        if emu.bus.watchdog_reboot_pending() {
+            outside.collect(emu);
+            emu.reset();
+            collected = 0;
+            eprintln!("\nrp2350-run: watchdog reboot");
+        }
         // The peripheral clocks use the frequency at the end of each quantum.
         let current_hz = emu.sys_clk_hz();
         if current_hz != hz {

@@ -318,6 +318,11 @@ impl XipCache {
         self.dirty_evictions
     }
 
+    pub(crate) fn reset_control(&mut self) {
+        const XIP_CTRL_RESET: u32 = 0x83;
+        self.ctrl = XIP_CTRL_RESET;
+    }
+
     pub fn reset_counters(&mut self) {
         self.ctr_hit = 0;
         self.ctr_acc = 0;

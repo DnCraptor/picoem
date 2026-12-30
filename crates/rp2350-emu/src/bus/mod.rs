@@ -400,11 +400,7 @@ pub struct Bus {
     /// per `Bus` instance, so firmware or tests that hammer an
     /// unmodelled peripheral don't drown the trace.
     pub(crate) warned_addrs: std::collections::HashSet<u32>,
-    /// Watchdog reset requested flag (HLD V5 §7.D.3). Set by the
-    /// WATCHDOG peripheral when its countdown fires; polled by the CPU
-    /// step loop (wiring lands with the WATCHDOG peripheral itself).
-    /// Kept here so that landing order §10 step 3a does not re-touch
-    /// `Bus`.
+    /// The host can inspect a watchdog event before applying the selected reset.
     pub(crate) watchdog_reset_requested: bool,
     /// Whether flash (XIP) content has been loaded.
     pub(crate) flash_loaded: bool,
@@ -1187,6 +1183,9 @@ impl Bus {
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
         self.ticks.advance_sys(sys_clks, &self.clock_tree);
+        if self.watchdog.advance(self.ticks.take_watchdog_edges()) {
+            self.set_watchdog_reset();
+        }
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks
@@ -1283,13 +1282,6 @@ impl Bus {
             self.dma.route_irqs(&self.atomics);
         }
 
-        // WATCHDOG countdown — one cycle per `tick_peripherals` invocation
-        // (HLD V5 §7.D.3). Simplification: not scaled by `sys_clks`; the
-        // granularity matches the paced step-quantum tick loop closely
-        // enough for the LOAD=100 / fire-within-130-cycles test bound.
-        if self.watchdog.tick() {
-            self.set_watchdog_reset();
-        }
     }
 
     /// Raise the IRQ lines encoded in `bits` via `assert_irq_shared`.
@@ -1359,9 +1351,7 @@ impl Bus {
     }
 
     /// Request a system-wide watchdog reset (HLD V5 §7.D.3). Called by
-    /// the WATCHDOG peripheral when its countdown fires. The CPU step
-    /// loop polls [`Self::watchdog_reset_requested`] before instruction
-    /// fetch and reseeds state + jumps to the reset vector on true.
+    /// the watchdog on a timeout or software trigger.
     pub fn set_watchdog_reset(&mut self) {
         self.watchdog_reset_requested = true;
     }
@@ -1369,6 +1359,12 @@ impl Bus {
     /// Returns true if a watchdog reset has been requested.
     pub fn watchdog_reset_requested(&self) -> bool {
         self.watchdog_reset_requested
+    }
+
+    /// The SDK resets the processors and the switched peripherals together.
+    /// A subsystem-only reset must not restart the whole chip.
+    pub fn watchdog_reboot_pending(&self) -> bool {
+        self.watchdog_reset_requested && self.psm.watchdog_resets_system()
     }
 
     /// Clear the watchdog-reset flag.

@@ -99,6 +99,23 @@ impl Default for Qmi {
 }
 
 impl Qmi {
+    pub(crate) fn reset_controller(&mut self, now: u64) {
+        // A warm MCU reset does not power-cycle the external chips.
+        let mut flash = std::mem::take(&mut self.flash);
+        flash.busy_until = flash.busy_until.saturating_sub(now);
+        flash.bytes.clear();
+        flash.count = 0;
+        let psram = Psram {
+            quad: self.psram.quad,
+            ..Psram::default()
+        };
+        *self = Self {
+            flash,
+            psram,
+            ..Self::default()
+        };
+    }
+
     /// The registers as they are, for the threaded runtime.
     pub fn regs(&self) -> [u32; WORDS] {
         self.regs

@@ -513,10 +513,31 @@ impl Emulator {
         // that pre-Stage-1 touched the now-deleted Bus fields.
         atomics.reset();
         self.bus.clear_warned_addrs();
+        let watchdog_reset = self.bus.watchdog_reboot_pending();
+        if watchdog_reset {
+            self.bus.watchdog.watchdog_reset();
+            for uart in &mut self.bus.uart {
+                uart.reset();
+            }
+            for spi in &mut self.bus.spi {
+                spi.reset();
+            }
+            for i2c in &mut self.bus.i2c {
+                i2c.reset();
+            }
+            self.bus.adc.reset();
+            self.bus.pwm.reset();
+            self.bus.psm = crate::peripherals::psm::Psm::new();
+            self.bus.xip_stream = Default::default();
+            self.bus.qmi.reset_controller(self.clock.cycles);
+            self.bus.xip_cache.reset_control();
+            if self.bus.xip_cache.timing.auto_qmi_timing {
+                self.bus.sync_xip_timing_from_qmi();
+            }
+        } else {
+            self.bus.watchdog.post_reset();
+        }
         self.bus.clear_watchdog_reset();
-        // WATCHDOG SCRATCH0..7 survive reset by datasheet (§4.7); the
-        // rest of the block (CTRL / TIME / LOAD / REASON) quiesces.
-        self.bus.watchdog.post_reset();
         // SHA-256 accumulator quiesces on reset (HLD V5 §7.D.6). OTP
         // fuse state and TRNG counter intentionally persist across reset
         // — OTP is physical silicon state, and a persistent counter still
@@ -535,10 +556,6 @@ impl Emulator {
         self.bus.powman.reset();
         // Threading: PPB is per-core (not on the bus); the `cs[i].reset()`
         // / `CortexM33::new` path above already resets both cores' PPBs.
-        // HLD V5 §5.7: post-bootrom RESETS state — peripherals
-        // released by pico-sdk `runtime_init_bootrom_reset` start
-        // deasserted. The emulator never runs the bootrom; we seed
-        // the post-bootrom state directly.
         self.bus.resets_state = crate::bus::RESETS_POST_BOOTROM;
         self.bus.ticks.reset();
         self.bus.timer0.reset();
@@ -555,16 +572,15 @@ impl Emulator {
         }
         self.bus.gpio_in.store(0, Ordering::Relaxed);
         self.bus.gpio_in_hi.store(0, Ordering::Relaxed);
-        // External-input stimulus (harness-owned pin forcing) survives
-        // reset only if the harness re-applies it post-reset. Clearing
-        // here matches the real-silicon model: any host stimulus must
-        // be re-asserted after a chip reset.
-        self.bus.gpio_external_in.store(0, Ordering::Relaxed);
-        self.bus.gpio_external_mask = 0;
-        self.bus.gpio_external_in_hi.store(0, Ordering::Relaxed);
-        self.bus.gpio_external_mask_hi = 0;
-        self.bus.gpio_wired = 0;
-        self.bus.gpio_wired_level = 0;
+        // A software reboot leaves external wiring and attached devices in place.
+        if !watchdog_reset {
+            self.bus.gpio_external_in.store(0, Ordering::Relaxed);
+            self.bus.gpio_external_mask = 0;
+            self.bus.gpio_external_in_hi.store(0, Ordering::Relaxed);
+            self.bus.gpio_external_mask_hi = 0;
+            self.bus.gpio_wired = 0;
+            self.bus.gpio_wired_level = 0;
+        }
 
         // Drop PLL lock-arm state so a post-reset power-up re-arms the
         // counter against the freshly-zeroed master cycle. Mirrors the
@@ -775,7 +791,7 @@ impl Emulator {
 
     /// Something outside holds the pins in `mask` at `level` while the chip
     /// does not drive them, stronger than the pads' own pulls; bit `n` is GPIO
-    /// `n`. A reset takes it off. Not modelled by the threaded runtime.
+    /// `n`. A watchdog reboot preserves the wiring. Serial runtime only.
     pub fn gpio_wire(&mut self, mask: u64, level: u64) {
         self.bus.gpio_wired = mask;
         self.bus.gpio_wired_level = level;

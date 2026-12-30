@@ -1,50 +1,9 @@
-//! RP2350 WATCHDOG peripheral — HLD V5 §7.D.3.
-//!
-//! # Register map (datasheet §4.7)
-//!
-//! | Offset | Name        | Access | Notes                              |
-//! |--------|-------------|--------|------------------------------------|
-//! | `0x00` | `CTRL`      | RW     | `ENABLE` (bit 30), `PAUSE_JTAG` (bit 24), `PAUSE_DBG0` (bit 25), `PAUSE_DBG1` (bit 26), `TRIGGER` (bit 31), `TIME[23:0]` countdown (RO mirror). |
-//! | `0x04` | `LOAD`      | W      | Sets countdown. Reads as the last LOAD value (harmless). |
-//! | `0x08` | `REASON`    | RO     | Force / timer reason bits. Stubbed; V5 does not decode. |
-//! | `0x0C` | `SCRATCH0`  | RW     | Persistent across reset.           |
-//! | `0x10` | `SCRATCH1`  | RW     |                                    |
-//! | `0x14` | `SCRATCH2`  | RW     |                                    |
-//! | `0x18` | `SCRATCH3`  | RW     |                                    |
-//! | `0x1C` | `SCRATCH4`  | RW     |                                    |
-//! | `0x20` | `SCRATCH5`  | RW     |                                    |
-//! | `0x24` | `SCRATCH6`  | RW     |                                    |
-//! | `0x28` | `SCRATCH7`  | RW     |                                    |
-//!
-//! There is **no `TICK` register** on RP2350 — that moved to the
-//! TICKS peripheral. Firmware reaching for the RP2040 `WATCHDOG_TICK`
-//! offset hits the Bus HashMap fallthrough (warn-once).
-//!
-//! # Countdown model
-//!
-//! Simplification: one [`WatchdogRegs::tick`] call advances the
-//! countdown by one cycle. The Bus calls `tick()` once per
-//! `Bus::tick_peripherals` invocation — i.e. once per quantum's
-//! `sys_clks` advance. Good enough for the LOAD=100 fire-within-130-
-//! cycles test; firmware that cares about precise countdown rate
-//! programs TICKS explicitly and the warn-once will flag divergence.
-//!
-//! When `ENABLE == 1`, no `PAUSE_*` bit is set, and `TIME` reaches 0,
-//! the peripheral latches a reset request via
-//! [`crate::bus::Bus::set_watchdog_reset`]. Pausing: if **any** of
-//! `PAUSE_JTAG` / `PAUSE_DBG0` / `PAUSE_DBG1` is set, the countdown
-//! holds (the emulator has no debug state, so "pause bit set" == "hold").
-//!
-//! # Base address
-//!
-//! `WATCHDOG_BASE = 0x400D_8000` — pico-sdk RP2350 layout
-//! (`hardware_regs/watchdog.h`). This differs from RP2040's
-//! `0x4005_8000` (which is PLL_USB on RP2350). If silicon differs, the
-//! warn-once at the Bus dispatch catches it.
+//! RP2350 watchdog, clocked by TICKS.WATCHDOG (DS-4 §8.5 and §12.9).
+//! A force or timeout requests a reset. PSM.WDSEL selects the affected blocks.
+//! The eight scratch words survive a warm reset.
 
 use super::apply_alias_rmw;
 
-/// WATCHDOG base. See module doc for the pico-sdk layout reference.
 pub const WATCHDOG_BASE: u32 = 0x400D_8000;
 
 const CTRL_OFFSET: u32 = 0x00;
@@ -63,9 +22,9 @@ const CTRL_PAUSE_MASK: u32 = (1 << 24) | (1 << 25) | (1 << 26);
 /// `TIME[23:0]` mirror field in CTRL (read-only).
 const CTRL_TIME_MASK: u32 = 0x00FF_FFFF;
 
-/// Mask of CTRL bits that firmware owns (everything except TIME[23:0],
-/// which the peripheral overlays on read).
-const CTRL_WRITABLE_MASK: u32 = !CTRL_TIME_MASK;
+const CTRL_WRITABLE_MASK: u32 = CTRL_ENABLE_BIT | CTRL_PAUSE_MASK | CTRL_TRIGGER_BIT;
+const REASON_TIMER: u32 = 1;
+const REASON_FORCE: u32 = 2;
 
 /// WATCHDOG register block.
 pub struct WatchdogRegs {
@@ -73,20 +32,16 @@ pub struct WatchdogRegs {
     ctrl: u32,
     /// Current countdown value (24-bit).
     time: u32,
-    /// Last LOAD value (for completeness; writing LOAD reloads `time`).
-    load: u32,
-    /// REASON register. Stubbed to 0 in V5.
     reason: u32,
-    /// SCRATCH0..7 — persist across watchdog-reset per the datasheet.
+    /// The SDK keeps boot requests here across watchdog resets.
     scratch: [u32; SCRATCH_COUNT],
 }
 
 impl WatchdogRegs {
     pub fn new() -> Self {
         Self {
-            ctrl: 0,
+            ctrl: CTRL_PAUSE_MASK,
             time: 0,
-            load: 0,
             reason: 0,
             scratch: [0u32; SCRATCH_COUNT],
         }
@@ -96,7 +51,7 @@ impl WatchdogRegs {
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {
             CTRL_OFFSET => (self.ctrl & CTRL_WRITABLE_MASK) | (self.time & CTRL_TIME_MASK),
-            LOAD_OFFSET => self.load,
+            LOAD_OFFSET => 0,
             REASON_OFFSET => self.reason,
             _ if Self::is_scratch(offset) => {
                 let idx = Self::scratch_index(offset);
@@ -118,19 +73,16 @@ impl WatchdogRegs {
                 // TRIGGER is write-1-to-fire, self-clearing semantically.
                 let trigger = (staged & CTRL_TRIGGER_BIT) != 0;
                 self.ctrl = staged & !CTRL_TRIGGER_BIT;
+                if trigger {
+                    self.reason = REASON_FORCE;
+                }
                 trigger
             }
             LOAD_OFFSET => {
-                // LOAD always plain-writes; reloads countdown into TIME.
-                self.load = value & CTRL_TIME_MASK;
-                self.time = self.load;
+                self.time = value & CTRL_TIME_MASK;
                 false
             }
-            REASON_OFFSET => {
-                // RO in practice; accept alias-clear for firmware W1C if any.
-                apply_alias_rmw(&mut self.reason, value, alias);
-                false
-            }
+            REASON_OFFSET => false,
             _ if Self::is_scratch(offset) => {
                 let idx = Self::scratch_index(offset);
                 apply_alias_rmw(&mut self.scratch[idx], value, alias);
@@ -140,36 +92,34 @@ impl WatchdogRegs {
         }
     }
 
-    /// Advance the countdown by one cycle. Returns `true` when the
-    /// countdown has just hit zero while `ENABLE` was set and no
-    /// `PAUSE_*` bit is held — the caller (`Bus::tick_peripherals`)
-    /// converts this into a [`crate::bus::Bus::set_watchdog_reset`] call.
+    /// Advance one tick from the watchdog clock generator.
     #[must_use]
     pub fn tick(&mut self) -> bool {
-        if self.ctrl & CTRL_ENABLE_BIT == 0 {
-            return false;
-        }
-        if self.ctrl & CTRL_PAUSE_MASK != 0 {
-            return false;
-        }
-        if self.time == 0 {
-            // Already fired / not loaded. No re-fire until reloaded.
-            return false;
-        }
-        self.time = self.time.saturating_sub(1);
-        self.time == 0
+        self.advance(1)
     }
 
-    /// Clear the reset-firing state after the Bus has processed a
-    /// watchdog-reset. Preserves SCRATCH0..7 (datasheet §4.7 — they
-    /// survive a WDT reset). Clears countdown and `ENABLE` so the
-    /// post-reset firmware sees a known-quiescent watchdog.
+    #[must_use]
+    pub(crate) fn advance(&mut self, ticks: u32) -> bool {
+        // PAUSE_DBG and PAUSE_JTAG require a debug event. The guest runs without a probe.
+        if self.ctrl & CTRL_ENABLE_BIT == 0 || self.time == 0 {
+            return false;
+        }
+        self.time = self.time.saturating_sub(ticks);
+        if self.time == 0 {
+            self.reason = REASON_TIMER;
+            return true;
+        }
+        false
+    }
+
     pub fn post_reset(&mut self) {
-        self.ctrl = 0;
-        self.time = 0;
-        self.load = 0;
+        self.watchdog_reset();
         self.reason = 0;
-        // scratch[] preserved intentionally.
+    }
+
+    pub(crate) fn watchdog_reset(&mut self) {
+        self.ctrl = CTRL_PAUSE_MASK;
+        self.time = 0;
     }
 
     #[inline]
@@ -234,17 +184,21 @@ mod tests {
     }
 
     #[test]
-    fn pause_bit_halts_countdown() {
+    fn pause_on_debug_is_not_a_debug_event() {
         let mut wd = WatchdogRegs::new();
-        let _ = wd.write32(LOAD_OFFSET, 100, 0);
-        let _ = wd.write32(CTRL_OFFSET, CTRL_ENABLE_BIT | (1 << 25), 0); // PAUSE_DBG0
-        for _ in 0..200 {
-            assert!(
-                !wd.tick(),
-                "fire should not occur while a PAUSE_* bit is set"
-            );
-        }
-        assert_eq!(wd.read32(CTRL_OFFSET) & CTRL_TIME_MASK, 100);
+        assert_eq!(wd.read32(CTRL_OFFSET), 0x0700_0000);
+        assert!(!wd.write32(LOAD_OFFSET, 100, 0));
+        assert_eq!(wd.read32(LOAD_OFFSET), 0);
+        assert!(!wd.write32(CTRL_OFFSET, CTRL_ENABLE_BIT, 2));
+        assert!(!wd.advance(99));
+        assert!(wd.advance(4));
+        assert!(!wd.advance(1));
+        wd.watchdog_reset();
+        assert_eq!(wd.read32(REASON_OFFSET), REASON_TIMER);
+        assert!(!wd.write32(REASON_OFFSET, u32::MAX, 0));
+        assert_eq!(wd.read32(REASON_OFFSET), REASON_TIMER);
+        wd.post_reset();
+        assert_eq!(wd.read32(REASON_OFFSET), 0);
     }
 
     #[test]
@@ -281,5 +235,6 @@ mod tests {
         );
         // TRIGGER is self-clearing.
         assert_eq!(wd.read32(CTRL_OFFSET) & CTRL_TRIGGER_BIT, 0);
+        assert_eq!(wd.read32(REASON_OFFSET), REASON_FORCE);
     }
 }

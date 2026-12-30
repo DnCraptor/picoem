@@ -54,6 +54,13 @@ select setup, hold, deselect, cooldown, maximum select and page breaks.
 Cache hits do not start a transfer. This estimates digital timing and
 does not predict whether a board can operate at a given clock rate.
 
+The runner honors SDK watchdog restarts through the boot ROM when
+PSM.WDSEL selects both cores and the peripheral reset controller.
+The watchdog uses the TICKS divider. SRAM, watchdog scratch words,
+external memories and attached devices survive the reboot. A script
+can wait for a second banner without starting another process. Selective
+domain resets and a ROM request to enter BOOTSEL remain separate cases.
+
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,
 GPIO 9 to 11 with `PWM`.
