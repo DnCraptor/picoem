@@ -20302,7 +20302,10 @@ mod stage7_dma_coverage {
         assert_eq!(bus.read32(DMA_BASE + 0x18, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x2C, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x34, 0), 0x2222);
-        // AL1_TRANS_COUNT_TRIG (0x1C).
+        // Every alias reads the live count. Only the trigger copies the reload count.
+        assert_eq!(bus.read32(DMA_BASE + 0x1c, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + 0x804, 0), 5);
+        bus.write32(DMA_BASE + 0x0c, COPY_WORDS, 0);
         assert_eq!(bus.read32(DMA_BASE + 0x1C, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x24, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x38, 0), 5);
@@ -28345,14 +28348,7 @@ mod stage3_dma_residue {
     //! arbitration corners (no-busy, multi-busy, halted-channel skip),
     //! the DMA-internal pacing-timer guards (`X==0 || Y==0`), the
     //! self-chain / out-of-range / reload=0 chain bypasses, the
-    //! warn-once latches reached via `CTRL_TRIG` (not just `AL1_CTRL`),
-    //! and the alias=1/2/3 paths on per-channel registers.
-    //!
-    //! These tests poke MMIO via `Bus::{read32,write32}` rather than
-    //! talking to `Dma` directly when the goal is end-to-end behaviour;
-    //! they fall through to direct `Dma::write32` only for the
-    //! warn-once helpers (so the channel index in the warn metadata
-    //! is observable). Append-only: no production code is touched.
+    //! byte swapping, channel priority, and register aliases.
     use crate::bus::Bus;
     use crate::dma::{DMA_BASE, Dma, NUM_CHANNELS};
     use crate::dreq::{DREQ_FORCE, DREQ_TIMER0, DREQ_UART0_TX};
@@ -28449,14 +28445,8 @@ mod stage3_dma_residue {
         assert!(bus.dma.is_idle());
     }
 
-    /// Two channels ready in the same tick — Stage 7 semantics: each
-    /// fires its own bus access in low-to-high index order within
-    /// the same tick (start-of-tick DREQ snapshot, no early break).
-    /// Pre-Stage-7 only the lowest-index channel fired per tick; the
-    /// regression that surfaced after the GlueDma cleanup against the
-    /// OneROM full-system smoke (CH0 and CH1 paced on the same DREQ).
     #[test]
-    fn fixed_priority_lower_index_wins() {
+    fn one_transfer_per_clock_for_two_ready_channels() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.write32(0x2000_0100, 0xA001, 0);
@@ -28471,16 +28461,11 @@ mod stage3_dma_residue {
         // Trigger both via CTRL_TRIG.
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c0, 0);
         bus.write32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, c5, 0);
-        // One tick — both channels fire (low-to-high) and complete.
         bus.tick_dma();
-        let r0 = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        let r5 = bus.read32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, 0);
-        assert_eq!(r0 & CTRL_BUSY, 0, "channel 0 must complete in this tick");
-        assert_eq!(
-            r5 & CTRL_BUSY,
-            0,
-            "channel 5 must also complete in the same tick (Stage 7)"
-        );
+        assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_ne!(bus.read32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(0x2000_0400, 0), 0);
+        bus.tick_dma();
         assert_eq!(bus.read32(0x2000_0300, 0), 0xA001);
         assert_eq!(bus.read32(0x2000_0400, 0), 0xB005);
     }
@@ -28612,20 +28597,6 @@ mod stage3_dma_residue {
         assert_eq!(r & CTRL_BUSY, 0);
     }
 
-    /// `chain_to >= NUM_CHANNELS` is masked at field-decode (4-bit
-    /// field, max 15). With `chain_to = 15` and ch_idx=0, the
-    /// `chain_to < NUM_CHANNELS` guard is true (15 < 16). Ch15 must
-    /// have non-zero reload to actually arm — pre-program it with
-    /// reload=1, and verify it fires.
-    ///
-    /// Stage 7 semantics: CH0 fires at iteration i=0 and chain-arms
-    /// CH15; the same tick's loop continues low-to-high and CH15
-    /// fires when iteration reaches i=15 (start-of-tick DREQ snapshot
-    /// + TREQ=63 force = always ready). Both CH0 and CH15 complete in
-    /// the same `tick_dma()` call. Pre-Stage-7 the loop `break`'d
-    /// after CH0 and CH15 was observed BUSY-but-not-fired between
-    /// ticks; the new oracle is "destination has the data after one
-    /// tick".
     #[test]
     fn chain_to_fifteen_arms_target() {
         let mut bus = Bus::new();
@@ -28639,8 +28610,10 @@ mod stage3_dma_residue {
         let c0 = ctrl(true, 2, false, false, DREQ_FORCE, 15, 0, false);
         program(&mut bus, 0, 0x2000_0100, 0x2000_0200, 1, c0);
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c0, 0);
-        bus.tick_dma(); // ch0 completes, chains to 15, ch15 fires same tick.
-        // Both destinations populated.
+        bus.tick_dma();
+        assert_ne!(bus.read32(DMA_BASE + 15 * 0x40 + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(0x2000_0400, 0), 0);
+        bus.tick_dma();
         assert_eq!(bus.read32(0x2000_0200, 0), 0x1A_1A1A, "ch0 transfer");
         assert_eq!(bus.read32(0x2000_0400, 0), 0x2B_2B2B, "ch15 transfer");
         // Both BUSY clear (both completed).
@@ -28764,45 +28737,43 @@ mod stage3_dma_residue {
         let mut dma = Dma::new();
         dma.write32(CH_TRANS_COUNT, 0xFF, 0);
         dma.write32(CH_TRANS_COUNT, 0x0F, 3); // CLR
-        assert_eq!(dma.channel(0).trans_count, 0xF0);
+        assert_eq!(dma.channel(0).trans_count, 0);
+        assert_eq!(dma.channel(0).trans_count_reload, 0xF0);
     }
 
-    /// CTRL_TRIG with `BSWAP` set fires the warn-once latch via the
-    /// `CTRL_TRIG` path (separate code path from `AL1_CTRL`). Issuing
-    /// the same write twice must still warn only once.
     #[test]
-    fn ctrl_trig_bswap_warn_fires_once() {
-        // Use the bus path so check_inert_ctrl_bits is reached via
-        // CTRL_TRIG, not just AL1_CTRL.
+    fn ctrl_trig_bswap_changes_the_word_written_to_memory() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         let c = ctrl(true, 2, true, true, DREQ_FORCE, 0, 0, false) | CTRL_BSWAP;
-        bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
-        bus.write32(DMA_BASE, 0x2000_0100, 0);
-        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(0x2000_0100, 0x6745_2301, 0);
+        program(&mut bus, 0, 0x2000_0100, 0x2000_0200, 1, c);
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c, 0);
-        // No assertion on stdout — the warn-once latch lives on the Dma
-        // struct itself; we just exercise the path so coverage records
-        // both arms of the inert-bits guard.
-        let r = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        // BSWAP is at bit 24 — masked out of CTRL_WRITABLE_MASK so the
-        // readback should NOT report BSWAP set. (Bit 24 is BSWAP — we
-        // only need to confirm the channel still arms.)
-        assert_ne!(r & CTRL_BUSY, 0);
+        assert_ne!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BSWAP, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(0x2000_0200, 0), 0x0123_4567);
     }
 
-    /// CTRL_TRIG with HIGH_PRIORITY set — same shape, separate latch.
     #[test]
-    fn ctrl_trig_high_priority_warn_fires_once() {
+    fn high_priority_round_serves_each_high_channel_then_one_low_channel() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
-        let c = ctrl(true, 2, true, true, DREQ_FORCE, 0, 0, false) | CTRL_HIGH_PRIORITY;
-        bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
-        bus.write32(DMA_BASE, 0x2000_0100, 0);
-        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
-        bus.write32(DMA_BASE + CH_CTRL_TRIG, c, 0);
-        let r = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        assert_ne!(r & CTRL_BUSY, 0);
+        let dst = 0x2000_0200;
+        for ch in [0, 2, 7, 15] {
+            let src = 0x2000_0100 + 4 * ch;
+            bus.write32(src, ch, 0);
+            let mut c = ctrl(true, 2, false, false, DREQ_FORCE, ch, 0, false);
+            if ch == 7 || ch == 15 {
+                c |= CTRL_HIGH_PRIORITY;
+            }
+            program(&mut bus, ch, src, dst, 2, c);
+        }
+        bus.write32(DMA_BASE + REG_MULTI_CHAN_TRIGGER, 0x8085, 0);
+        for expected in [7, 15, 0, 7, 15, 2, 0, 2] {
+            bus.tick_dma();
+            assert_eq!(bus.read32(dst, 0), expected);
+        }
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 0x8085);
     }
 
     // ------------------------------------------------------------------

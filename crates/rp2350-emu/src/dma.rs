@@ -19,16 +19,17 @@
 //! * `INTE0`/`INTE1`/`INTS0`/`INTS1`/`INTR`: per-channel enable masks.
 //!   `INTR` latches on transfer completion; `INTS0`/`INTS1` are W1C on
 //!   `INTR` bits. `DMA_IRQ_0` / `DMA_IRQ_1` on NVIC lines 10 / 11.
-//! * Fixed-priority arbitration: lowest channel index wins.
+//! * One transfer per clock. Each round gives all high-priority channels
+//!   a turn, then one low-priority channel.
+//! * Per-channel byte swap and address steps of -1, 0, 1 or 2 transfers.
+//! * Normal, self-triggering and endless transfer sequences.
+//! * A checksum sniffer for CRC-32, CRC-16-CCITT, parity and summation.
 //!
-//! ### Not in V1 (per HLD V5 §5.6)
+//! ### Limitations
 //!
-//! * CRC (`SNIFF_CTRL` registers — storage-only).
-//! * Sniff (`SNIFF_DATA` — storage-only).
-//! * Byte-swap (`BSWAP` bit) — field stored but ignored.
-//! * `HIGH_PRIORITY` two-tier arbitration.
-//! * `DMA_IRQ_2` / `DMA_IRQ_3`.
 //! * Read-error / write-error IRQs.
+//! * FIFO requests report readiness. The model can retain one such request
+//!   per channel. It does not simulate the bus FIFOs.
 //!
 //! ### Ordering contract
 //!
@@ -77,7 +78,11 @@ const CH_AL3_WRITE_ADDR: u32 = 0x34;
 const CH_AL3_TRANS_COUNT: u32 = 0x38;
 const CH_AL3_READ_ADDR_TRIG: u32 = 0x3C;
 
-// Per-channel debug registers — read-only (datasheet §12.6.6).
+const TRANS_COUNT_MASK: u32 = 0x0fff_ffff;
+const TRANS_TRIGGER_SELF: u32 = 1 << 28;
+const TRANS_ENDLESS: u32 = 0xf << 28;
+
+// Per-channel debug registers (datasheet §12.6.8.4).
 const CH_DBG_CTDREQ_OFFSET: u32 = 0x800;
 
 // Global registers (RP2350 datasheet §12.6.6).
@@ -146,19 +151,12 @@ const REG_N_CHANNELS: u32 = 0x468;
 //  bit 30     READ_ERROR  (W1C)
 //  bit 31     AHB_ERROR   (RO, OR of READ_ERROR | WRITE_ERROR)
 const CTRL_EN: u32 = 1 << 0;
-/// `HIGH_PRIORITY` flag — not modelled in V1 (flat priority; HLD V5 §5.6
-/// "Not in V1"). Used by [`Dma::check_inert_ctrl_bits`] for warn-once.
 const CTRL_HIGH_PRIORITY: u32 = 1 << 1;
 const CTRL_DATA_SIZE_SHIFT: u32 = 2;
 const CTRL_DATA_SIZE_MASK: u32 = 0x3 << CTRL_DATA_SIZE_SHIFT;
 const CTRL_INCR_READ: u32 = 1 << 4;
-/// `INCR_READ_REV` — stored but not modelled in V1 (reverse-increment not
-/// exercised by any V1 corpus scenario).
-#[allow(dead_code)]
 const CTRL_INCR_READ_REV: u32 = 1 << 5;
 const CTRL_INCR_WRITE: u32 = 1 << 6;
-/// `INCR_WRITE_REV` — stored but not modelled in V1.
-#[allow(dead_code)]
 const CTRL_INCR_WRITE_REV: u32 = 1 << 7;
 const CTRL_RING_SIZE_SHIFT: u32 = 8;
 const CTRL_RING_SIZE_MASK: u32 = 0xF << CTRL_RING_SIZE_SHIFT;
@@ -168,12 +166,7 @@ const CTRL_CHAIN_TO_MASK: u32 = 0xF << CTRL_CHAIN_TO_SHIFT;
 const CTRL_TREQ_SEL_SHIFT: u32 = 17;
 const CTRL_TREQ_SEL_MASK: u32 = 0x3F << CTRL_TREQ_SEL_SHIFT;
 const CTRL_IRQ_QUIET: u32 = 1 << 23;
-/// `BSWAP` (byte-swap) flag — not modelled in V1 (HLD V5 §5.6 "Not in
-/// V1"). Stored through CTRL RMW but ignored on transfer. Used by
-/// [`Dma::check_inert_ctrl_bits`] for warn-once.
 const CTRL_BSWAP: u32 = 1 << 24;
-/// `SNIFF_EN` — not modelled in V1 (no CRC). Stored but ignored.
-#[allow(dead_code)]
 const CTRL_SNIFF_EN: u32 = 1 << 25;
 const CTRL_BUSY: u32 = 1 << 26;
 // Bits [28:27] are reserved per RP2350 datasheet §12.6.6.
@@ -184,6 +177,14 @@ const CTRL_AHB_ERROR: u32 = 1u32 << 31;
 // (status / W1C), and the reserved bits [28:27].
 const CTRL_WRITABLE_MASK: u32 =
     !(CTRL_BUSY | CTRL_WRITE_ERROR | CTRL_READ_ERROR | CTRL_AHB_ERROR | (0x3 << 27));
+
+const SNIFF_EN: u32 = 1;
+const SNIFF_DMACH_SHIFT: u32 = 1;
+const SNIFF_CALC_SHIFT: u32 = 5;
+const SNIFF_BSWAP: u32 = 1 << 9;
+const SNIFF_OUT_REV: u32 = 1 << 10;
+const SNIFF_OUT_INV: u32 = 1 << 11;
+const SNIFF_CTRL_MASK: u32 = 0xfff;
 
 // Channel mask: 16 channels = bits [15:0].
 const CHANNEL_MASK: u32 = 0xFFFF;
@@ -254,17 +255,23 @@ impl DmaChannel {
         (self.ctrl & CTRL_RING_SEL) != 0
     }
 
-    /// Ring-wrap `addr` after bumping by `size` — preserves the top bits
-    /// outside the ring mask and wraps the low bits within
-    /// `(1 << ring)` bytes.
+    fn address_step(&self, size: u32, incr: u32, rev: u32) -> u32 {
+        match (self.ctrl & incr != 0, self.ctrl & rev != 0) {
+            (false, false) => 0,
+            (true, false) => size,
+            (false, true) => 2 * size,
+            (true, true) => size.wrapping_neg(),
+        }
+    }
+
     #[inline]
-    fn apply_ring(addr: u32, ring: u32, size: u32) -> u32 {
+    fn apply_ring(addr: u32, ring: u32, step: u32) -> u32 {
         if ring == 0 {
-            return addr.wrapping_add(size);
+            return addr.wrapping_add(step);
         }
         let mask = (1u32 << ring).wrapping_sub(1);
         let base = addr & !mask;
-        let low = (addr.wrapping_add(size)) & mask;
+        let low = addr.wrapping_add(step) & mask;
         base | low
     }
 }
@@ -323,21 +330,13 @@ pub struct Dma {
     /// One-cycle assertion flags set by the timer accumulator overflow.
     /// Consumed by the DREQ readiness check during the same `tick()`.
     timer_dreq_asserted: [bool; 4],
-    /// Requests that a channel has got from a wrapping PWM slice and not yet
-    /// used. The other DREQs are levels.
+    /// Unserved requests. PWM and timer pulses can accumulate.
     credits: [u8; NUM_CHANNELS],
+    /// High-priority channels that already issued a transfer this round.
+    high_served: u16,
+    next_low: u32,
     sniff_ctrl: u32,
     sniff_data: u32,
-    /// Warn-once latch for `CHn_CTRL.BSWAP` bit set on a channel
-    /// (HLD V5 §4.A2 site 1). Byte-swap is not modelled.
-    warned_bswap: [bool; NUM_CHANNELS],
-    /// Warn-once latch for `CHn_CTRL.HIGH_PRIORITY` bit set on a channel
-    /// (HLD V5 §4.A2 site 4). Two-tier priority is not modelled.
-    warned_high_priority: [bool; NUM_CHANNELS],
-    /// Warn-once latch for `SNIFF_CTRL.EN` first set (HLD V5 §4.A2 site 2).
-    warned_sniff_ctrl_en: bool,
-    /// Warn-once latch for first `SNIFF_DATA` write (HLD V5 §4.A2 site 3).
-    warned_sniff_data: bool,
     /// Test-only per-channel observable. Updated inside
     /// [`Self::issue_transfer`] atomically with the bus write that
     /// completes a transfer. See [`ChannelTransferEvent`] for the
@@ -374,12 +373,10 @@ impl Dma {
             timer_accum: [0; 4],
             timer_dreq_asserted: [false; 4],
             credits: [0; NUM_CHANNELS],
+            high_served: 0,
+            next_low: 0,
             sniff_ctrl: 0,
             sniff_data: 0,
-            warned_bswap: [false; NUM_CHANNELS],
-            warned_high_priority: [false; NUM_CHANNELS],
-            warned_sniff_ctrl_en: false,
-            warned_sniff_data: false,
             #[cfg(feature = "testing")]
             last_transfer_event: [ChannelTransferEvent {
                 push_count: 0,
@@ -499,7 +496,16 @@ impl Dma {
             REG_TIMER3 => self.timer[3],
             REG_MULTI_CHAN_TRIGGER => 0, // W1-only side-effect
             REG_SNIFF_CTRL => self.sniff_ctrl,
-            REG_SNIFF_DATA => self.sniff_data,
+            REG_SNIFF_DATA => {
+                let mut result = self.sniff_data;
+                if self.sniff_ctrl & SNIFF_OUT_REV != 0 {
+                    result = result.reverse_bits();
+                }
+                if self.sniff_ctrl & SNIFF_OUT_INV != 0 {
+                    result = !result;
+                }
+                result
+            }
             REG_FIFO_LEVELS => 0, // no bus-FIFO model
             REG_CHAN_ABORT => {
                 // Datasheet: reads return 1 while abort is in progress;
@@ -514,7 +520,7 @@ impl Dma {
                     let ch = ((offset - CH_DBG_CTDREQ_OFFSET) / 0x40) as usize;
                     let inner = (offset - CH_DBG_CTDREQ_OFFSET) % 0x40;
                     match inner {
-                        0 => 0, // CTDREQ — not modelled
+                        0 => u32::from(self.credits[ch]),
                         4 => self.channels[ch].trans_count_reload,
                         _ => 0,
                     }
@@ -534,6 +540,9 @@ impl Dma {
             return;
         }
         match offset {
+            CH_DBG_CTDREQ_OFFSET..=0xbff if offset % 0x40 == 0 => {
+                self.credits[((offset - CH_DBG_CTDREQ_OFFSET) / 0x40) as usize] = 0;
+            }
             REG_INTR => {
                 // INTR is primarily RO but W1C per datasheet.
                 let stored = apply_alias(self.intr, value, alias);
@@ -580,27 +589,16 @@ impl Dma {
                 }
             }
             REG_SNIFF_CTRL => {
-                let new = apply_alias(self.sniff_ctrl, value, alias);
-                // Warn-once on first SNIFF_CTRL.EN set (HLD V5 §4.A2 site 2).
-                if (new & 1) != 0 && !self.warned_sniff_ctrl_en {
-                    self.warned_sniff_ctrl_en = true;
-                    tracing::warn!("DMA SNIFF_CTRL.EN set; CRC sniff not modelled");
-                }
-                self.sniff_ctrl = new;
+                self.sniff_ctrl = apply_alias(self.sniff_ctrl, value, alias) & SNIFF_CTRL_MASK;
             }
-            REG_SNIFF_DATA => {
-                // Warn-once on first SNIFF_DATA write (HLD V5 §4.A2 site 3).
-                if !self.warned_sniff_data {
-                    self.warned_sniff_data = true;
-                    tracing::warn!("DMA SNIFF_DATA written; CRC sniff not modelled");
-                }
-                self.sniff_data = apply_alias(self.sniff_data, value, alias);
-            }
+            REG_SNIFF_DATA => self.sniff_data = apply_alias(self.sniff_data, value, alias),
             REG_CHAN_ABORT => {
                 let mask = apply_alias(0, value, alias) & CHANNEL_MASK;
                 for i in 0..NUM_CHANNELS {
                     if (mask >> i) & 1 != 0 {
                         self.channels[i].busy = false;
+                        self.channels[i].trans_count &= !TRANS_COUNT_MASK;
+                        self.credits[i] = 0;
                     }
                 }
             }
@@ -641,14 +639,13 @@ impl Dma {
             }
             CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 ch.trans_count_reload = apply_alias(ch.trans_count_reload, value, alias);
-                if !ch.busy {
-                    ch.trans_count = ch.trans_count_reload;
-                }
             }
             CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => {
                 let new = apply_alias(ch.ctrl, value, alias);
+                if (ch.ctrl ^ new) & CTRL_TREQ_SEL_MASK != 0 {
+                    self.credits[ch_idx] = 0;
+                }
                 ch.ctrl = new & CTRL_WRITABLE_MASK;
-                self.check_inert_ctrl_bits(ch_idx, new);
             }
             _ => return,
         }
@@ -663,37 +660,13 @@ impl Dma {
         }
     }
 
-    /// Warn-once per channel when firmware sets `CTRL.BSWAP` (bit 24)
-    /// or `CTRL.HIGH_PRIORITY` (bit 1) — inert registers inside the
-    /// modelled DMA peripheral (HLD V5 §4.A2 sites 1 & 4). Byte-swap
-    /// and two-tier priority are not modelled; storage round-trips
-    /// but transfer behaviour ignores these bits.
-    #[inline]
-    fn check_inert_ctrl_bits(&mut self, ch_idx: usize, ctrl: u32) {
-        if (ctrl & CTRL_BSWAP) != 0 && !self.warned_bswap[ch_idx] {
-            self.warned_bswap[ch_idx] = true;
-            tracing::warn!(
-                channel = ch_idx,
-                "DMA CHn_CTRL.BSWAP set; byte-swap not modelled"
-            );
-        }
-        if (ctrl & CTRL_HIGH_PRIORITY) != 0 && !self.warned_high_priority[ch_idx] {
-            self.warned_high_priority[ch_idx] = true;
-            tracing::warn!(
-                channel = ch_idx,
-                "DMA CHn_CTRL.HIGH_PRIORITY set; two-tier priority not modelled"
-            );
-        }
-    }
-
     fn trigger_channel(&mut self, ch_idx: usize) {
         let ch = &mut self.channels[ch_idx];
-        if ch.busy || ch.ctrl & CTRL_EN == 0 || ch.trans_count_reload == 0 {
+        if ch.busy || ch.ctrl & CTRL_EN == 0 {
             return;
         }
         ch.trans_count = ch.trans_count_reload;
-        ch.busy = true;
-        self.credits[ch_idx] = 0;
+        ch.busy = ch.trans_count & TRANS_COUNT_MASK != 0;
     }
 
     /// The PWM slices have wrapped so many times: a request each for every
@@ -713,36 +686,7 @@ impl Dma {
     // Per-cycle tick
     // -------------------------------------------------------------
 
-    /// Advance DMA by one system clock. Fires **every** ready channel
-    /// in low-to-high index order within this tick — not just the
-    /// lowest-index ready one.
-    ///
-    /// This is the silicon-correct semantic for workloads where
-    /// multiple channels are paced on a shared DREQ source (e.g.
-    /// OneROM programs CH0 and CH1 with the same `TREQ_SEL=12`,
-    /// `DREQ_PIO1_RX0`). Pre-Stage-7 the V1 fixed-priority
-    /// (lowest-index-wins) loop `break`'d after the first ready
-    /// channel; CH0 monopolised every DREQ pulse and CH1 starved
-    /// indefinitely. The GlueDma harness shim was masking the
-    /// regression by aborting both channels every cycle and pumping
-    /// CH1 manually; deleting GlueDma in Stage 5 exposed the bug.
-    ///
-    /// DREQ snapshot semantics: the DREQs are looked at **once**, at
-    /// tick start. Every channel that is busy then decides "ready"
-    /// against this start-of-tick state, even if an earlier channel's
-    /// bus access in the same tick would have changed the underlying
-    /// peripheral (e.g. CH0 draining an RX FIFO that CH1 is also paced
-    /// on). `busy` is re-fetched per iteration so a chain-fired channel
-    /// armed mid-tick by an earlier `issue_transfer` is observed
-    /// correctly; its DREQ is looked at then, after that transfer: the
-    /// request that the last word of the one has served is not there
-    /// for the first word of the other.
-    ///
-    /// Rationale: `wrk_journals/2026.05.06 - JRN - DMA Pacing Within
-    /// Step Quantum Implementation.md` § "Phase 2 — silicon
-    /// validation".
-    ///
-    /// Returns whether any channel transferred.
+    /// Advance the pacing timers and issue at most one transfer.
     pub fn tick(&mut self, bus: &mut Bus) -> bool {
         // DMA-internal timers (TREQ 59–62). Format: X[31:16]:Y[15:0],
         // rate = X/Y of sys_clk. Accumulator fires when accum >= Y.
@@ -763,52 +707,55 @@ impl Dma {
             }
         }
 
-        // HLD §4.5: skip arbitration when no channel is armed.
-        // Timers above must still tick because a future trigger arms a
-        // channel observing the running accumulator.
-        let mut busy = 0u16;
-        // Which of them are asked for a word now: all together, before a
-        // transfer changes a FIFO
-        let mut asked = 0u16;
-        for (i, ch) in self.channels.iter().enumerate().filter(|(_, ch)| ch.busy) {
-            busy |= 1 << i;
-            asked |= u16::from(self.is_asked(ch.treq_sel(), bus)) << i;
-        }
-        if busy == 0 {
-            return false;
-        }
-
-        let mut transferred = false;
-        for i in 0..NUM_CHANNELS {
-            // Re-fetch `busy` each iteration: an earlier channel's
-            // `issue_transfer` may have chain-armed a higher-index
-            // channel (CHAIN_TO), and that newly-armed channel is
-            // eligible to fire in the same tick, but not on the request
-            // that the earlier one's word has served.
-            if !self.channels[i].busy {
+        let mut high = 0u16;
+        let mut low = 0u16;
+        for (i, ch) in self.channels.iter().enumerate() {
+            if !ch.busy || ch.ctrl & CTRL_EN == 0 {
                 continue;
             }
-            let ready = self.credits[i] != 0
-                || if busy >> i & 1 != 0 {
-                    asked >> i & 1 != 0
+            let credits = &mut self.credits[i];
+            match ch.treq_sel() {
+                treq @ DREQ_TIMER0..=DREQ_TIMER3 => {
+                    let pulse = self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize];
+                    *credits = (*credits + u8::from(pulse)).min(MOST_CREDITS);
+                }
+                // The bus exposes FIFO readiness as a level. Retain a request
+                // across arbitration without counting the same word twice.
+                treq if bus.dreq(treq) => *credits = 1,
+                _ => {}
+            }
+            if *credits != 0 {
+                if ch.ctrl & CTRL_HIGH_PRIORITY != 0 {
+                    high |= 1 << i;
                 } else {
-                    self.is_asked(self.channels[i].treq_sel(), bus)
-                };
-            if ready {
-                self.credits[i] = self.credits[i].saturating_sub(1);
-                self.issue_transfer(i, bus);
-                transferred = true;
+                    low |= 1 << i;
+                }
             }
         }
-        transferred
-    }
 
-    /// Whether `treq` is up in this tick.
-    fn is_asked(&self, treq: u8, bus: &Bus) -> bool {
-        match treq {
-            DREQ_TIMER0..=DREQ_TIMER3 => self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize],
-            _ => bus.dreq(treq),
+        let mut pending = high & !self.high_served;
+        if pending == 0 {
+            self.high_served = 0;
+            // RP2350 starts the next round immediately when no low channel is ready.
+            if low == 0 {
+                pending = high;
+            }
         }
+        let index = if pending != 0 {
+            let i = pending.trailing_zeros();
+            self.high_served |= 1 << i;
+            i
+        } else if low != 0 {
+            let offset = low.rotate_right(self.next_low).trailing_zeros();
+            let i = (self.next_low + offset) % NUM_CHANNELS as u32;
+            self.next_low = i + 1;
+            i
+        } else {
+            return false;
+        } as usize;
+        self.credits[index] -= 1;
+        self.issue_transfer(index, bus);
+        true
     }
 
     /// A timer or a newly buffered XIP word can end an idle interval.
@@ -865,18 +812,40 @@ impl Dma {
         }
     }
 
+    fn sniff(&mut self, ch_idx: usize, value: u32, size: u32) {
+        let selected = (self.sniff_ctrl >> SNIFF_DMACH_SHIFT) & 0xf;
+        if self.sniff_ctrl & SNIFF_EN == 0 || selected != ch_idx as u32 {
+            return;
+        }
+
+        let calc = (self.sniff_ctrl >> SNIFF_CALC_SHIFT) & 0xf;
+        self.sniff_data = match calc {
+            0..=3 => {
+                let data = if self.sniff_ctrl & SNIFF_BSWAP != 0 {
+                    swap_bytes(value, size)
+                } else {
+                    value
+                };
+                sniff_crc(self.sniff_data, data, size, calc)
+            }
+            14 => (self.sniff_data ^ value.count_ones()) & 1,
+            // On RP2350 A2, SUM sees the channel swap but ignores the local swap.
+            15 => self.sniff_data.wrapping_add(value),
+            _ => self.sniff_data,
+        };
+    }
+
     fn issue_transfer(&mut self, ch_idx: usize, bus: &mut Bus) {
-        let (read_addr, write_addr, size, incr_read, incr_write, ring, ring_on_write) = {
-            let ch = &self.channels[ch_idx];
-            (
-                ch.read_addr,
-                ch.write_addr,
-                ch.transfer_size(),
-                (ch.ctrl & CTRL_INCR_READ) != 0,
-                (ch.ctrl & CTRL_INCR_WRITE) != 0,
-                ch.ring_size(),
-                ch.ring_on_write(),
-            )
+        let ch = &self.channels[ch_idx];
+        let read_addr = ch.read_addr;
+        let write_addr = ch.write_addr;
+        let size = ch.transfer_size();
+        let read_step = ch.address_step(size, CTRL_INCR_READ, CTRL_INCR_READ_REV);
+        let write_step = ch.address_step(size, CTRL_INCR_WRITE, CTRL_INCR_WRITE_REV);
+        let (read_ring, write_ring) = if ch.ring_on_write() {
+            (0, ch.ring_size())
+        } else {
+            (ch.ring_size(), 0)
         };
 
         // Issue one transfer. DMA-to-DMA transfers (read_addr or
@@ -889,7 +858,13 @@ impl Dma {
         // Real silicon's AHB carries DMA self-accesses to the DMA
         // peripheral the same as any other master would; this branch
         // emulates that.
-        let value = self.dma_routed_read(read_addr, size, bus);
+        let mut value = self.dma_routed_read(read_addr, size, bus);
+        if ch.ctrl & CTRL_BSWAP != 0 {
+            value = swap_bytes(value, size);
+        }
+        if ch.ctrl & CTRL_SNIFF_EN != 0 {
+            self.sniff(ch_idx, value, size);
+        }
         self.dma_routed_write(write_addr, value, size, bus);
 
         // Test-only push-event observable. Recorded inside
@@ -912,31 +887,29 @@ impl Dma {
 
         // Update addresses.
         let ch = &mut self.channels[ch_idx];
-        if incr_read {
-            ch.read_addr = if !ring_on_write {
-                DmaChannel::apply_ring(read_addr, ring, size)
-            } else {
-                read_addr.wrapping_add(size)
-            };
+        if read_step != 0 {
+            ch.read_addr = DmaChannel::apply_ring(read_addr, read_ring, read_step);
         }
-        if incr_write {
-            ch.write_addr = if ring_on_write {
-                DmaChannel::apply_ring(write_addr, ring, size)
-            } else {
-                write_addr.wrapping_add(size)
-            };
+        if write_step != 0 {
+            ch.write_addr = DmaChannel::apply_ring(write_addr, write_ring, write_step);
         }
 
-        // Consume one unit of trans_count.
-        ch.trans_count = ch.trans_count.saturating_sub(1);
-        if ch.trans_count == 0 {
+        let mode = ch.trans_count & !TRANS_COUNT_MASK;
+        if mode == TRANS_ENDLESS || !ch.busy {
+            return;
+        }
+        ch.trans_count -= 1;
+        if ch.trans_count & TRANS_COUNT_MASK == 0 {
             ch.busy = false;
-            if (ch.ctrl & CTRL_IRQ_QUIET) == 0 {
+            if ch.ctrl & CTRL_IRQ_QUIET == 0 {
                 self.intr |= 1u32 << ch_idx;
             }
             let chain_to = ch.chain_to() as usize;
-            if chain_to != ch_idx && chain_to < NUM_CHANNELS {
+            if chain_to != ch_idx {
                 self.trigger_channel(chain_to);
+            }
+            if mode == TRANS_TRIGGER_SELF {
+                self.trigger_channel(ch_idx);
             }
         }
     }
@@ -985,19 +958,15 @@ impl Dma {
     #[inline]
     fn dma_routed_write(&mut self, addr: u32, value: u32, size: u32, bus: &mut Bus) {
         if Self::is_dma_aperture(addr) {
-            // V1 DMA-to-DMA writes are word-only — every channel
-            // register is 32-bit and sub-word access on real silicon
-            // is unspecified for AHB-Lite slaves. If a corpus ever
-            // exercises narrow self-writes, expand here with the
-            // matching RMW path the peripheral bus uses.
-            debug_assert_eq!(
-                size, 4,
-                "DMA-to-DMA narrow transfer not modelled (size={size}, addr=0x{addr:08X})"
-            );
-            let canonical = addr & !0x3000;
-            let offset = canonical & 0x0000_0FFF;
+            // The DMA replicates narrow writes across all lanes (section 12.6).
+            let word = match size {
+                1 => value * 0x0101_0101,
+                2 => value * 0x0001_0001,
+                _ => value,
+            };
+            let offset = addr & 0x0ffc;
             let alias = (addr >> 12) & 3;
-            self.write32(offset, value, alias);
+            self.write32(offset, word, alias);
             // Mirror the cross-cutting work `Bus::write32` would have
             // done before reaching the DMA aperture dispatch.
             bus.invalidate_reservation_at(addr);
@@ -1030,6 +999,37 @@ impl Dma {
         if (self.intr | self.intf3) & self.inte3 != 0 {
             atomics.assert_irq_shared(IRQ_DMA_IRQ_3);
         }
+    }
+}
+
+fn sniff_crc(seed: u32, value: u32, size: u32, calc: u32) -> u32 {
+    // Align both CRCs to bit 31. The reflected modes reverse each input byte.
+    let (shift, polynomial) = if calc & 2 == 0 {
+        (0, 0x04c1_1db7)
+    } else {
+        (16, 0x1021 << 16)
+    };
+    let mut crc = seed << shift;
+    for &byte in &value.to_le_bytes()[..size as usize] {
+        let input = if calc & 1 == 0 {
+            byte
+        } else {
+            byte.reverse_bits()
+        };
+        crc ^= u32::from(input) << 24;
+        for _ in 0..8 {
+            let feedback = if crc >> 31 == 0 { 0 } else { polynomial };
+            crc = (crc << 1) ^ feedback;
+        }
+    }
+    crc >> shift
+}
+
+fn swap_bytes(value: u32, size: u32) -> u32 {
+    match size {
+        1 => value,
+        2 => u32::from((value as u16).swap_bytes()),
+        _ => value.swap_bytes(),
     }
 }
 
@@ -1274,7 +1274,8 @@ mod tests {
 
         assert_eq!(bus.read32(DMA_BASE, 0), 0x2000_1000);
         assert_eq!(bus.read32(DMA_BASE + 0x04, 0), 0x2000_2000);
-        assert_eq!(bus.read32(DMA_BASE + 0x08, 0), 42);
+        assert_eq!(bus.read32(DMA_BASE + 0x08, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + 0x804, 0), 42);
     }
 
     // ----------------------------------------------------------------
@@ -1498,9 +1499,6 @@ mod tests {
         let ctrl0 = make_ctrl(true, 2, true, true, 63, 1, 0, false);
         bus.write32(DMA_BASE + 0x0C, ctrl0, 0);
 
-        // Channel 1: pre-program (no trigger yet). Use TRANS_COUNT=2
-        // so post-Stage-7 chain-fires-in-same-tick still leaves CH1
-        // BUSY for the second-tick BUSY observation below.
         let src1: u32 = 0x2000_0300;
         let dst1: u32 = 0x2000_0400;
         for i in 0..2u32 {
@@ -1514,27 +1512,14 @@ mod tests {
         let ctrl1 = make_ctrl(true, 2, true, true, 63, 1, 0, false);
         bus.write32(DMA_BASE + 0x40 + 0x10, ctrl1, 0); // ch1 AL1_CTRL (no trigger)
 
-        // Tick once: CH0 completes, chains to CH1. Stage-7 onwards CH1
-        // also fires its first transfer in the same tick (low-to-high
-        // iteration with start-of-tick DREQ snapshot, TREQ=63 force =
-        // always ready). CH1 still has 1 transfer left → BUSY.
         bus.tick_dma();
-        assert_eq!(bus.read32(dst0, 0), 0xAAAA_0000, "CH0 transfer 1 lands");
-        assert_eq!(
-            bus.read32(dst1, 0),
-            0xBBBB_1110,
-            "CH1 chain-fires its first transfer in the same tick (Stage 7 semantics)"
-        );
+        assert_eq!(bus.read32(dst0, 0), 0xAAAA_0000);
+        assert_eq!(bus.read32(dst1, 0), 0);
+        assert_ne!(bus.read32(DMA_BASE + 0x40 + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
 
-        // ch1 should still be BUSY (1 transfer left of 2).
-        let ch1_ctrl = bus.read32(DMA_BASE + 0x40 + 0x0C, 0);
-        assert_ne!(
-            ch1_ctrl & CTRL_BUSY,
-            0,
-            "channel 1 must remain BUSY (TRANS_COUNT=2, 1 left)"
-        );
-
-        // Tick again: ch1 completes its second/final transfer.
+        bus.tick_dma();
+        assert_eq!(bus.read32(dst1, 0), 0xBBBB_1110);
+        assert_eq!(bus.read32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 0), 1);
         bus.tick_dma();
         assert_eq!(bus.read32(dst1 + 4, 0), 0xBBBB_1111, "CH1 transfer 2 lands");
 
@@ -2104,127 +2089,347 @@ mod tests {
     }
 
     // ----------------------------------------------------------------
-    // Inert-register warn-once tests (HLD V5 §4.A2 sites 1..=4).
+    // Transfer controls (RP2350 datasheet, section 12.6).
     // ----------------------------------------------------------------
 
-    use std::sync::{Arc, Mutex};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
+    #[test]
+    fn sniff_matches_rp2350_a2_for_all_widths_swaps_and_seeds() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let src = 0x2000_0100;
+        let dst = 0x2000_0200;
+        bus.write32(src, 0x6745_2301, 0);
+        bus.write32(src + 4, 0xefcd_ab89, 0);
 
-    #[derive(Default)]
-    struct CaptureSubscriber {
-        events: Arc<Mutex<Vec<String>>>,
-    }
+        for log in 0..3 {
+            let mut check = |calc: u32, seed: u32, results: [u32; 4]| {
+                for (swaps, expected) in results.into_iter().enumerate() {
+                    let mut sniff = SNIFF_EN | (calc << SNIFF_CALC_SHIFT);
+                    let mut ctrl = make_ctrl(true, log, true, true, DREQ_FORCE, 0, 0, false);
+                    if swaps & 2 != 0 {
+                        sniff |= SNIFF_BSWAP;
+                    }
+                    let mut first_word = 0x6745_2301;
+                    if swaps & 1 != 0 {
+                        ctrl |= CTRL_BSWAP;
+                        first_word = [0x6745_2301, 0x4567_0123, 0x0123_4567][log as usize];
+                    }
+                    bus.write32(DMA_BASE + REG_SNIFF_CTRL, sniff, 0);
+                    bus.write32(DMA_BASE + REG_SNIFF_DATA, seed, 0);
+                    bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+                    bus.write32(DMA_BASE + CH_WRITE_ADDR, dst, 0);
+                    bus.write32(DMA_BASE + CH_TRANS_COUNT, 8 >> log, 0);
+                    bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl | CTRL_SNIFF_EN, 0);
+                    bus.tick_dma_n(8 >> log);
+                    assert_eq!(bus.read32(dst, 0), first_word);
+                    for (flags, result) in [
+                        (0, expected),
+                        (SNIFF_OUT_REV, expected.reverse_bits()),
+                        (SNIFF_OUT_INV, !expected),
+                        (SNIFF_OUT_REV | SNIFF_OUT_INV, !expected.reverse_bits()),
+                    ] {
+                        bus.write32(DMA_BASE + REG_SNIFF_CTRL, sniff | flags, 0);
+                        assert_eq!(
+                            bus.read32(DMA_BASE + REG_SNIFF_DATA, 0),
+                            result,
+                            "calc={calc} size={log} seed={seed:#x} swaps={swaps} flags={flags:#x}",
+                        );
+                    }
+                }
+            };
 
-    struct FieldRecorder(String);
-    impl tracing::field::Visit for FieldRecorder {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write;
-            if !self.0.is_empty() {
-                self.0.push(' ');
+            // A2 measurements for the original, halfword-swapped and word-swapped input.
+            for (calc, seed, raw, half, word) in [
+                (0, 0x0000_0000, 0x60ea_655f, 0x6e99_731a, 0x727f_5f90),
+                (0, 0xffff_ffff, 0x09ee_de06, 0x079d_c843, 0x1b7b_e4c9),
+                (0, 0x1234_5678, 0x961b_3e7e, 0x9868_283b, 0x848e_04b1),
+                (1, 0x0000_0000, 0xe370_a7b2, 0xff96_8b38, 0xf1e5_9d7d),
+                (1, 0xffff_ffff, 0x8a74_1ceb, 0x9692_3061, 0x98e1_2624),
+                (1, 0x1234_5678, 0x1581_fc93, 0x0967_d019, 0x0714_c65c),
+                (2, 0x0000_0000, 0x0000_a955, 0x0000_f7d5, 0x0000_4ad5),
+                (2, 0xffff_ffff, 0x0000_986b, 0x0000_c6eb, 0x0000_7beb),
+                (2, 0x1234_5678, 0x0000_f536, 0x0000_abb6, 0x0000_16b6),
+                (3, 0x0000_0000, 0x0000_3c5a, 0x0000_815a, 0x0000_dfda),
+                (3, 0xffff_ffff, 0x0000_0d64, 0x0000_b064, 0x0000_eee4),
+                (3, 0x1234_5678, 0x0000_6039, 0x0000_dd39, 0x0000_83b9),
+            ] {
+                let swapped = [raw, half, word][log as usize];
+                check(calc, seed, [raw, swapped, swapped, raw]);
             }
-            let _ = write!(self.0, "{}={:?}", field.name(), value);
+            for seed in [0u32, u32::MAX, 0x1234_5678] {
+                check(14, seed, [seed & 1; 4]);
+                let normal = seed.wrapping_add([0x3c0, 0x2259c, 0x5712_ce8a][log as usize]);
+                let swapped = seed.wrapping_add([0x3c0, 0x19e24, 0x8acf_1356][log as usize]);
+                check(15, seed, [normal, swapped, normal, swapped]);
+            }
         }
     }
 
-    impl Subscriber for CaptureSubscriber {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
+    #[test]
+    fn sniffer_observes_only_enabled_blocks_and_keeps_the_raw_seed_across_chains() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let sniff = DMA_BASE + REG_SNIFF_CTRL;
+        let data = DMA_BASE + REG_SNIFF_DATA;
+        let src = 0x2000_0100;
+        let dst = 0x2000_0200;
+        bus.write32(src, 7, 0);
+        bus.write32(src + 4, 3, 0);
+        let ch1 = DMA_BASE + 0x40;
+        let ctrl0 = make_ctrl(true, 2, false, false, DREQ_FORCE, 1, 0, false);
+        let ctrl1 = make_ctrl(true, 2, false, false, DREQ_FORCE, 0, 0, false);
+        for (base, addr, ctrl) in [(DMA_BASE, src, ctrl0), (ch1, src + 4, ctrl1)] {
+            bus.write32(base + CH_READ_ADDR, addr, 0);
+            bus.write32(base + CH_WRITE_ADDR, dst, 0);
+            bus.write32(base + CH_TRANS_COUNT, 1, 0);
+            bus.write32(base + CH_AL1_CTRL, ctrl | CTRL_SNIFF_EN, 0);
         }
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
+        let sum1 = (15 << SNIFF_CALC_SHIFT) | (1 << SNIFF_DMACH_SHIFT);
+        bus.write32(sniff, sum1 | SNIFF_OUT_INV, 0);
+        bus.write32(data, 5, 0);
+        bus.write32(DMA_BASE + REG_MULTI_CHAN_TRIGGER, 1, 0);
+        bus.tick_dma_n(2);
+        assert_eq!(bus.read32(data, 0), !5);
+        bus.write32(sniff, sum1 | SNIFF_EN | SNIFF_OUT_INV, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(data, 0), !5);
+        bus.tick_dma();
+        assert_eq!(bus.read32(data, 0), !8);
+        bus.write32(ch1 + CH_AL1_CTRL, ctrl1, 0);
+        bus.tick_dma_n(2);
+        assert_eq!(bus.read32(data, 0), !8);
+        bus.write32(ch1 + CH_AL1_CTRL, ctrl1 | CTRL_SNIFF_EN, 0);
+        bus.tick_dma_n(2);
+        bus.write32(sniff, sum1, 0);
+        assert_eq!(bus.read32(data, 0), 11);
+
+        bus.write32(sniff, SNIFF_EN | (14 << SNIFF_CALC_SHIFT), 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(data, 0), 0);
+    }
+
+    #[test]
+    fn narrow_dma_writes_replicate_the_seed_across_all_lanes() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let src = 0x2000_0100;
+        bus.write32(src, 0x6745_2301, 0);
+        for (log, lane, seed) in [(0, 3, 0x0101_0101), (1, 2, 0x2301_2301)] {
+            let ctrl = make_ctrl(true, log, false, false, DREQ_FORCE, 0, 0, false);
+            bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+            let reg = DMA_BASE + REG_SNIFF_DATA + lane;
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, reg, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+            bus.tick_dma();
+            assert_eq!(bus.read32(DMA_BASE + REG_SNIFF_DATA, 0), seed);
         }
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut v = FieldRecorder(String::new());
-            event.record(&mut v);
-            let meta = event.metadata();
-            let line = format!("{} {} {}", meta.level(), meta.target(), v.0);
-            self.events.lock().unwrap().push(line);
+    }
+
+    #[test]
+    fn transfer_count_and_abort_match_rp2350_a2() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, false, true, 4, 0, 0, false);
+        let mut previous_mode = 0;
+        for mode in [0, TRANS_TRIGGER_SELF, TRANS_ENDLESS] {
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl & !CTRL_EN, 0);
+            bus.write32(DMA_BASE + CH_READ_ADDR, 0x5020_0020, 0);
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0100, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, mode | 5, 0);
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), previous_mode);
+            assert_eq!(bus.read32(DMA_BASE + 0x804, 0), mode | 5);
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+            bus.tick_dma();
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), mode | 5);
+            for value in [1, 2] {
+                bus.pio[0].push_rx(0, value);
+                bus.tick_dma();
+            }
+            let left = if mode == TRANS_ENDLESS { 5 } else { 3 };
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), mode | left);
+            assert_eq!(bus.read32(DMA_BASE + CH_WRITE_ADDR, 0), 0x2000_0108);
+            assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0), ctrl | CTRL_BUSY);
+            bus.write32(DMA_BASE + REG_CHAN_ABORT, 1, 0);
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), mode);
+            assert_eq!(bus.read32(DMA_BASE + 0x804, 0), mode | 5);
+            assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0), ctrl);
+            assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 0);
+            previous_mode = mode;
         }
-        fn enter(&self, _span: &Id) {}
-        fn exit(&self, _span: &Id) {}
-    }
-
-    fn count_warns_containing(events: &[String], needle: &str) -> usize {
-        events
-            .iter()
-            .filter(|line| line.starts_with("WARN"))
-            .filter(|line| line.contains(needle))
-            .count()
     }
 
     #[test]
-    fn bswap_warn_fires_once_per_channel() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            events: captured.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let mut dma = Dma::new();
-            // Two BSWAP-set writes on channel 3 — one warn.
-            dma.write32(3 * 0x40 + CH_AL1_CTRL, CTRL_BSWAP, 0);
-            dma.write32(3 * 0x40 + CH_AL1_CTRL, CTRL_BSWAP, 0);
-            // One BSWAP-set write on channel 7 — separate warn.
-            dma.write32(7 * 0x40 + CH_AL1_CTRL, CTRL_BSWAP, 0);
-        });
-        let events = captured.lock().unwrap();
-        let matches = count_warns_containing(&events, "BSWAP");
-        assert_eq!(
-            matches, 2,
-            "expected one BSWAP warn per affected channel; got {} in {:?}",
-            matches, *events
-        );
+    fn trigger_self_reloads_the_next_block_and_still_chains_and_interrupts() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, true, true, DREQ_FORCE, 1, 0, false);
+        for channel in 0..2 {
+            let base = DMA_BASE + channel * 0x40;
+            bus.write32(base + CH_READ_ADDR, 0x2000_0100, 0);
+            bus.write32(base + CH_WRITE_ADDR, 0x2000_0200 + channel * 0x100, 0);
+            bus.write32(base + CH_AL1_CTRL, ctrl, 0);
+        }
+        bus.write32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 1, 0);
+        let trigger = DMA_BASE + CH_AL1_TRANS_COUNT_TRIG;
+        bus.write32(trigger, TRANS_TRIGGER_SELF | 2, 0);
+        bus.tick_dma();
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 3, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 1);
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 3);
+        assert_eq!(bus.read32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 0), 1);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 3);
+        bus.tick_dma_n(3);
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), 0x2000_0114);
+        assert_eq!(bus.read32(DMA_BASE + CH_WRITE_ADDR, 0), 0x2000_0214);
     }
 
     #[test]
-    fn high_priority_warn_fires_once_per_channel() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            events: captured.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let mut dma = Dma::new();
-            dma.write32(2 * 0x40 + CH_AL1_CTRL, CTRL_HIGH_PRIORITY, 0);
-            dma.write32(2 * 0x40 + CH_AL1_CTRL, CTRL_HIGH_PRIORITY, 0);
-        });
-        let events = captured.lock().unwrap();
-        let matches = count_warns_containing(&events, "HIGH_PRIORITY");
-        assert_eq!(matches, 1, "got {:?}", *events);
+    fn endless_requires_a_nonzero_count_and_never_completes() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, true, false, DREQ_FORCE, 0, 0, false);
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_0100, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+        bus.write32(DMA_BASE + CH_AL1_TRANS_COUNT_TRIG, TRANS_ENDLESS, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        bus.write32(DMA_BASE + CH_AL1_TRANS_COUNT_TRIG, TRANS_ENDLESS | 1, 0);
+        bus.tick_dma_n(4);
+        assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), 0x2000_0110);
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), TRANS_ENDLESS | 1);
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 0);
     }
 
     #[test]
-    fn sniff_ctrl_en_warn_fires_once() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            events: captured.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let mut dma = Dma::new();
-            // Two SNIFF_CTRL.EN-set writes — one warn.
-            dma.write32(REG_SNIFF_CTRL, 0x1, 0);
-            dma.write32(REG_SNIFF_CTRL, 0x1, 0);
-        });
-        let events = captured.lock().unwrap();
-        let matches = count_warns_containing(&events, "SNIFF_CTRL.EN");
-        assert_eq!(matches, 1, "got {:?}", *events);
+    fn high_priority_only_has_no_idle_clock_between_rounds() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, false, false, DREQ_FORCE, 0, 0, false);
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_0100, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 4, 0);
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl | CTRL_HIGH_PRIORITY, 0);
+        for remaining in (0..4).rev() {
+            bus.tick_dma();
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), remaining);
+        }
     }
 
     #[test]
-    fn sniff_data_warn_fires_once() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            events: captured.clone(),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let mut dma = Dma::new();
-            dma.write32(REG_SNIFF_DATA, 0xDEAD_BEEF, 0);
-            dma.write32(REG_SNIFF_DATA, 0xCAFE_BABE, 0);
-        });
-        let events = captured.lock().unwrap();
-        let matches = count_warns_containing(&events, "SNIFF_DATA");
-        assert_eq!(matches, 1, "got {:?}", *events);
+    fn clearing_en_pauses_a_busy_channel_until_reenabled() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, true, false, DREQ_FORCE, 0, 0, false);
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_0100, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 2, 0);
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+        bus.tick_dma();
+        bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl & !CTRL_EN, 0);
+        bus.tick_dma_n(4);
+        assert_ne!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 1);
+        assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), 0x2000_0104);
+        bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), 0x2000_0108);
+    }
+
+    #[test]
+    fn timer_requests_survive_arbitration_until_served_or_cleared() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, false, false, DREQ_TIMER0, 0, 0, false);
+        bus.write32(DMA_BASE + REG_TIMER0, 0x0001_0002, 0);
+        for channel in 0..2 {
+            let base = DMA_BASE + channel * 0x40;
+            bus.write32(base + CH_READ_ADDR, 0x2000_0100, 0);
+            bus.write32(base + CH_WRITE_ADDR, 0x2000_0200, 0);
+            bus.write32(base + CH_TRANS_COUNT, 4, 0);
+            bus.write32(base + CH_CTRL_TRIG, ctrl, 0);
+        }
+        let dbg1 = DMA_BASE + CH_DBG_CTDREQ_OFFSET + 0x40;
+        bus.tick_dma_n(2);
+        assert_eq!(bus.read32(dbg1, 0), 1);
+        bus.tick_dma();
+        assert_eq!(bus.read32(dbg1, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 0), 3);
+        bus.tick_dma();
+        assert_eq!(bus.read32(dbg1, 0), 1);
+        bus.write32(dbg1, 0, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 0), 3);
+    }
+
+    #[test]
+    fn read_and_write_steps_match_rp2350_a2_at_each_width() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let src = 0x2000_0100;
+        let dst = 0x2000_0200;
+        for log in 0..3 {
+            for (bits, steps) in [(0, 0), (1, 3), (2, 6), (3, -3)] {
+                let ctrl = make_ctrl(true, log, false, false, DREQ_FORCE, 0, 0, false);
+                bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+                bus.write32(DMA_BASE + CH_WRITE_ADDR, dst, 0);
+                bus.write32(DMA_BASE + CH_TRANS_COUNT, 3, 0);
+                bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl | (bits << 4) | (bits << 6), 0);
+                bus.tick_dma_n(3);
+                let delta = steps << log;
+                assert_eq!(bus.read32(DMA_BASE, 0), src.wrapping_add_signed(delta));
+                assert_eq!(bus.read32(DMA_BASE + 4, 0), dst.wrapping_add_signed(delta));
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_and_double_steps_apply_before_ring_wrap() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let src = 0x2000_0100;
+        let dst = 0x2000_0200;
+        for i in 0..8 {
+            bus.write16(src + 2 * i, (i + 1) as u16, 0);
+        }
+        for write_ring in [false, true] {
+            let ctrl = make_ctrl(
+                true,
+                1,
+                !write_ring,
+                write_ring,
+                DREQ_FORCE,
+                0,
+                3,
+                write_ring,
+            );
+            bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, dst, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, 4, 0);
+            bus.write32(
+                DMA_BASE + CH_CTRL_TRIG,
+                ctrl | CTRL_INCR_READ_REV | CTRL_INCR_WRITE_REV,
+                0,
+            );
+            bus.tick_dma_n(4);
+            if write_ring {
+                assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), src + 16);
+                assert_eq!(bus.read32(DMA_BASE + CH_WRITE_ADDR, 0), dst);
+                assert_eq!(bus.read32(dst, 0), 0x0007_0001);
+                assert_eq!(bus.read32(dst + 4, 0), 0x0003_0005);
+            } else {
+                assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), src);
+                assert_eq!(bus.read32(DMA_BASE + CH_WRITE_ADDR, 0), dst + 16);
+                for (i, expected) in [1, 4, 3, 2].into_iter().enumerate() {
+                    assert_eq!(bus.read32(dst + i as u32 * 4, 0), expected);
+                }
+            }
+        }
     }
 
     // ----------------------------------------------------------------
@@ -2527,17 +2732,9 @@ mod tests {
         );
     }
 
-    /// Stage 7: two channels paced on `DREQ_PIO0_RX0` must both fire in
-    /// a single tick when the shared source asserts. Pre-Stage-7 the
-    /// V1 fixed-priority (lowest-index-wins) arbitration meant CH0
-    /// monopolised every DREQ pulse and CH1 starved forever — the
-    /// regression that surfaced after the GlueDma cleanup against the
-    /// OneROM full-system smoke (CH0 and CH1 both programmed with
-    /// `TREQ_SEL=12` for `DREQ_PIO1_RX0`). Post-Stage-7 the DREQ is
-    /// snapshotted at tick start and every ready channel fires in
-    /// low-to-high order within the same tick.
+    /// Both channels observe the request before the first channel drains the FIFO.
     #[test]
-    fn two_channels_share_dreq_both_fire() {
+    fn a_shared_dreq_remains_pending_until_each_channel_runs() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
 
@@ -2570,26 +2767,14 @@ mod tests {
         bus.write32(DMA_BASE + 1 * 0x40 + 0x08, 1, 0);
         bus.write32(DMA_BASE + 1 * 0x40 + 0x0C, ctrl, 0);
 
-        // ONE tick — DREQ snapshot taken at tick start should arm both.
         bus.tick_dma();
+        assert_eq!(bus.read32(scratch1, 0), 0xCAFE_F00D);
+        assert_eq!(bus.read32(scratch2, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 1);
 
-        // Both channels must have fired exactly once.
-        assert_eq!(
-            bus.read32(scratch1, 0),
-            0xCAFE_F00D,
-            "CH0 must transfer (drained the RX FIFO word)"
-        );
-        assert_eq!(
-            bus.read32(scratch2, 0),
-            0xDEAD_BEEF,
-            "CH1 must transfer in the same tick (start-of-tick DREQ snapshot)"
-        );
-        let intr = bus.read32(DMA_BASE + REG_INTR, 0);
-        assert_eq!(
-            intr & 0b11,
-            0b11,
-            "INTR bits 0 and 1 must both latch (both channels completed in one tick)"
-        );
+        bus.tick_dma();
+        assert_eq!(bus.read32(scratch2, 0), 0xDEAD_BEEF);
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 0b11);
     }
 
     /// Regression: a DMA-issued write whose destination is another
@@ -2653,8 +2838,9 @@ mod tests {
         let ctrl1 = make_ctrl(true, 2, false, false, 4, 0, 0, false);
         bus.write32(DMA_BASE + 1 * 0x40 + 0x0C, ctrl1, 0);
 
-        // One tick. CH0 fires first (lowest index), updates
-        // CH1.READ_ADDR; CH1 then fires using the just-written value.
+        bus.tick_dma();
+        assert_eq!(bus.read32(ch1_read_addr_reg, 0), address_to_deposit);
+        assert_eq!(bus.read32(scratch, 0), 0);
         bus.tick_dma();
 
         // The smoking-gun assertion: CH1 must have read from the
