@@ -41,6 +41,7 @@ pub struct StateMachine {
     pub(crate) last_insn: u16,
     pub(crate) pending_exec: Option<u16>,
     pub(crate) sm_id: u8,
+    pub(super) pio_v1: bool,
 
     // Stall context (for re-evaluating stall conditions)
     pub(crate) stall_kind: StallKind,
@@ -144,6 +145,7 @@ impl StateMachine {
             last_insn: 0,
             pending_exec: None,
             sm_id: 0,
+            pio_v1: false,
             stall_kind: StallKind::None,
             autopush_waits: false,
             clkdiv_int: 1,
@@ -169,9 +171,11 @@ impl StateMachine {
 
     /// Reset to power-on defaults.
     pub fn reset(&mut self) {
-        let id = self.sm_id;
-        *self = Self::new();
-        self.sm_id = id;
+        *self = Self {
+            sm_id: self.sm_id,
+            pio_v1: self.pio_v1,
+            ..Self::new()
+        };
     }
 
     /// Returns whether this SM is currently enabled (CTRL.SM_ENABLE bit).
@@ -412,7 +416,6 @@ impl StateMachine {
             return;
         }
 
-        // Re-evaluate stall condition
         if self.stalled {
             let still_stalled = self.check_stall(irq_flags, gpio_in);
             if still_stalled {
@@ -446,10 +449,6 @@ impl StateMachine {
         // Decode
         let decoded = decode(insn, self.pinctrl, self.execctrl);
 
-        // Apply side-set ALWAYS (even if instruction will stall)
-        self.apply_sideset(&decoded);
-
-        // Execute — returns true if instruction set PC directly (JMP, OUT PC, MOV PC)
         let pc_set = self.execute_insn(
             &decoded,
             irq_flags,
@@ -458,8 +457,14 @@ impl StateMachine {
             shared_pin_dirs,
         );
 
-        // If not stalled, set delay and advance PC
-        if !self.stalled {
+        // Side-set wins over a simultaneous SET or OUT to the same pin (§11.5.6).
+        self.apply_sideset(&decoded, shared_pin_values, shared_pin_dirs);
+        // IRQ WAIT raises the flag and retires. It blocks the next fetch until acknowledgement.
+        let irq_wait = self.pio_v1 && matches!(self.stall_kind, StallKind::IrqWait { .. });
+        if self.pio_v1 && self.stalled && !irq_wait && is_forced {
+            self.pending_exec = Some(insn);
+        }
+        if !self.stalled || irq_wait {
             self.delay_count = decoded.delay;
             if !is_forced && !pc_set {
                 self.advance_pc();
@@ -522,16 +527,16 @@ impl StateMachine {
                 pin_val != polarity
             }
             StallKind::WaitPin { polarity, index } => {
-                let in_base = (self.pinctrl >> 15) & 0x1F;
-                let pin = (in_base + index as u32) & 31;
-                let pin_val = (gpio_in >> pin) & 1 != 0;
+                let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
                 pin_val != polarity
             }
             StallKind::WaitIrq { polarity, index } => {
                 let flag_set = (*irq_flags >> (index & 7)) & 1 != 0;
                 if flag_set == polarity {
-                    // Match — auto-clear the flag
-                    *irq_flags &= !(1 << (index & 7));
+                    // WAIT consumes the flag when it executes again.
+                    if !self.pio_v1 {
+                        *irq_flags &= !(1 << (index & 7));
+                    }
                     false
                 } else {
                     true
@@ -557,7 +562,7 @@ impl StateMachine {
     }
 
     /// Apply side-set values to pins.
-    fn apply_sideset(&mut self, decoded: &DecodedInsn) {
+    fn apply_sideset(&mut self, decoded: &DecodedInsn, values: &mut u32, dirs: &mut u32) {
         if let Some(ss_val) = decoded.sideset {
             let sideset_count = ((self.pinctrl >> 29) & 7) as u8;
             let side_en = (self.execctrl >> 30) & 1 != 0;
@@ -570,16 +575,14 @@ impl StateMachine {
                 return;
             }
             let sideset_base = ((self.pinctrl >> 10) & 0x1F) as u8;
-            let side_pindir = (self.execctrl >> 29) & 1 != 0;
-            if side_pindir {
-                let mut pd = self.sideset_dirs;
-                Self::write_pin_field(&mut pd, ss_val as u32, sideset_base, actual_pins);
-                self.sideset_dirs = pd;
-            } else {
-                let mut sp = self.sideset_pins;
-                Self::write_pin_field(&mut sp, ss_val as u32, sideset_base, actual_pins);
-                self.sideset_pins = sp;
-            }
+            let direction = self.execctrl & (1 << 29) != 0;
+            let target = match (self.pio_v1, direction) {
+                (true, false) => values,
+                (true, true) => dirs,
+                (false, false) => &mut self.sideset_pins,
+                (false, true) => &mut self.sideset_dirs,
+            };
+            Self::write_pin_field(target, ss_val as u32, sideset_base, actual_pins);
         }
     }
 
@@ -601,7 +604,13 @@ impl StateMachine {
     /// Read input pins relative to IN_BASE.
     fn read_pins(&self, gpio_in: u32) -> u32 {
         let in_base = (self.pinctrl >> 15) & 0x1F;
-        gpio_in.rotate_right(in_base)
+        let input = gpio_in.rotate_right(in_base);
+        let count = self.shiftctrl & 31;
+        if count == 0 {
+            input
+        } else {
+            input & ((1 << count) - 1)
+        }
     }
 
     /// Get the pull threshold from SHIFTCTRL. 0 means 32.
@@ -755,9 +764,7 @@ impl StateMachine {
             }
             // PIN (in_base-relative)
             1 => {
-                let in_base = (self.pinctrl >> 15) & 0x1F;
-                let pin = (in_base + index as u32) & 31;
-                let pin_val = (gpio_in >> pin) & 1 != 0;
+                let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
                 if pin_val != polarity {
                     self.stalled = true;
                     self.stall_kind = StallKind::WaitPin { polarity, index };
@@ -778,7 +785,16 @@ impl StateMachine {
                     };
                 }
             }
-            // JMPPIN stub (RP2350 extension) — treat as NOP
+            3 if self.pio_v1 && index < 4 => {
+                let pin = (((self.execctrl >> 24) & 31) as u8 + index) & 31;
+                if ((gpio_in >> pin) & 1 != 0) != polarity {
+                    self.stalled = true;
+                    self.stall_kind = StallKind::WaitGpio {
+                        polarity,
+                        index: pin,
+                    };
+                }
+            }
             _ => {}
         }
     }
@@ -1019,16 +1035,7 @@ impl StateMachine {
     ) -> bool {
         // Read source
         let mut val = match source {
-            0 => {
-                // PINS — RP2350 masks by IN_COUNT
-                let raw = self.read_pins(gpio_in);
-                let in_count = self.shiftctrl & 0x1F;
-                if in_count == 0 || in_count >= 32 {
-                    raw
-                } else {
-                    raw & ((1u32 << in_count) - 1)
-                }
-            }
+            0 => self.read_pins(gpio_in),
             1 => self.x, // X
             2 => self.y, // Y
             3 => 0,      // NULL
@@ -1456,7 +1463,7 @@ mod tests {
             sm.pinctrl,
             sm.execctrl,
         );
-        sm.apply_sideset(&decoded);
+        sm.apply_sideset(&decoded, &mut 0, &mut 0);
         assert_ne!(sm.sideset_dirs & (1 << 4), 0, "sideset_dirs bit 4 set");
         assert_eq!(sm.sideset_pins, u32::MAX, "sideset_pins untouched");
     }

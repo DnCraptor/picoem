@@ -74,6 +74,11 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            for (index, block) in self.pio.iter_mut().enumerate() {
+                if self.resets_state & (1 << (super::RESET_PIO0 + index as u8)) != 0 {
+                    block.reset();
+                }
+            }
             if self.is_held_in_reset_bit(super::RESET_DMA) {
                 self.dma.reset();
             }

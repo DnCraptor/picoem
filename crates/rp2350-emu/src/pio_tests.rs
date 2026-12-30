@@ -839,135 +839,140 @@ fn pio_narrow_writes_to_rxf_dont_pop_fifo() {
     assert_eq!(bus.read32(0x5040_002C, 0), 0);
 }
 
-/// Narrow writes to FDEBUG (offset `0x008`) MUST NOT corrupt unchanged
-/// byte lanes. FDEBUG is W1C with a *live* read — unlike UART/SPI/I2C
-/// W1C registers (which read as 0 and so degenerate cleanly under
-/// subword RMW), FDEBUG reads its current state. The standard
-/// subword-alias RMW would read the live state, splice the changed
-/// byte, and write it back — but the W1C semantics turn that into
-/// "every set bit in the unchanged lanes is cleared". With the
-/// TXF-only-widen policy, narrow writes outside `0x010..=0x01C` are
-/// dropped at the bus arm, leaving FDEBUG untouched (matching silicon
-/// AHB5 byte-strobe behaviour for a register that doesn't decode
-/// narrow strobes).
 #[test]
-fn pio_narrow_writes_to_fdebug_dont_corrupt() {
+fn pio_v1_fifo_flags_use_replicated_write_one_to_clear() {
     let mut bus = Bus::new();
-
-    // Seed FDEBUG with a known non-zero value via the SET-alias word
-    // write (alias 2, offset +0x2000). FDEBUG starts at 0; we can't
-    // write 1's via the plain alias because that's W1C clear.
-    bus.write32(0x5020_2008, 0x1234_5678, 0);
-    let pre = bus.read32(0x5020_0008, 0);
-    assert_eq!(
-        pre, 0x1234_5678,
-        "seed via SET alias must land at FDEBUG"
-    );
-
-    // Narrow byte-0 write to FDEBUG. With the broken RMW path this
-    // would (a) read 0x1234_5678, (b) splice byte 0 to 0xFF, (c) write
-    // 0x1234_56FF back, and the W1C arm would clear every 1-bit in
-    // 0x1234_56FF — destroying the FDEBUG state. With TXF-only-widen
-    // the write is dropped; FDEBUG stays put.
-    bus.write8(0x5020_0008, 0xFF, 0);
-    assert_eq!(
-        bus.read32(0x5020_0008, 0),
-        0x1234_5678,
-        "narrow byte-0 write must not corrupt FDEBUG"
-    );
-
-    // Narrow halfword-1 write — same reasoning, different lane.
-    bus.write16(0x5020_000A, 0xFFFF, 0);
-    assert_eq!(
-        bus.read32(0x5020_0008, 0),
-        0x1234_5678,
-        "narrow halfword-1 write must not corrupt FDEBUG"
-    );
+    let base = PIO0_BASE;
+    bus.write32(base + 0x2008, u32::MAX, 0);
+    assert_eq!(bus.read32(base + 8, 0), 0);
+    bus.read32(base + 0x20, 0);
+    for word in 0..5 {
+        bus.write32(base + 0x10, word, 0);
+    }
+    assert_eq!(bus.read32(base + 8, 0), 0x0001_0100);
+    bus.write16(base + 10, 0x100, 0);
+    assert_eq!(bus.read32(base + 8, 0), 0x0001_0000);
+    bus.write8(base + 9, 1, 0);
+    assert_eq!(bus.read32(base + 8, 0), 0);
+    bus.write32(base + 0x34, 7, 0);
+    for (alias, mask, flags) in [(0x2000, 1, 6), (0x3000, 2, 4), (0x1000, 4, 0)] {
+        bus.write32(base + alias + 0x30, mask, 0);
+        assert_eq!(bus.read32(base + 0x30, 0), flags);
+    }
 }
 
-/// Narrow byte-1 write to CTRL (`0x000`) MUST NOT trigger SM_RESTART.
-/// CTRL byte 1 holds the `SM_RESTART[3:0]` self-clearing bits at
-/// `[7:4]`. The standard subword-alias RMW would read CTRL (which
-/// reads back 0 in those bits because they're self-clearing — fine)
-/// and splice the byte. But because the byte we're writing now has
-/// `[7:4]` set, the write triggers a per-SM state reset (PC←0, X/Y/
-/// ISR/OSR cleared). Real silicon decodes the AHB5 byte strobes and
-/// only touches the byte that was strobed — but on RP2350 PIO CTRL
-/// requires a 32-bit access; narrow writes are dropped at the
-/// peripheral. The TXF-only-widen policy implements that drop.
 #[test]
-fn pio_narrow_writes_to_ctrl_dont_trigger_sm_restart() {
+fn pio_v1_restart_preserves_pc_scratch_and_osr() {
     let mut bus = Bus::new();
-
-    // Force SM0 to a non-zero PC so SM_RESTART would be detectable as
-    // PC←0. Easiest way: force-execute a `JMP 5` via a full-width
-    // SMn_INSTR write. The force_execute path on JMP sets PC directly.
-    bus.write32(0x5020_00D8, 0x0005, 0);
-    assert_eq!(
-        bus.pio[0].sm[0].pc(),
-        5,
-        "precondition: SM0 PC=5 via force-executed JMP"
-    );
-
-    // Issue a narrow byte-1 write to CTRL with byte = 0xF0 (SM_RESTART
-    // bits [7:4] all set). The TXF-only-widen drop means this byte
-    // never reaches the PIO peripheral — SM_RESTART must NOT fire and
-    // PC must stay at 5.
-    bus.write8(0x5020_0001, 0xF0, 0);
-    assert_eq!(
-        bus.pio[0].sm[0].pc(),
-        5,
-        "narrow byte-1 write must NOT trigger SM_RESTART (PC stays at 5)"
-    );
-
-    // Comparison case: a full-width 32-bit write of `0x0000_00F0`
-    // DOES trigger SM_RESTART (PC←0). This proves byte-1 narrow drop
-    // is genuinely a drop rather than a coincidence (e.g. that the
-    // SM_RESTART path itself isn't broken).
-    bus.write32(0x5020_0000, 0x0000_00F0, 0);
-    assert_eq!(
-        bus.pio[0].sm[0].pc(),
-        0,
-        "full-width SM_RESTART write must reset PC to 0 (control case)"
-    );
+    for base in [PIO0_BASE, PIO1_BASE, 0x5040_0000] {
+        let instr = base + 0xd8;
+        bus.write32(base + 0x48 + 7 * 4, 0xe057, 0);
+        bus.write32(base + 0x10, 0x4321_7c9a, 0);
+        // JMP 7, SET X 17, SET Y 11, PULL BLOCK, MOV ISR X.
+        for opcode in [7, 0xe031, 0xe04b, 0x80a0, 0xa0c1] {
+            bus.write32(instr, opcode, 0);
+        }
+        bus.write8(base + 1, 0x10, 0);
+        assert_eq!(bus.read32(base + 0xd4, 0), 7);
+        assert_eq!(bus.read32(instr, 0), 0xe057);
+        for (mov, expected) in [
+            (0xa0c6, 0),
+            (0xa0c1, 17),
+            (0xa0c2, 11),
+            (0xa0c7, 0x4321_7c9a),
+        ] {
+            bus.write32(instr, mov, 0);
+            bus.write32(instr, 0x8020, 0);
+            assert_eq!(bus.read32(base + 0x20, 0), expected);
+        }
+        bus.write16(instr + 2, 3, 0);
+        assert_eq!(bus.read32(base + 0xd4, 0), 3);
+        bus.write8(instr + 1, 0, 0);
+        assert_eq!(bus.read32(base + 0xd4, 0), 0);
+    }
 }
 
-/// Narrow byte-0 write to SMn_INSTR (`0x0D8`) MUST NOT force-execute.
-/// SMn_INSTR is write-execute on every 32-bit write; the standard
-/// subword-alias RMW path computes `(last_insn[31:8] | val)` and
-/// passes the result to `force_execute`. Real silicon for a
-/// narrow-write to SMn_INSTR either drops the write or executes
-/// `(0x0000 | val)` — in either case it does NOT mix in the previous
-/// `last_insn`. The TXF-only-widen drop matches the safer
-/// silicon-friendly behaviour: no spurious force-execute at all.
 #[test]
-fn pio_narrow_writes_to_sm_instr_dont_force_execute() {
-    let mut bus = Bus::new();
+fn pio_v1_stopped_sm_samples_the_selected_window_and_latches_outputs() {
+    let mut emu = pio_test_emulator();
+    select_gpio(&mut emu, 46, 6);
+    pio_write(&mut emu, 0x168, 16);
+    pio_write(&mut emu, 0xdc, (1 << 26) | (30 << 5));
+    pio_write(&mut emu, 0xd8, 0xe081);
+    pio_write(&mut emu, 0xd8, 0xe001);
+    emu.step().unwrap();
+    assert!(emu.gpio_read(46));
+    pio_write(&mut emu, 0xd8, 0xa0c0);
+    pio_write(&mut emu, 0xd8, 0x8020);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x20, 0), 1 << 30);
+    pio_write(&mut emu, 0xdc, (1 << 29) | (19 << 10));
+    pio_write(&mut emu, 0xd8, 0xb042);
+    pio_write(&mut emu, 0xdc, 0);
+    pio_write(&mut emu, 0, 1);
+    pio_write(&mut emu, 0, 0);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x3c, 0), 1 << 30 | 1 << 19);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x40, 0), 1 << 30);
+    emu.bus.write32(0x4002_2000, 1 << crate::bus::RESET_PIO0, 0);
+    emu.bus.write32(0x4002_3000, 1 << crate::bus::RESET_PIO0, 0);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x44, 0), 0x1020_0404);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x3c, 0), 0);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x40, 0), 0);
+    assert_eq!(emu.bus.read32(PIO0_BASE + 0x168, 0), 0);
+}
 
-    // Seed `last_insn` with a recognisable opcode by full-width
-    // writing `JMP 5` (0x0005). force_execute updates last_insn and
-    // sets PC.
-    bus.write32(0x5020_00D8, 0x0005, 0);
-    assert_eq!(bus.pio[0].sm[0].pc(), 5, "precondition: PC=5 after JMP 5");
-    assert_eq!(
-        bus.read32(0x5020_00D8, 0),
-        0x0005,
-        "precondition: last_insn = 0x0005"
-    );
+#[test]
+fn pio_v1_forced_instructions_resume_with_sm_enable_clear() {
+    let mut pio = crate::pio::PioBlock::new_rp2350();
+    pio.write32(0x48, 0xe055, 0);
+    pio.write32(0xd8, 0x80a0, 0); // PULL BLOCK
+    assert_eq!(pio.read32(0xcc) >> 31, 1);
+    assert_eq!(pio.read32(0xd8), 0x80a0);
+    pio.write32(0x10, 42, 0);
+    pio.step_n(3, 0);
+    assert_eq!(pio.read32(0xcc) >> 31, 0);
+    assert_eq!(pio.read32(0xd8), 0xe055);
+    pio.write32(0xd8, 0xa0c7, 0);
+    pio.write32(0xd8, 0x8020, 0);
+    assert_eq!(pio.read32(0x20), 42);
+    pio.write32(0xd8, 0x20c1, 0); // WAIT 1 IRQ 1
+    assert_eq!(pio.read32(0xcc) >> 31, 1);
+    pio.write32(0x34, 2, 0);
+    pio.step_n(3, 0);
+    assert_eq!(pio.read32(0xcc) >> 31, 0);
+    assert_eq!(pio.read32(0x30), 0);
+}
 
-    // Issue narrow byte-0 write of `0x07` to SMn_INSTR. Under the
-    // broken RMW path this would force-execute `(0x0005 & !0xFF) |
-    // 0x07 = 0x0007` (JMP 7), advancing PC to 7. Under TXF-only-widen
-    // the write is dropped — PC stays at 5.
-    bus.write8(0x5020_00D8, 0x07, 0);
-    assert_eq!(
-        bus.pio[0].sm[0].pc(),
-        5,
-        "narrow byte-0 write to SMn_INSTR must NOT force-execute"
-    );
-    assert_eq!(
-        bus.read32(0x5020_00D8, 0),
-        0x0005,
-        "last_insn must be unchanged (no force-execute happened)"
-    );
+#[test]
+fn pio_v1_irq_wait_advances_then_waits_for_acknowledgement() {
+    let mut pio = crate::pio::PioBlock::new_rp2350();
+    pio.write32(0x48, 0xc021, 0);
+    pio.write32(0x4c, 0xe001, 0);
+    pio.write32(0, 1, 0);
+    pio.step_n(8, 0);
+    assert_eq!(pio.read32(0xd4), 1);
+    assert_eq!(pio.read32(0xd8), 0xe001);
+    assert_eq!(pio.read32(0xcc) >> 31, 0);
+    assert_eq!(pio.read32(0x30), 2);
+    pio.write32(0x30, 2, 0);
+    pio.step(0);
+    assert_eq!(pio.read32(0xd4), 2);
+    assert_eq!(pio.read32(0x30), 0);
+}
+
+#[test]
+fn pio_v1_wait_jmppin_uses_local_gpio_and_wait_pin_obeys_in_count() {
+    let mut pio = crate::pio::PioBlock::new_rp2350();
+    pio.write32(0x168, 16, 0);
+    pio.write32(0xcc, 29 << 24, 0);
+    pio.write32(0xd8, 0x20e1, 0);
+    assert_eq!(pio.read32(0xcc) >> 31, 1);
+    pio.step_n_with_pins(4, 1 << 46);
+    assert_eq!(pio.read32(0xcc) >> 31, 0);
+    pio.write32(0xdc, 18 << 15, 0);
+    pio.write32(0xd0, 0xc0001, 0);
+    pio.write32(0xd8, 0x20ac, 0);
+    assert_eq!(pio.read32(0xcc) >> 31, 1);
+    pio.write32(0xd0, 0xc0000, 0);
+    pio.step_n_with_pins(4, 1 << 46);
+    assert_eq!(pio.read32(0xcc) >> 31, 0);
 }

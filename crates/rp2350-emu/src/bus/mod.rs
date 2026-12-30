@@ -702,7 +702,7 @@ impl Bus {
             xosc_regs: [0u32; 5],
             gpio_hi_noise_state: 0xA5A5_A5A5,
             sio: Sio::new(),
-            pio: [PioBlock::new(), PioBlock::new(), PioBlock::new()],
+            pio: std::array::from_fn(|_| PioBlock::new_rp2350()),
             gpio_in: AtomicU32::new(0),
             gpio_in_hi: AtomicU32::new(0),
             gpio_external_in: AtomicU32::new(0),
@@ -2514,48 +2514,12 @@ impl Bus {
                             self.hstx.write_fifo(word_offset_for_narrow, word_val);
                         }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
-                            // PIO narrow writes — silicon widens to 32-bit
-                            // with the byte in every lane. Only TXF
-                            // (offsets 0x010..=0x01C) is a meaningful
-                            // narrow-write target in firmware: DMA
-                            // byte-mode pacing pushes one byte per
-                            // transfer to TXF for the OneROM CPU-serve
-                            // idiom.
-                            //
-                            // Every other PIO register has either a
-                            // destructive read side effect (RXF: read
-                            // pops the FIFO) or a destructive write
-                            // side effect that the standard subword-
-                            // alias RMW would trigger incorrectly:
-                            //   - FDEBUG / IRQ are W1C and read live
-                            //     state, so RMW splice clears unchanged
-                            //     byte lanes (UART/SPI/I2C templates
-                            //     avoid this because their W1C registers
-                            //     read as 0).
-                            //   - SMn_INSTR force-executes on write, so
-                            //     RMW would run `(last_insn[31:8] | val)`
-                            //     instead of silicon's `(0x0000 | val)`.
-                            //   - CTRL byte 1 holds self-clearing
-                            //     SM_RESTART bits.
-                            //   - SHIFTCTRL byte 3 holds FJOIN bits that
-                            //     drop FIFO contents on change.
-                            // Drop narrow writes to non-TXF PIO
-                            // registers — matches the rp2040-emu sibling
-                            // crate's design philosophy.
-                            let word_addr = canonical & !3;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            if (0x010..=0x01C).contains(&reg_offset) {
-                                let pio_idx = match base {
-                                    0x5020_0000 => 0,
-                                    0x5030_0000 => 1,
-                                    _ => 2,
-                                };
-                                // The bus has the byte in all four lanes, and the FIFO
-                                // takes the word: pico-examples' SPI program shifts a
-                                // byte out from bit 31 on
-                                let word_val = u32::from(val) * 0x0101_0101;
-                                self.pio[pio_idx].write32(reg_offset, word_val, alias);
-                            }
+                            let block = ((base - 0x5020_0000) >> 20) as usize;
+                            self.pio[block].write32(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
                         }
                         // USBCTRL regs word-only — drop byte writes.
                         // DPRAM is plain memory and accepts byte writes.
@@ -3281,24 +3245,12 @@ impl Bus {
                             self.hstx.write_fifo(word_offset_for_narrow, word_val);
                         }
                         0x5020_0000 | 0x5030_0000 | 0x5040_0000 => {
-                            // PIO narrow halfword: same AHB-widening
-                            // story and same TXF-only-widen policy as
-                            // the byte arm. See the `write8` PIO arm
-                            // above for the full rationale (FDEBUG/IRQ
-                            // W1C, SMn_INSTR force-execute, CTRL byte 1
-                            // SM_RESTART, SHIFTCTRL byte 3 FJOIN, RXF
-                            // destructive read).
-                            let word_addr = canonical & !3;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            if (0x010..=0x01C).contains(&reg_offset) {
-                                let pio_idx = match base {
-                                    0x5020_0000 => 0,
-                                    0x5030_0000 => 1,
-                                    _ => 2,
-                                };
-                                let word_val = u32::from(val) * 0x0001_0001;
-                                self.pio[pio_idx].write32(reg_offset, word_val, alias);
-                            }
+                            let block = ((base - 0x5020_0000) >> 20) as usize;
+                            self.pio[block].write32(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
+                                alias,
+                            );
                         }
                         // USBCTRL regs are word-only; halfword writes are
                         // dropped (matches PIO policy). DPRAM accepts

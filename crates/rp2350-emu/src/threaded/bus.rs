@@ -66,10 +66,9 @@ pub(crate) const PENDING_INVALIDATION_CAPACITY: usize = 16;
 // WorkerBus
 // =======================================================================
 
-/// TXF0..TXF3 of a PIO block, by any of the atomic aliases.
-fn is_pio_txf_addr(addr: u32) -> bool {
+/// PIO writes replicate a subword across the data bus, including at atomic aliases.
+fn is_pio_addr(addr: u32) -> bool {
     matches!(addr & 0xFFFF_0000, 0x5020_0000 | 0x5030_0000 | 0x5040_0000)
-        && (0x010..=0x01F).contains(&(addr & 0xFFF))
 }
 
 /// Per-CPU-thread bus view. Holds a clone of [`SharedState`] plus the
@@ -543,6 +542,9 @@ impl WorkerBus {
                 match offset {
                     0x000 => self.shared.pio.read_sm_enabled(block) as u32,
                     0x030 => self.shared.pio.read_irq_flags(block) as u32,
+                    0x03c => self.shared.pio.read_pads(block).0,
+                    0x040 => self.shared.pio.read_pads(block).1,
+                    0x044 => crate::pio::PioBlock::RP2350_CFGINFO,
                     0x168 => self.shared.pio.read_gpio_base(block) as u32,
                     _ => {
                         // FSTAT / FLEVEL / RXFn / DBG_* / per-SM
@@ -1295,9 +1297,7 @@ impl CoreBus for WorkerBus {
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
             }
-            0x5 if is_pio_txf_addr(addr) => {
-                // The byte is in every lane, and the FIFO takes the word.
-                // Parity with `Bus::write8`.
+            0x5 if is_pio_addr(addr) => {
                 self.ahb_write32(addr & !3, u32::from(val) * 0x0101_0101);
             }
             0x5 => {
@@ -1373,9 +1373,7 @@ impl CoreBus for WorkerBus {
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
             }
-            0x5 if is_pio_txf_addr(addr) => {
-                // The halfword is in every lane, and the FIFO takes the word.
-                // Parity with `Bus::write16`.
+            0x5 if is_pio_addr(addr) => {
                 self.ahb_write32(addr & !3, u32::from(val) * 0x0001_0001);
             }
             0x5 => {

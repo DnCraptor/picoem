@@ -901,21 +901,11 @@ fn pio_block_worker_body(
         // the merged GPIO banks once and hands them to every PIO step.
         let gpio_pins = shared.gpio.read_in64();
 
-        // `shared.pio.read_sm_enabled` reflects the last-applied CTRL
-        // write's SM_ENABLE mask (`apply_pio_command::WriteCtrl`
-        // republishes it after each CTRL write). A zero mask means no
-        // SM in this block can make progress this quantum, so skip the
-        // per-SM stepping loop entirely.
-        if shared.pio.read_sm_enabled(block_idx) != 0 {
-            block.step_n_with_pins(step_q, gpio_pins);
-            // Reflect the block's IRQ flags back onto `ThreadedPio` so
-            // CPU workers observe them through the shared atomic.
-            // PIO→NVIC assertion is Phase-later scope (see function
-            // doc); we only publish the bits here.
-            shared
-                .pio
-                .write_irq_flags(block_idx, block.pending_irqs() as u8);
-        }
+        // A CPU-injected WAIT or PULL can complete while SM_ENABLE is clear.
+        block.step_n_with_pins(step_q, gpio_pins);
+        shared
+            .pio
+            .write_irq_flags(block_idx, block.pending_irqs() as u8);
 
         // HLD V5 §2.1: publish pad state unconditionally — even a
         // disabled block must publish its current pad latch so coord's

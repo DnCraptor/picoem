@@ -15,8 +15,10 @@ pub struct PioBlock {
     input_sync_bypass: u32,
     fdebug: u32,
     gpio_base: u8,
+    gpio_pins: u64,
+    forced_stalls: u8,
     /// Shared pad value latch — OUT/SET/MOV PINS from any SM writes here.
-    /// Reset to `u32::MAX` (weak-pullup convention, matches epio).
+    /// RP2350 resets the latch to zero. The V0 model uses the epio pull-up convention.
     pub(crate) shared_pin_values: u32,
     /// Shared pad direction latch — OUT/SET/MOV PINDIRS from any SM writes
     /// here. Reset to 0 (all pins input). Side-set can overlay on top.
@@ -85,6 +87,21 @@ impl Default for PioBlock {
 }
 
 impl PioBlock {
+    pub const RP2350_CFGINFO: u32 = 0x1020_0404;
+
+    pub fn new_rp2350() -> Self {
+        let mut block = Self::new();
+        block.shared_pin_values = 0;
+        for sm in &mut block.sm {
+            sm.pio_v1 = true;
+        }
+        block
+    }
+
+    fn is_v1(&self) -> bool {
+        self.sm[0].pio_v1
+    }
+
     pub fn new() -> Self {
         let mut sm = [
             StateMachine::new(),
@@ -102,6 +119,8 @@ impl PioBlock {
             input_sync_bypass: 0,
             fdebug: 0,
             gpio_base: 0,
+            gpio_pins: 0,
+            forced_stalls: 0,
             shared_pin_values: u32::MAX,
             shared_pin_dirs: 0,
             pad_out: 0,
@@ -130,7 +149,9 @@ impl PioBlock {
         self.input_sync_bypass = 0;
         self.fdebug = 0;
         self.gpio_base = 0;
-        self.shared_pin_values = u32::MAX;
+        self.gpio_pins = 0;
+        self.forced_stalls = 0;
+        self.shared_pin_values = if self.is_v1() { 0 } else { u32::MAX };
         self.shared_pin_dirs = 0;
         self.pad_out = 0;
         self.pad_oe = 0;
@@ -148,9 +169,7 @@ impl PioBlock {
         self.any_sideset_programmed = false;
     }
 
-    /// True iff at least one SM in the block is enabled. Chip-side
-    /// fast-path uses this to decide whether a PIO step could move any
-    /// pin (disabled blocks are semantic no-ops — see [`Self::step`]).
+    /// A forced instruction can run even when this returns false.
     pub fn any_sm_enabled(&self) -> bool {
         self.sm_enabled_mask != 0
     }
@@ -326,11 +345,7 @@ impl PioBlock {
         self.sm[sm].tx_fifo.pop()
     }
 
-    /// Enable or disable state machine `i`, maintaining the cached
-    /// `sm_enabled_mask` invariant. Every enable-state transition
-    /// re-merges pin outputs so that a just-disabled SM's stuck pin
-    /// bits are cleared on the same tick — this is what makes the
-    /// fast-path skip in [`Self::step`] safe when the mask is zero.
+    /// Update SM_ENABLE and the cached running mask.
     pub fn set_sm_enabled(&mut self, i: usize, enabled: bool) {
         let prev = self.sm[i].enabled;
         if prev == enabled {
@@ -352,12 +367,14 @@ impl PioBlock {
 
     /// Advance PIO block by one system clock with a physical GPIO sample.
     pub fn step_with_pins(&mut self, gpio_pins: u64) {
-        if self.sm_enabled_mask == 0 {
+        self.gpio_pins = gpio_pins;
+        if self.sm_enabled_mask | self.forced_stalls == 0 {
             return;
         }
         let gpio_in = self.local_gpio_window(gpio_pins);
         for i in 0..4 {
-            if self.sm[i].clock_tick() {
+            let forced = self.forced_stalls & (1 << i) != 0;
+            if forced || self.sm[i].clock_tick() {
                 self.sm[i].execute_cycle(
                     &self.instr_mem,
                     &mut self.irq_flags,
@@ -366,6 +383,10 @@ impl PioBlock {
                     &mut self.shared_pin_dirs,
                 );
                 self.fdebug |= self.sm[i].fifo_stall() << i;
+                if forced && !self.sm[i].stalled {
+                    self.forced_stalls &= !(1 << i);
+                    self.sm[i].delay_count = 0;
+                }
             }
         }
         self.merge_pin_outputs();
@@ -383,7 +404,8 @@ impl PioBlock {
 
     /// Advance PIO block by `n` system clocks with a physical GPIO sample.
     pub fn step_n_with_pins(&mut self, n: u32, gpio_pins: u64) {
-        if self.sm_enabled_mask == 0 {
+        self.gpio_pins = gpio_pins;
+        if self.sm_enabled_mask | self.forced_stalls == 0 {
             return;
         }
         // The diagnostic looks at the pads in every clock
@@ -396,6 +418,11 @@ impl PioBlock {
         let gpio_in = self.local_gpio_window(gpio_pins);
         let mut left = n;
         while left > 0 {
+            if self.forced_stalls != 0 {
+                self.step_with_pins(gpio_pins);
+                left -= 1;
+                continue;
+            }
             let idle = self
                 .sm
                 .iter()
@@ -439,11 +466,18 @@ impl PioBlock {
         mut gpio_pins: u64,
         mut outside: impl FnMut(u32, u32) -> u64,
     ) {
-        if self.sm_enabled_mask == 0 {
+        self.gpio_pins = gpio_pins;
+        if self.sm_enabled_mask | self.forced_stalls == 0 {
             return;
         }
         let mut left = n;
         while left > 0 {
+            if self.forced_stalls != 0 {
+                self.step_with_pins(gpio_pins);
+                gpio_pins = outside(self.pad_out, self.pad_oe);
+                left -= 1;
+                continue;
+            }
             let idle = self.sm.iter().map(|sm| sm.idle_clocks()).min();
             let idle = idle.unwrap_or(0).min(left);
             if idle > 0 {
@@ -479,15 +513,15 @@ impl PioBlock {
         ((gpio_pins >> self.gpio_base) & 0xFFFF_FFFF) as u32
     }
 
-    /// Merge shared pad latches + per-SM side-set into pad_out/pad_oe.
-    /// Non-sideset writes land in `shared_pin_values` / `shared_pin_dirs`
-    /// directly — we just copy those. Side-set overlays on top.
-    ///
-    /// When every SM in the block is disabled, the PIO block isn't
-    /// driving any pin (even if a prior program left pindir bits set);
-    /// this is the property `disable_clears_pin_outputs` relies on.
+    // RP2350 pin writes, including side-set, update a shared latch in SM priority
+    // order. Disabling a state machine stops execution but leaves those pins driven.
     #[inline]
     fn merge_pin_outputs(&mut self) {
+        if self.is_v1() {
+            self.pad_out = self.shared_pin_values;
+            self.pad_oe = self.shared_pin_dirs;
+            return;
+        }
         if self.sm_enabled_mask == 0 {
             self.pad_out = 0;
             self.pad_oe = 0;
@@ -680,6 +714,13 @@ impl PioBlock {
             0x00C => self.flevel(),
             // TXF0-3: write-only, reads return 0
             0x010..=0x01C => 0,
+            0x020..=0x02c if self.is_v1() => {
+                let sm = ((offset - 0x20) / 4) as usize;
+                self.sm[sm].rx_fifo.pop().unwrap_or_else(|| {
+                    self.fdebug |= 1 << (8 + sm);
+                    0
+                })
+            }
             // RXF0-3: pop from SM's RX FIFO
             0x020 => self.sm[0].rx_fifo.pop().unwrap_or(0),
             0x024 => self.sm[1].rx_fifo.pop().unwrap_or(0),
@@ -696,7 +737,13 @@ impl PioBlock {
             // DBG_PADOE
             0x040 => self.pad_oe,
             // DBG_CFGINFO: 32 IMEM words, 4 SMs, 4 FIFO depth
-            0x044 => 0x0020_0404,
+            0x044 => {
+                if self.is_v1() {
+                    Self::RP2350_CFGINFO
+                } else {
+                    0x0020_0404
+                }
+            }
             // INSTR_MEM0-31: write-only
             0x048..=0x0C4 => 0,
             // Per-SM registers (stride 0x18, SM0 at 0x0C8)
@@ -731,6 +778,17 @@ impl PioBlock {
             0x000 => self.write_ctrl(val, alias),
             // FSTAT: read-only
             0x004 => {}
+            0x008 if self.is_v1() => {
+                if alias != 2 {
+                    self.fdebug &= !val;
+                }
+            }
+            0x010..=0x01c if self.is_v1() => {
+                let sm = ((offset - 0x10) / 4) as usize;
+                if !self.sm[sm].tx_fifo.push(val) {
+                    self.fdebug |= 1 << (16 + sm);
+                }
+            }
             // FDEBUG: W1C (or alias)
             0x008 => {
                 let mask = match alias {
@@ -823,6 +881,8 @@ impl PioBlock {
             }
             // RXF0-3: read-only
             0x020..=0x02C => {}
+            // On A2 all four IRQ write aliases acknowledge the selected flags.
+            0x030 if self.is_v1() => self.irq_flags &= !(val as u8),
             // IRQ: W1C (or alias)
             0x030 => {
                 match alias {
@@ -928,14 +988,20 @@ impl PioBlock {
             0x00 => sm.read_clkdiv(),
             // SMn_EXECCTRL: bit 31 is EXEC_STALLED (read-only)
             0x04 => {
-                let stalled = sm.stalled || sm.delay_count > 0;
+                let stalled = if self.is_v1() {
+                    self.forced_stalls & (1 << sm_idx) != 0
+                } else {
+                    sm.stalled || sm.delay_count > 0
+                };
                 (sm.execctrl & 0x7FFF_FFFF) | ((stalled as u32) << 31)
             }
             // SMn_SHIFTCTRL
             0x08 => sm.shiftctrl,
             // SMn_ADDR: current PC
             0x0C => sm.pc as u32,
-            // SMn_INSTR: last executed instruction
+            0x10 if self.is_v1() && self.forced_stalls & (1 << sm_idx) == 0 => {
+                self.instr_mem[sm.pc as usize] as u32
+            }
             0x10 => sm.last_insn as u32,
             // SMn_PINCTRL
             0x14 => sm.pinctrl,
@@ -992,18 +1058,31 @@ impl PioBlock {
             // executed instruction (the register's only readable storage)
             // so an aliased write force-executes the RMW result.
             0x10 => {
-                let mut current = self.sm[sm_idx].last_insn as u32;
+                let mut current = self.read_sm_reg(offset);
                 Self::apply_alias_rmw(&mut current, val, alias);
                 let insn = current as u16;
+                let gpio = if self.is_v1() {
+                    self.local_gpio_window(self.gpio_pins)
+                } else {
+                    0
+                };
                 self.sm[sm_idx].force_execute(
                     insn,
                     &self.instr_mem,
                     &mut self.irq_flags,
-                    0, // gpio_in not available in register write — use 0
+                    gpio,
                     &mut self.shared_pin_values,
                     &mut self.shared_pin_dirs,
                 );
                 self.fdebug |= self.sm[sm_idx].fifo_stall() << sm_idx;
+                if self.is_v1() {
+                    self.sm[sm_idx].delay_count = 0;
+                    self.forced_stalls &= !(1 << sm_idx);
+                    if self.sm[sm_idx].stalled && self.sm[sm_idx].pending_exec.is_some() {
+                        self.forced_stalls |= 1 << sm_idx;
+                    }
+                    self.merge_pin_outputs();
+                }
             }
             // SMn_PINCTRL
             0x14 => {
@@ -1083,26 +1162,17 @@ impl PioBlock {
             _ => {}
         }
 
-        // SM_RESTART: self-clearing action (reset SM state).
-        //
-        // Shift counters use the same "empty" convention as `StateMachine::new`:
-        //   - `isr_count = 0` → ISR empty, zero bits since last push.
-        //   - `osr_count = 32` → OSR "empty" (fully consumed), autopull fires on
-        //     the next OUT. Matches epio and real RP2040/RP2350: the SDK's
-        //     `pio_sm_init` calls `pio_sm_restart` immediately before
-        //     firmware pushes its first DMA byte, and the program assumes
-        //     the first OUT reads byte 1 via autopull (not OSR=0). The
-        //     rp2040-psram driver (`begin: out x, 8`) is the canonical
-        //     case — with `osr_count=0`, the first reset command
-        //     mis-aligns as `x=0`, `y=first_byte`, cascading across every
-        //     subsequent command and breaking PSRAM entirely.
+        // SM_RESTART leaves the RP2350 PC, scratch registers and OSR data intact.
         for i in 0..4 {
             if (sm_restart_bits >> i) & 1 != 0 {
-                self.sm[i].pc = 0;
-                self.sm[i].x = 0;
-                self.sm[i].y = 0;
+                if !self.is_v1() {
+                    self.sm[i].pc = 0;
+                    self.sm[i].x = 0;
+                    self.sm[i].y = 0;
+                    self.sm[i].osr = 0;
+                }
+                self.forced_stalls &= !(1 << i);
                 self.sm[i].isr = 0;
-                self.sm[i].osr = 0;
                 self.sm[i].isr_count = 0;
                 self.sm[i].osr_count = 32;
                 self.sm[i].delay_count = 0;
