@@ -292,14 +292,14 @@ impl AtomicGpio {
     #[inline]
     pub fn write_out(&self, bank: usize, val: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].store(val, Relaxed);
+        self.out[bank].store(val & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// SET: `out[bank] |= mask`.
     #[inline]
     pub fn set_out(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].fetch_or(mask, Relaxed);
+        self.out[bank].fetch_or(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// CLR: `out[bank] &= !mask`.
@@ -313,7 +313,7 @@ impl AtomicGpio {
     #[inline]
     pub fn xor_out(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.out[bank].fetch_xor(mask, Relaxed);
+        self.out[bank].fetch_xor(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     // ---- OE (output enable) ------------------------------------------------
@@ -329,14 +329,14 @@ impl AtomicGpio {
     #[inline]
     pub fn write_oe(&self, bank: usize, val: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].store(val, Relaxed);
+        self.oe[bank].store(val & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// SET: `oe[bank] |= mask`.
     #[inline]
     pub fn set_oe(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].fetch_or(mask, Relaxed);
+        self.oe[bank].fetch_or(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     /// CLR: `oe[bank] &= !mask`.
@@ -350,7 +350,7 @@ impl AtomicGpio {
     #[inline]
     pub fn xor_oe(&self, bank: usize, mask: u32) {
         debug_assert!(bank < 2);
-        self.oe[bank].fetch_xor(mask, Relaxed);
+        self.oe[bank].fetch_xor(mask & crate::sio::gpio_mask(bank), Relaxed);
     }
 
     // ---- Pin-level helpers -------------------------------------------------

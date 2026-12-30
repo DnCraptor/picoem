@@ -6,6 +6,13 @@ mod interp;
 pub(crate) mod tmds;
 pub use interp::Interp;
 
+/// GPIO32–47, USB DP/DM and the six QSPI pins. Bits 16–23 have no pad.
+pub(crate) const GPIO_HI_MASK: u32 = 0xff00_ffff;
+
+pub(crate) fn gpio_mask(bank: usize) -> u32 {
+    if bank == 0 { u32::MAX } else { GPIO_HI_MASK }
+}
+
 /// RP2350-E2 ignores address bit 7 when a write releases a spinlock.
 pub(crate) fn released_spinlock(offset: u32) -> Option<usize> {
     (0x100..=0x1fc).contains(&offset).then_some(((offset >> 2) & 31) as usize)
@@ -215,6 +222,7 @@ impl Sio {
             self.spinlock_bits &= !(1u32 << id);
             trace!(lock_id = id, "spinlock released");
         }
+        let high_gpio = val & GPIO_HI_MASK;
         match offset {
             // GPIO_OUT: RP2350 offsets (8-byte spacing)
             0x010 => self.gpio_out = val,
@@ -227,14 +235,14 @@ impl Sio {
             0x040 => self.gpio_oe &= !val, // GPIO_OE_CLR
             0x048 => self.gpio_oe ^= val,  // GPIO_OE_XOR
             // The same for the pins from 32 on
-            0x014 => self.gpio_hi_out = val,
-            0x01C => self.gpio_hi_out |= val,
-            0x024 => self.gpio_hi_out &= !val,
-            0x02C => self.gpio_hi_out ^= val,
-            0x034 => self.gpio_hi_oe = val,
-            0x03C => self.gpio_hi_oe |= val,
-            0x044 => self.gpio_hi_oe &= !val,
-            0x04C => self.gpio_hi_oe ^= val,
+            0x014 => self.gpio_hi_out = high_gpio,
+            0x01C => self.gpio_hi_out |= high_gpio,
+            0x024 => self.gpio_hi_out &= !high_gpio,
+            0x02C => self.gpio_hi_out ^= high_gpio,
+            0x034 => self.gpio_hi_oe = high_gpio,
+            0x03C => self.gpio_hi_oe |= high_gpio,
+            0x044 => self.gpio_hi_oe &= !high_gpio,
+            0x04C => self.gpio_hi_oe ^= high_gpio,
             // FIFO
             0x050 => self.fifo_st_write(val, core),
             0x054 => self.fifo_wr(val, core),

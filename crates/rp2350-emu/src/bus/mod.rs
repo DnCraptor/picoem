@@ -1466,7 +1466,7 @@ impl Bus {
             (self.gpio_in_hi.load(Ordering::Relaxed) & 0x0000_FFFF) | (qspi_noise & 0xFFFF_0000);
         let ext_mask = self.gpio_external_mask_hi;
         let ext_val = self.gpio_external_in_hi.load(Ordering::Relaxed);
-        (base & !ext_mask) | (ext_val & ext_mask)
+        ((base & !ext_mask) | (ext_val & ext_mask)) & crate::sio::GPIO_HI_MASK
     }
 
     /// Load flash data into XIP memory and mark flash as loaded. Sets
@@ -1998,7 +1998,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -2774,7 +2774,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -3415,7 +3415,7 @@ impl Bus {
                     0
                 } else {
                     match base {
-                        0x4000_0000 => self.sysinfo_read(offset),
+                        0x4000_0000 => peripherals::sysinfo_read(offset),
                         0x4002_0000 => self.resets_read(offset),
                         0x4001_0000 => self.clocks_read(offset),
                         0x4004_8000 => self.xosc_read(offset),
@@ -3925,6 +3925,7 @@ impl CoreBus for Bus {
 
     #[inline(always)]
     fn gpio_write(&mut self, oe: bool, bank: usize, op: GpioOp, value: u32) {
+        let value = value & crate::sio::gpio_mask(bank);
         let register = self.sio.gpio_register_mut(oe, bank);
         match op {
             GpioOp::Put => *register = value,
@@ -3939,7 +3940,7 @@ impl CoreBus for Bus {
         if bank == 0 {
             self.gpio_in.load(Ordering::Relaxed)
         } else {
-            self.gpio_in_hi.load(Ordering::Relaxed)
+            self.gpio_in_hi.load(Ordering::Relaxed) & crate::sio::GPIO_HI_MASK
         }
     }
 

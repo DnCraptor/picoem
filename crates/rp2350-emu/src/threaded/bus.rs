@@ -208,7 +208,7 @@ impl WorkerBus {
                 .unwrap()
                 .resets_read(offset),
             0x400D_0000 => self.shared.peripherals.qmi.lock().unwrap().qmi_read(offset),
-            0x4000_0000 => sysinfo_read(offset),
+            0x4000_0000 => crate::bus::peripherals::sysinfo_read(offset),
 
             TIMER0_BASE => self
                 .shared
@@ -754,7 +754,7 @@ impl WorkerBus {
     fn gpio_hi_in_fresh(&self) -> u32 {
         let base = self.shared.gpio.read_in_hi();
         let (ext_val, ext_mask) = self.shared.gpio.read_external_hi();
-        (base & !ext_mask) | (ext_val & ext_mask)
+        ((base & !ext_mask) | (ext_val & ext_mask)) & crate::sio::GPIO_HI_MASK
     }
 
     /// The core handles INTERP and TMDS reads before the shared bus.
@@ -1554,17 +1554,6 @@ fn is_xip_sram_addr(addr: u32) -> bool {
     (0x13FF_C000..0x1400_0000).contains(&addr)
 }
 
-/// SYSINFO (0x4000_0000) — read-only. Mirrors `Bus::sysinfo_read`.
-/// Free function so we don't need to lock any mutex for this.
-fn sysinfo_read(offset: u32) -> u32 {
-    match offset {
-        0x000 => 0x0000_0002, // CHIP_ID: RP2350
-        0x004 => 0x0000_0000, // PACKAGE_SEL
-        0x008 => 0x0000_0001, // PLATFORM: ASIC
-        _ => 0,
-    }
-}
-
 // =======================================================================
 // Tests (LLD V7 §11 items 1-12)
 // =======================================================================
@@ -2000,10 +1989,11 @@ mod tests {
             let _ = bus.read32(0x4002_0000, 0); // RESETS
             let _ = bus.read32(0x400D_0000, 0); // QMI
             // SYSINFO CHIP_ID is deterministic.
-            assert_eq!(bus.read32(0x4000_0000, 0), 0x0000_0002);
+            assert_eq!(bus.read32(0x4000_0000, 0), 0x2000_4927);
             // SYSINFO PACKAGE_SEL + PLATFORM (cover sysinfo_read match).
             assert_eq!(bus.read32(0x4000_0004, 0), 0);
-            assert_eq!(bus.read32(0x4000_0008, 0), 0x1);
+            assert_eq!(bus.read32(0x4000_0008, 0), 0);
+            assert_eq!(bus.read32(0x4000_0014, 0), 0x5a09_d5a2);
             // SYSINFO unmapped offset → 0 (last sysinfo_read arm).
             assert_eq!(bus.read32(0x4000_0100, 0), 0);
         }

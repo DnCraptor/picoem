@@ -145,6 +145,20 @@ fn forced_irqs_reach_both_cores_with_the_enable_mask_clear() {
     }
 }
 
+#[test]
+fn sio_high_bank_has_a_reserved_byte() {
+    use crate::core::bus_trait::{CoreBus, GpioOp};
+    let mut bus = Bus::new();
+    for (oe, base) in [(false, 0xd000_0014), (true, 0xd000_0034)] {
+        bus.write32(base, u32::MAX, 0);
+        assert_eq!(bus.gpio_read(oe, 1), 0xff00_ffff);
+        bus.gpio_write(oe, 1, GpioOp::Xor, u32::MAX);
+        assert_eq!(bus.read32(base, 0), 0);
+        bus.write32(base + 8, u32::MAX, 0);
+        assert_eq!(bus.read32(base, 0), 0xff00_ffff);
+    }
+}
+
 const GPIO_CTRL: u32 = 0x4002_8004;
 const GPIO_PAD: u32 = 0x4003_8004;
 const M1_UNCACHED: u32 = 0x1500_0000;
