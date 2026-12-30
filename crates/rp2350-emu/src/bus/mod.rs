@@ -1404,6 +1404,39 @@ impl Bus {
         self.flash_loaded = loaded;
     }
 
+    pub(crate) fn update_gpio(&mut self) {
+        use crate::peripherals::io_bank0::{Pins, pin_bits};
+        let sio = Pins {
+            value: pin_bits(self.sio.gpio_out, self.sio.gpio_hi_out),
+            mask: pin_bits(self.sio.gpio_oe, self.sio.gpio_hi_oe),
+        };
+        let pio = self.pio.each_ref().map(|p| Pins {
+            value: u64::from(p.pad_out) << p.gpio_base(),
+            mask: u64::from(p.pad_oe) << p.gpio_base(),
+        });
+        let wired = Pins {
+            value: self.gpio_wired_level,
+            mask: self.gpio_wired,
+        };
+        let external = Pins {
+            value: pin_bits(
+                self.gpio_external_in.load(Ordering::Relaxed),
+                self.gpio_external_in_hi.load(Ordering::Relaxed),
+            ),
+            mask: pin_bits(self.gpio_external_mask, self.gpio_external_mask_hi),
+        };
+        let input = self.io_bank0.sample(
+            &mut self.pads_bank0,
+            [sio, pio[0], pio[1], pio[2]],
+            self.qmi.cs1_asserted(),
+            wired,
+            external,
+        );
+        self.gpio_in.store(input as u32, Ordering::Relaxed);
+        self.gpio_in_hi
+            .store((input >> 32) as u32, Ordering::Relaxed);
+    }
+
     /// Apply external-input stimulus to GPIOs 32..47 in one call.
     ///
     /// Bit `i` of `value` and `mask` corresponds to GPIO `32 + i`. Mask
@@ -3655,6 +3688,9 @@ impl Bus {
                     addr
                 );
                 self.sio.write32(reg_offset, val, core as usize);
+                if Self::is_sio_gpio_out_replicating_reg(reg_offset) {
+                    self.update_gpio();
+                }
                 // FIFO_WR event signaling: set event_flag for receiver core.
                 if let Some(receiver) = self.sio.pending_fifo_event.take() {
                     self.atomics.set_event_flag(receiver);
@@ -3887,6 +3923,7 @@ impl CoreBus for Bus {
             GpioOp::Set => *register |= value,
             GpioOp::Clear => *register &= !value,
         }
+        self.update_gpio();
     }
 
     #[inline(always)]

@@ -160,6 +160,30 @@ fn sio_high_bank_has_a_reserved_byte() {
 }
 
 #[test]
+fn wired_clock_release_is_visible_within_a_quantum() {
+    use crate::core::bus_trait::{CoreBus, GpioOp};
+    let mut emu = crate::Emulator::new(Default::default());
+    for pin in [0, 46] {
+        let bit = 1 << (pin % 32);
+        let bank = pin / 32;
+        emu.gpio_wire(1 << pin, 1 << pin);
+        crate::pio_tests::select_gpio(&mut emu, pin, 5);
+        let bus = &mut emu.bus;
+        let input = 0xd000_0004 + bank * 4;
+        assert_eq!(bus.read32(input, 0) & bit, bit);
+        bus.write32(0xd000_0038 + bank * 4, bit, 0);
+        assert_eq!(bus.gpio_read_in(bank as usize) & bit, 0);
+        bus.gpio_write(true, bank as usize, GpioOp::Clear, bit);
+        assert_eq!(bus.read32(input, 0) & bit, bit);
+        bus.gpio_write(true, bank as usize, GpioOp::Set, bit);
+        bus.write32(0xd000_0040 + bank * 4, bit, 0);
+        assert_eq!(bus.gpio_read_in(bank as usize) & bit, bit);
+        let events = bus.read32(0x4002_8230 + pin / 8 * 4, 0);
+        assert_eq!((events >> (pin % 8 * 4)) & 15, 0xe);
+    }
+}
+
+#[test]
 fn inover_applies_to_sio_but_not_the_irq_input() {
     let mut emu = crate::Emulator::new(Default::default());
     emu.bus.write32(GPIO_CTRL + 46 * 8, 2 << 16 | 31, 0);

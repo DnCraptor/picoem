@@ -461,6 +461,7 @@ impl Bus {
             self.pads_bank0.write32(offset, value, alias);
         }
         self.update_psram_cs();
+        self.update_gpio();
     }
 
     // --- QMI (0x400D0000) --- QSPI memory interface

@@ -1403,37 +1403,7 @@ impl Emulator {
     }
 
     pub(crate) fn update_gpio(&mut self) {
-        use crate::peripherals::io_bank0::{Pins, pin_bits};
-        let bus = &mut self.bus;
-        let sio = Pins {
-            value: pin_bits(bus.sio.gpio_out, bus.sio.gpio_hi_out),
-            mask: pin_bits(bus.sio.gpio_oe, bus.sio.gpio_hi_oe),
-        };
-        let pio = bus.pio.each_ref().map(|p| Pins {
-            value: u64::from(p.pad_out) << p.gpio_base(),
-            mask: u64::from(p.pad_oe) << p.gpio_base(),
-        });
-        let wired = Pins {
-            value: bus.gpio_wired_level,
-            mask: bus.gpio_wired,
-        };
-        let external = Pins {
-            value: pin_bits(
-                bus.gpio_external_in.load(Ordering::Relaxed),
-                bus.gpio_external_in_hi.load(Ordering::Relaxed),
-            ),
-            mask: pin_bits(bus.gpio_external_mask, bus.gpio_external_mask_hi),
-        };
-        let input = bus.io_bank0.sample(
-            &mut bus.pads_bank0,
-            [sio, pio[0], pio[1], pio[2]],
-            bus.qmi.cs1_asserted(),
-            wired,
-            external,
-        );
-        bus.gpio_in.store(input as u32, Ordering::Relaxed);
-        bus.gpio_in_hi
-            .store((input >> 32) as u32, Ordering::Relaxed);
+        self.bus.update_gpio();
     }
 
     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
