@@ -1321,7 +1321,8 @@ impl Bus {
                 let canonical = addr & !0x3000;
                 let base = canonical & 0xFFFF_F000;
                 if base == PIO0_BASE || base == PIO1_BASE {
-                    let pio_offset = canonical & 0x0000_0FFF;
+                    // Whichever byte lane the address names, it is the same word
+                    let pio_offset = canonical & 0x0000_0FFC;
                     // TXF0-3: byte-replicate (ARM AHB-Lite HSIZE=0
                     // replication) and push to the TX FIFO. All other
                     // PIO registers: 32-bit access only — byte writes
@@ -1422,7 +1423,8 @@ impl Bus {
                 let canonical = addr & !0x3000;
                 let base = canonical & 0xFFFF_F000;
                 if base == PIO0_BASE || base == PIO1_BASE {
-                    let pio_offset = canonical & 0x0000_0FFF;
+                    // Whichever halfword lane the address names, it is the same word
+                    let pio_offset = canonical & 0x0000_0FFC;
                     // TXF0-3: halfword-replicate (ARM AHB-Lite HSIZE=1
                     // replication) and push to the TX FIFO. All other
                     // PIO registers: 32-bit access only.
@@ -2734,6 +2736,22 @@ mod tests {
             val, 0x12341234,
             "halfword 0x1234 must be replicated to both lanes"
         );
+    }
+
+    #[test]
+    fn pio_txf_narrow_write_in_any_lane_pushes_replicated_word() {
+        let mut bus = Bus::new();
+        for sm in 0..4 {
+            let txf = PIO1_BASE + 0x010 + 4 * sm as u32;
+            for lane in 0..4 {
+                bus.write8(txf + lane, 0x42);
+                assert_eq!(bus.pio[1].pop_tx(sm), Some(0x4242_4242));
+            }
+            for lane in [0, 2] {
+                bus.write16(txf + lane, 0x1234);
+                assert_eq!(bus.pio[1].pop_tx(sm), Some(0x1234_1234));
+            }
+        }
     }
 
     #[test]

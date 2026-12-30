@@ -139,6 +139,8 @@ impl ThreadedEmulator {
             #[cfg(feature = "testing")]
                 pending_panic_inject: _,
             bus_is_placeholder: _,
+            // (the workers step the PIO blocks without an SD card at their pins)
+            sd_at_pins: _,
             shutdown_requested,
         } = emu;
         // ThreadedEmulator currently only supports the Arm arm — RISC-V
@@ -2040,6 +2042,38 @@ mod tests {
             scratch[0].pop_tx(0),
             Some(0xCAFE_BABE),
             "WriteReg(TXF0) must land in SM[0].tx_fifo via PioBlock::write32",
+        );
+    }
+
+    /// A byte or a halfword written to a TX FIFO is in every lane of the word,
+    /// whichever of the lanes and of the aliases the address names, as it is
+    /// with the serial `Bus`.
+    #[test]
+    fn pio_narrow_txf_writes_are_in_every_lane() {
+        use crate::core::CoreBus;
+
+        let threaded = ThreadedEmulator::from_emulator(Emulator::new(Config::default()));
+        {
+            let mut bus = WorkerBus::new(0, threaded.shared.clone());
+            bus.write8(0x5030_0014, 0xA5, 0);
+            bus.write8(0x5030_0017, 0x3C, 0);
+            bus.write16(0x5030_001E, 0xBEEF, 0);
+            bus.write8(0x5030_2010, 0x81, 0);
+        }
+        let word = |offset, val, alias| PioCommand::WriteReg {
+            block: 1,
+            offset,
+            val,
+            alias,
+        };
+        assert_eq!(
+            threaded.shared.pio.drain_commands(1),
+            [
+                word(0x014, 0xA5A5_A5A5, 0),
+                word(0x014, 0x3C3C_3C3C, 0),
+                word(0x01C, 0xBEEF_BEEF, 0),
+                word(0x010, 0x8181_8181, 2),
+            ]
         );
     }
 

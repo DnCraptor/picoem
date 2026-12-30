@@ -44,6 +44,8 @@ pub struct StateMachine {
 
     // Stall context (for re-evaluating stall conditions)
     pub(crate) stall_kind: StallKind,
+    /// The IN that stalls has shifted: only its autopush is still to come.
+    pub(crate) autopush_waits: bool,
 
     // Clock divider (16.8 fractional)
     pub(crate) clkdiv_int: u16,
@@ -143,6 +145,7 @@ impl StateMachine {
             pending_exec: None,
             sm_id: 0,
             stall_kind: StallKind::None,
+            autopush_waits: false,
             clkdiv_int: 1,
             clkdiv_frac: 0,
             clkdiv_acc: 0,
@@ -491,6 +494,7 @@ impl StateMachine {
         // Clear any existing stall/delay
         self.stalled = false;
         self.stall_kind = StallKind::None;
+        self.autopush_waits = false;
         self.delay_count = 0;
         self.pending_exec = Some(insn);
         self.execute_cycle(
@@ -776,34 +780,25 @@ impl StateMachine {
 
     /// IN instruction.
     ///
-    /// Per RP2040 datasheet §3.5.4: an IN instruction with autopush
-    /// enabled must STALL before shifting when there is a pending
-    /// autopush (`isr_count >= threshold`) and the RX FIFO is full.
-    /// Shifting while stalled would destroy the per-byte alignment the
-    /// consumer (DMA, blocking CPU reads) depends on, silently dropping
-    /// data. Earlier revisions retained ISR without stalling — good for
-    /// one-shot tests, fatal for the rp2040-psram SPI driver which
-    /// starves its `dma_channel_wait_for_finish_blocking` because DMA
-    /// only ever gets one 32-bit word instead of N discrete bytes.
+    /// Per RP2040 datasheet §3.5.4: an IN that reaches the threshold of
+    /// autopush shifts, and with the RX FIFO full it stalls until there is
+    /// room for the ISR. It does not leave the push to the next IN: after the
+    /// last byte of a transfer there is none, and the consumer (DMA, blocking
+    /// CPU reads) would wait for that byte for ever.
     fn exec_in(&mut self, source: u8, bit_count: u8, gpio_in: u32) {
-        // Pending autopush check BEFORE shifting: if the ISR already
-        // holds >= threshold bits, flush it to RX now. A full RX FIFO
-        // stalls this instruction (real-HW back-pressure); the stall
-        // resolves when a consumer drains RX.
-        if self.is_autopush_enabled() {
-            let threshold = self.push_threshold();
-            if self.isr_count >= threshold {
-                if self.rx_fifo.is_full() {
-                    self.stalled = true;
-                    self.stall_kind = StallKind::Push;
-                    return;
-                }
-                self.rx_fifo.push(self.isr);
-                self.last_autopush_word = self.isr;
-                self.isr = 0;
-                self.isr_count = 0;
-                self.autopush_count = self.autopush_count.wrapping_add(1);
+        if std::mem::take(&mut self.autopush_waits) {
+            self.autopush();
+            return;
+        }
+        // Bits enough before it shifts: the threshold is another one since,
+        // or an instruction by SMn_INSTR has ended the stall
+        if self.is_autopush_enabled() && self.isr_count >= self.push_threshold() {
+            if self.rx_fifo.is_full() {
+                self.stalled = true;
+                self.stall_kind = StallKind::Push;
+                return;
             }
+            self.autopush();
         }
 
         let in_shiftdir_right = (self.shiftctrl >> 18) & 1 != 0;
@@ -849,21 +844,23 @@ impl StateMachine {
 
         self.isr_count = (self.isr_count + bit_count).min(32);
 
-        // Post-shift autopush: if this IN just pushed the ISR over the
-        // threshold AND the RX FIFO has room, push immediately.
-        // (The pre-shift pending-autopush check handles the
-        // threshold-already-reached case — this arm handles threshold
-        // freshly reached on this instruction.)
-        if self.is_autopush_enabled() {
-            let threshold = self.push_threshold();
-            if self.isr_count >= threshold && !self.rx_fifo.is_full() {
-                self.rx_fifo.push(self.isr);
-                self.last_autopush_word = self.isr;
-                self.isr = 0;
-                self.isr_count = 0;
-                self.autopush_count = self.autopush_count.wrapping_add(1);
+        if self.is_autopush_enabled() && self.isr_count >= self.push_threshold() {
+            if self.rx_fifo.is_full() {
+                self.stalled = true;
+                self.stall_kind = StallKind::Push;
+                self.autopush_waits = true;
+            } else {
+                self.autopush();
             }
         }
+    }
+
+    fn autopush(&mut self) {
+        self.rx_fifo.push(self.isr);
+        self.last_autopush_word = self.isr;
+        self.isr = 0;
+        self.isr_count = 0;
+        self.autopush_count = self.autopush_count.wrapping_add(1);
     }
 
     /// OUT instruction. Returns true if destination is PC (PC was set).

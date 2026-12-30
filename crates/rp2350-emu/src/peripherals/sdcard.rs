@@ -211,6 +211,7 @@ impl SdCard {
     fn execute(&mut self) {
         let c: [u8; 6] = self.command[..].try_into().expect("six bytes");
         self.command.clear();
+        tracing::info!("SD card: {c:02x?}");
         let (index, arg) = (c[0] & 0x3F, u32::from_be_bytes([c[1], c[2], c[3], c[4]]));
         let app = std::mem::take(&mut self.app);
         let mut r1 = if self.ready { 0 } else { IDLE };
@@ -375,13 +376,25 @@ impl SpiDevice for SdCard {
     }
 
     fn exchange(&mut self, byte: u8) -> u8 {
+        let out = self.send();
+        self.take(byte);
+        out
+    }
+}
+
+impl SdCard {
+    /// The byte that goes out while the next one comes in.
+    fn send(&mut self) -> u8 {
         if self.out.is_empty()
             && let State::Reading(block) = self.state
         {
             self.send_block(block);
             self.state = State::Reading(block.wrapping_add(1));
         }
-        let out = self.out.pop_front().unwrap_or(0xFF);
+        self.out.pop_front().unwrap_or(0xFF)
+    }
+
+    fn take(&mut self, byte: u8) {
         if let State::Writing { block, multiple } = self.state
             && self.command.is_empty()
             && (self.receiving || byte >> 6 != 1)
@@ -396,7 +409,80 @@ impl SpiDevice for SdCard {
                 self.execute();
             }
         }
-        out
+    }
+}
+
+/// GPIOs of a card at a PIO block's pins, all below 32.
+#[derive(Clone, Copy, Debug)]
+pub struct SdPins {
+    pub sck: u8,
+    pub mosi: u8,
+    pub miso: u8,
+    pub cs: u8,
+}
+
+/// The card by its edges, SPI mode 0: it takes a bit when SCK rises and shows
+/// the next one when SCK falls.
+pub(crate) struct SdAtPins {
+    card: SdCard,
+    pub(crate) pins: SdPins,
+    selected: bool,
+    clock: bool,
+    bits: u8,
+    incoming: u8,
+    outgoing: u8,
+}
+
+impl SdAtPins {
+    pub(crate) fn new(card: SdCard, pins: SdPins) -> Self {
+        Self {
+            card,
+            pins,
+            selected: false,
+            clock: false,
+            bits: 0,
+            incoming: 0,
+            outgoing: 0xFF,
+        }
+    }
+
+    /// The pins before the clocks to come. Is its chip select low?
+    pub(crate) fn select(&mut self, pins: u32) -> bool {
+        let on = pins >> self.pins.cs & 1 == 0;
+        if on != self.selected {
+            tracing::info!("SD card: selected {on}, {} bits", self.bits);
+            self.selected = on;
+            self.card.select(on);
+            self.bits = 0;
+            // (It may still be high from a byte that was for nobody)
+            self.clock = pins >> self.pins.sck & 1 != 0;
+            self.outgoing = if on { self.card.send() } else { 0xFF };
+        }
+        on
+    }
+
+    /// SCK and MOSI as they are now.
+    pub(crate) fn see(&mut self, pins: u32) {
+        let clock = pins >> self.pins.sck & 1 != 0;
+        if clock == self.clock {
+            return;
+        }
+        self.clock = clock;
+        if clock {
+            self.incoming = self.incoming << 1 | (pins >> self.pins.mosi & 1) as u8;
+            self.bits += 1;
+        } else if self.bits == 8 {
+            self.bits = 0;
+            self.card.take(self.incoming);
+            self.outgoing = self.card.send();
+        } else if self.bits != 0 {
+            self.outgoing = self.outgoing << 1 | 1;
+        }
+    }
+
+    /// What it puts on MISO, in its place.
+    pub(crate) fn level(&self) -> u32 {
+        u32::from(self.outgoing >> 7) << self.pins.miso
     }
 }
 
@@ -606,5 +692,32 @@ mod tests {
         let csd = h.block(16);
         let size = u32::from_be_bytes([0, csd[7] & 0x3F, csd[8], csd[9]]);
         assert_eq!((size + 1) * 1024, 4096);
+    }
+
+    #[test]
+    fn at_pins_a_byte_goes_out_from_its_top_bit_while_another_comes_in() {
+        let pins = SdPins {
+            sck: 6,
+            mosi: 7,
+            miso: 4,
+            cs: 5,
+        };
+        let mut card = SdAtPins::new(Host::new().0, pins);
+        let mut exchange = |byte: u8| {
+            (0..8).rev().fold(0u8, |got, bit| {
+                let data = u32::from(byte >> bit & 1) << 7;
+                card.select(data);
+                card.see(data);
+                let got = got << 1 | (card.level() >> 4 & 1) as u8;
+                card.see(data | 1 << 6);
+                card.see(data);
+                got
+            })
+        };
+        for b in [0x40, 0, 0, 0, 0, 0x95] {
+            assert_eq!(exchange(b), 0xFF);
+        }
+        let answer = (0..10).map(|_| exchange(0xFF)).find(|r| *r != 0xFF);
+        assert_eq!(answer, Some(IDLE));
     }
 }

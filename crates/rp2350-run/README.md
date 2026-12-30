@@ -21,6 +21,8 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `FLASH_FILE=FILE` | what the flash holds from one run to the next: read at the start if the file is there, the image over it, and written at the end |
 | `PSRAM=8` | a PSRAM chip on chip select 1: 2, 4, 8 or 16 MB |
 | `SD=PATH` | an SD card on SPI0. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
+| `SD_BUS=PIO` | the card is at SCK 6, MOSI 7, MISO 4 for a firmware that drives it by a PIO program; `SPI0` if not given |
+| `TIMING=1` | wait states of the flash and the PSRAM, by the QMI registers. Without it each access of theirs costs what one of SRAM does |
 | `SD_CS=5` | the GPIO of the card's chip select, 5 if not given |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
