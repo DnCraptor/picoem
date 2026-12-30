@@ -15821,8 +15821,8 @@ mod stage2_pwm_coverage {
     fn intf1_and_inte1_slice_8_wrap1_force_path() {
         let mut p = new_pwm();
         let mut irqs = 0u64;
-        p.write32(INTE1, 1, 0, &mut irqs); // bit 0 of INTE1 = slice 8
-        p.write32(INTF1, 1, 0, &mut irqs);
+        p.write32(INTE1, 1 << 8, 0, &mut irqs);
+        p.write32(INTF1, 1 << 8, 0, &mut irqs);
         p.tick(1, &tree(), &mut irqs);
         assert_ne!(irqs & (1u64 << IRQ_PWM_IRQ_WRAP_1), 0);
     }
@@ -32181,12 +32181,10 @@ mod stage6_periph_long_tail {
         fn inte1_intf1_high_byte_paths() {
             let mut p = new_pwm();
             let mut irqs = 0u64;
-            p.write32(INTE1, 0xF, 0, &mut irqs); // bits 0..3 of INTE1 = slices 8..11
-            // INTE1 read returns the 4-bit value (high nibble in inte
-            // shifted down). Round-trip.
-            assert_eq!(p.read32(INTE1) & 0xF, 0xF);
-            p.write32(INTF1, 0x3, 0, &mut irqs);
-            assert_eq!(p.read32(INTF1) & 0xF, 0x3);
+            p.write32(INTE1, 0xffff, 0, &mut irqs);
+            assert_eq!(p.read32(INTE1), 0xfff);
+            p.write32(INTF1, 0x803, 0, &mut irqs);
+            assert_eq!(p.read32(INTF1), 0x803);
         }
 
         // INTS0 + INTS1 read-only — writes ignored.

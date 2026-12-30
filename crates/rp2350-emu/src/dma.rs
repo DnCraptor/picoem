@@ -16,9 +16,8 @@
 //!   enable target channel (if not self).
 //! * `CH_ABORT`: writing 1-bits clears `BUSY` immediately on those
 //!   channels.
-//! * `INTE0`/`INTE1`/`INTS0`/`INTS1`/`INTR`: per-channel enable masks.
-//!   `INTR` latches on transfer completion; `INTS0`/`INTS1` are W1C on
-//!   `INTR` bits. `DMA_IRQ_0` / `DMA_IRQ_1` on NVIC lines 10 / 11.
+//! * Four interrupt outputs with independent channel masks and force registers.
+//!   Writing INTS clears the corresponding raw completion flags.
 //! * One transfer per clock. Each round gives all high-priority channels
 //!   a turn, then one low-priority channel.
 //! * Per-channel byte swap and address steps of -1, 0, 1 or 2 transfers.
@@ -39,6 +38,7 @@
 //! models one outstanding beat, without separate read and write pipelines.
 
 use crate::bus::Bus;
+use crate::peripherals::IrqMask;
 use crate::dreq::{DREQ_FORCE, DREQ_PIO2_RX3, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
 use crate::peripherals::pwm::PWM_SLICE_COUNT;
@@ -97,6 +97,7 @@ const CH_DBG_CTDREQ_OFFSET: u32 = 0x800;
 // reset, DREQ_TIMER0 never asserted, BUSY never cleared (Residual
 // C.2.1, 2026-04-17).
 const REG_INTR: u32 = 0x400;
+const IRQ_STRIDE: u32 = 0x10;
 const REG_INTE0: u32 = 0x404;
 const REG_INTF0: u32 = 0x408;
 const REG_INTS0: u32 = 0x40C;
@@ -333,20 +334,9 @@ pub struct Dma {
     channels: [DmaChannel; NUM_CHANNELS],
     starting: u16,
     pending: Option<PendingBeat>,
-    /// Raw interrupt status. Bit N latches when channel N's
-    /// `trans_count` hits 0 (or via `INTF` force). Low 16 bits used.
+    /// Raw channel completions. Each output can force additional IRQs.
     intr: u32,
-    inte0: u32,
-    inte1: u32,
-    intf0: u32,
-    intf1: u32,
-    /// INTE2/INTF2/INTE3/INTF3: added by Residual C.2.1.  Reads of
-    /// INTS2/INTS3 return `(intr | intfN) & inteN` so firmware's
-    /// read-modify-write sequences round-trip correctly.
-    inte2: u32,
-    inte3: u32,
-    intf2: u32,
-    intf3: u32,
+    irq: [IrqMask; 4],
     timer: [u32; 4],
     /// Fractional accumulators for the four DMA-internal pacing timers
     /// (TREQ 59..62). Each timer's register is `X[31:16]:Y[15:0]`;
@@ -390,14 +380,7 @@ impl Dma {
             starting: 0,
             pending: None,
             intr: 0,
-            inte0: 0,
-            inte1: 0,
-            intf0: 0,
-            intf1: 0,
-            inte2: 0,
-            inte3: 0,
-            intf2: 0,
-            intf3: 0,
+            irq: [IrqMask::default(); 4],
             timer: [0; 4],
             timer_accum: [0; 4],
             timer_dreq_asserted: [false; 4],
@@ -424,7 +407,9 @@ impl Dma {
     /// IRQ is latched.
     #[inline]
     pub fn is_idle(&self) -> bool {
-        !self.channels.iter().any(|c| c.busy) && self.intr == 0
+        !self.channels.iter().any(|c| c.busy)
+            && self.intr == 0
+            && self.irq.iter().all(|mask| mask.force == 0)
     }
 
     /// True iff `tick()` could observably change state on this cycle.
@@ -501,21 +486,18 @@ impl Dma {
         }
         match offset {
             REG_INTR => self.intr,
-            REG_INTE0 => self.inte0,
-            REG_INTE1 => self.inte1,
-            REG_INTF0 => self.intf0,
-            REG_INTF1 => self.intf1,
-            REG_INTS0 => (self.intr | self.intf0) & self.inte0,
-            REG_INTS1 => (self.intr | self.intf1) & self.inte1,
-            // IRQ2/IRQ3 (Residual C.2.1).  Read-side produces the
-            // same pattern as IRQ0/IRQ1 so firmware read-modify-write
-            // sequences round-trip.
-            REG_INTE2 => self.inte2,
-            REG_INTE3 => self.inte3,
-            REG_INTF2 => self.intf2,
-            REG_INTF3 => self.intf3,
-            REG_INTS2 => (self.intr | self.intf2) & self.inte2,
-            REG_INTS3 => (self.intr | self.intf3) & self.inte3,
+            REG_INTE0 => self.irq[0].enable,
+            REG_INTF0 => self.irq[0].force,
+            REG_INTS0 => self.irq[0].status(self.intr),
+            REG_INTE1 => self.irq[1].enable,
+            REG_INTF1 => self.irq[1].force,
+            REG_INTS1 => self.irq[1].status(self.intr),
+            REG_INTE2 => self.irq[2].enable,
+            REG_INTF2 => self.irq[2].force,
+            REG_INTS2 => self.irq[2].status(self.intr),
+            REG_INTE3 => self.irq[3].enable,
+            REG_INTF3 => self.irq[3].force,
+            REG_INTS3 => self.irq[3].status(self.intr),
             REG_TIMER0 => self.timer[0],
             REG_TIMER1 => self.timer[1],
             REG_TIMER2 => self.timer[2],
@@ -575,33 +557,16 @@ impl Dma {
                 let stored = apply_alias(self.intr, value, alias);
                 self.intr &= !stored;
             }
-            REG_INTE0 => self.inte0 = apply_alias(self.inte0, value, alias) & CHANNEL_MASK,
-            REG_INTE1 => self.inte1 = apply_alias(self.inte1, value, alias) & CHANNEL_MASK,
-            REG_INTF0 => self.intf0 = apply_alias(self.intf0, value, alias) & CHANNEL_MASK,
-            REG_INTF1 => self.intf1 = apply_alias(self.intf1, value, alias) & CHANNEL_MASK,
-            REG_INTS0 => {
-                // INTS is W1C on INTR bits (datasheet §12.6.6).
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTE0 | REG_INTE1 | REG_INTE2 | REG_INTE3 => {
+                let irq = ((offset - REG_INTE0) / IRQ_STRIDE) as usize;
+                self.irq[irq].write_enable(value, alias, CHANNEL_MASK);
             }
-            REG_INTS1 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTF0 | REG_INTF1 | REG_INTF2 | REG_INTF3 => {
+                let irq = ((offset - REG_INTF0) / IRQ_STRIDE) as usize;
+                self.irq[irq].write_force(value, alias, CHANNEL_MASK);
             }
-            // IRQ2/IRQ3 storage-only writes (Residual C.2.1).  Same RMW
-            // semantics as IRQ0/IRQ1 so firmware round-trips but no
-            // NVIC fan-out (tracked in tech_debt.md).
-            REG_INTE2 => self.inte2 = apply_alias(self.inte2, value, alias) & CHANNEL_MASK,
-            REG_INTE3 => self.inte3 = apply_alias(self.inte3, value, alias) & CHANNEL_MASK,
-            REG_INTF2 => self.intf2 = apply_alias(self.intf2, value, alias) & CHANNEL_MASK,
-            REG_INTF3 => self.intf3 = apply_alias(self.intf3, value, alias) & CHANNEL_MASK,
-            REG_INTS2 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
-            }
-            REG_INTS3 => {
-                let bits = apply_alias(0, value, alias);
-                self.intr &= !bits;
+            REG_INTS0 | REG_INTS1 | REG_INTS2 | REG_INTS3 => {
+                self.intr &= !apply_alias(0, value, alias);
             }
             REG_TIMER0 => self.timer[0] = apply_alias(self.timer[0], value, alias),
             REG_TIMER1 => self.timer[1] = apply_alias(self.timer[1], value, alias),
@@ -1089,18 +1054,11 @@ impl Dma {
     /// after [`Self::tick`] so both cores' NVICs latch any just-completed
     /// transfer. Phase 3 Stage 1 migrated the storage off `Bus`.
     pub fn route_irqs(&self, atomics: &crate::threaded::CoreAtomics) {
-        if (self.intr | self.intf0) & self.inte0 != 0 {
-            // DMA IRQs are shared — both cores see them.
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_0);
-        }
-        if (self.intr | self.intf1) & self.inte1 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_1);
-        }
-        if (self.intr | self.intf2) & self.inte2 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_2);
-        }
-        if (self.intr | self.intf3) & self.inte3 != 0 {
-            atomics.assert_irq_shared(IRQ_DMA_IRQ_3);
+        let lines = [IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3];
+        for (mask, line) in self.irq.iter().zip(lines) {
+            if mask.status(self.intr) != 0 {
+                atomics.assert_irq_shared(line);
+            }
         }
     }
 }

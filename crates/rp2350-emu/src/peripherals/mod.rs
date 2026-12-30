@@ -51,6 +51,27 @@ mod phase1_tests;
 #[cfg(test)]
 mod phase2_tests;
 
+/// The force register feeds the IRQ output after the enable mask.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IrqMask {
+    pub enable: u32,
+    pub force: u32,
+}
+
+impl IrqMask {
+    pub fn status(self, raw: u32) -> u32 {
+        (raw & self.enable) | self.force
+    }
+
+    pub fn write_enable(&mut self, value: u32, alias: u32, mask: u32) {
+        apply_alias_rmw(&mut self.enable, value & mask, alias);
+    }
+
+    pub fn write_force(&mut self, value: u32, alias: u32, mask: u32) {
+        apply_alias_rmw(&mut self.force, value & mask, alias);
+    }
+}
+
 /// Apply an APB alias read-modify-write onto a plain-storage register.
 ///
 /// Alias encoding (HLD V5 §5.4), in the 2-bit normalised form used

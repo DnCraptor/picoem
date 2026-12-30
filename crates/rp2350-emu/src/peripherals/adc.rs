@@ -34,7 +34,7 @@ use picoem_common::clocks::{ClockTree, RP2350_ADC_CLK_HZ};
 
 use crate::irq::IRQ_ADC_IRQ_FIFO;
 
-use super::apply_alias_rmw;
+use super::{IrqMask, apply_alias_rmw};
 
 /// ADC base (RP2350 datasheet §12.4).
 pub const ADC_BASE: u32 = 0x400A_0000;
@@ -111,8 +111,7 @@ pub struct AdcRegs {
     fcs: u32,
     div: u32,
     intr: u32,
-    inte: u32,
-    intf: u32,
+    irq: IrqMask,
     fifo: VecDeque<u16>,
     last_sample: u16,
     adc_phase: u64,
@@ -130,8 +129,7 @@ impl AdcRegs {
             fcs: 0,
             div: 0,
             intr: 0,
-            inte: 0,
-            intf: 0,
+            irq: IrqMask::default(),
             fifo: VecDeque::with_capacity(ADC_FIFO_DEPTH),
             last_sample: 0,
             adc_phase: 0,
@@ -264,7 +262,7 @@ impl AdcRegs {
     }
 
     fn route_irq(&self, irqs: &mut u64) {
-        if ((self.intr | self.intf) & self.inte) != 0 {
+        if self.irq.status(self.intr) != 0 {
             *irqs |= 1u64 << self.nvic_irq;
         }
     }
@@ -291,9 +289,9 @@ impl AdcRegs {
             FIFO => self.fifo_pop_word(),
             DIV => self.div,
             INTR => self.intr,
-            INTE => self.inte,
-            INTF => self.intf,
-            INTS => (self.intr | self.intf) & self.inte,
+            INTE => self.irq.enable,
+            INTF => self.irq.force,
+            INTS => self.irq.status(self.intr),
             _ => 0,
         }
     }
@@ -371,15 +369,11 @@ impl AdcRegs {
             }
             INTR => {}
             INTE => {
-                let mut stored = self.inte;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.inte = stored & INTR_FIFO;
+                self.irq.write_enable(value, alias, INTR_FIFO);
                 self.route_irq(irqs);
             }
             INTF => {
-                let mut stored = self.intf;
-                apply_alias_rmw(&mut stored, value, alias);
-                self.intf = stored & INTR_FIFO;
+                self.irq.write_force(value, alias, INTR_FIFO);
                 self.route_irq(irqs);
             }
             INTS => {}

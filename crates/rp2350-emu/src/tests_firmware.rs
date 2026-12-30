@@ -120,6 +120,31 @@ fn absent_cs1_never_reads_cs0() {
     assert_eq!(bus.read32(0x1000_0240, 0), 0x1234_5678);
 }
 
+#[test]
+fn forced_irqs_reach_both_cores_with_the_enable_mask_clear() {
+    use crate::irq::*;
+    use crate::peripherals::{adc, pwm};
+    for (force, source, line) in [
+        (0x5000_0408, 1, IRQ_DMA_IRQ_0),
+        (0x5000_0418, 2, IRQ_DMA_IRQ_1),
+        (0x5000_0428, 4, IRQ_DMA_IRQ_2),
+        (0x5000_0438, 8, IRQ_DMA_IRQ_3),
+        (pwm::PWM_BASE + pwm::INTF0, 1 << 11, IRQ_PWM_IRQ_WRAP_0),
+        (pwm::PWM_BASE + pwm::INTF1, 1, IRQ_PWM_IRQ_WRAP_1),
+        (adc::ADC_BASE + adc::INTF, 1, IRQ_ADC_IRQ_FIFO),
+    ] {
+        let mut bus = Bus::new();
+        bus.write32(force, source, 0);
+        bus.tick_peripherals(1);
+        assert_eq!(bus.read32(force + 4, 0), source);
+        for core in 0..2 {
+            assert_ne!(bus.atomics.irq_pending_load(core) & (1 << line), 0);
+        }
+        bus.write32(force + 0x3000, source, 0);
+        assert_eq!(bus.read32(force + 4, 0), 0);
+    }
+}
+
 const GPIO_CTRL: u32 = 0x4002_8004;
 const GPIO_PAD: u32 = 0x4003_8004;
 const M1_UNCACHED: u32 = 0x1500_0000;
