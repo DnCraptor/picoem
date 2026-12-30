@@ -81,7 +81,7 @@ impl Bus {
                 self.io_bank0.reset();
             }
             if self.is_held_in_reset_bit(super::RESET_PADS_BANK0) {
-                self.pads_bank0.reset();
+                self.pads_bank0.reset_registers();
             }
             self.update_psram_cs();
             if self.is_held_in_reset_bit(super::RESET_HSTX) {

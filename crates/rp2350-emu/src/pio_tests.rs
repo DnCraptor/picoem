@@ -111,30 +111,32 @@ fn test_gpio_in_moved_to_bus() {
 }
 
 #[test]
-fn test_gpio_merge_pio_overrides_sio() {
-    // SIO drives pin 5 = 1. PIO0 drives pin 5 = 0 (with OE).
-    // Verify bus.gpio_in bit 5 = 0 (PIO wins).
+fn funcsel_selects_exactly_one_output_source() {
     let mut emu = Emulator::new(Config::default());
-    // SIO: set pin 5 high with OE
     emu.bus.sio.gpio_out = 1 << 5;
     emu.bus.sio.gpio_oe = 1 << 5;
-    // PIO0 pad_out: pin 5 = 0, pad_oe: pin 5 driven
     emu.bus.pio[0].pad_oe = 1 << 5;
-    emu.bus.pio[0].pad_out = 0; // pin 5 = 0
-
     emu.update_gpio();
-    assert_eq!(
-        emu.bus.gpio_in.load(Ordering::Relaxed) & (1 << 5),
-        0,
-        "PIO overrides SIO on pin 5"
-    );
+    assert!(!emu.gpio_read(5));
+    select_gpio(&mut emu, 5, 5);
+    emu.update_gpio();
+    assert!(emu.gpio_read(5));
+    select_gpio(&mut emu, 5, 6);
+    emu.update_gpio();
+    assert!(!emu.gpio_read(5));
+}
+
+pub(crate) fn select_gpio(emu: &mut Emulator, pin: u32, function: u32) {
+    emu.bus.write32(0x4002_8004 + pin * 8, function, 0);
+    emu.bus.write32(0x4003_8004 + pin * 4, 0x56, 0);
 }
 
 #[test]
 fn test_gpio_merge_independent_pins() {
     // PIO drives pin 5, SIO drives pin 10. Both should appear in gpio_in.
     let mut emu = Emulator::new(Config::default());
-    // SIO drives pin 10
+    select_gpio(&mut emu, 5, 6);
+    select_gpio(&mut emu, 10, 5);
     emu.bus.sio.gpio_out = 1 << 10;
     emu.bus.sio.gpio_oe = 1 << 10;
     // PIO0 drives pin 5
@@ -230,6 +232,10 @@ fn update_gpio_maps_pio_gpiobase_16_outputs_to_gpio_in_hi() {
     let mut emu = Emulator::new(Config::default());
 
     emu.bus.pio[1].write32(0x168, 16, 0);
+    for pin in [16, 34, 35, 47] {
+        select_gpio(&mut emu, pin, 7);
+    }
+    select_gpio(&mut emu, 3, 8);
     emu.bus.pio[1].pad_out = (1 << 0) | (1 << 18) | (1 << 19) | (1 << 31);
     emu.bus.pio[1].pad_oe = (1 << 0) | (1 << 18) | (1 << 31);
     // PIO2 stays at base 0; this guards against accidentally making
@@ -261,6 +267,7 @@ fn gpio_external_in_hi_preserved_in_gpio_in_hi_merge() {
     let mut emu = Emulator::new(Config::default());
 
     emu.bus.pio[1].write32(0x168, 16, 0);
+    select_gpio(&mut emu, 34, 7);
     emu.bus.pio[1].pad_out = 0;
     emu.bus.pio[1].pad_oe = 1 << 18; // would drive GPIO34 low.
     emu.bus.set_gpio_external_in_hi(1 << 2, 1 << 2);
@@ -286,6 +293,7 @@ fn test_pio_blinky_gpio25() {
     // Pattern repeats every 3 clocks: HIGH, LOW, LOW(jmp).
 
     let mut emu = pio_test_emulator();
+    select_gpio(&mut emu, 25, 6);
 
     // Load program
     let set_pins_1: u16 = 0xE001; // SET PINS, 1
@@ -352,6 +360,7 @@ fn test_pio_uart_tx_0x55() {
     // the last bit (X was 0, JMP falls through to addr 4).
 
     let mut emu = pio_test_emulator();
+    select_gpio(&mut emu, 0, 6);
 
     let pull_block: u16 = 0x80A0;
     let set_x_7: u16 = 0xE027;
@@ -461,6 +470,8 @@ fn test_pio_spi_clk_mosi() {
     //   bit[12] = side-set value, bits[11:8] = delay
 
     let mut emu = pio_test_emulator();
+    select_gpio(&mut emu, 0, 6);
+    select_gpio(&mut emu, 1, 6);
 
     // Encode instructions (sideset_count=1, bit 12 = sideset)
     let pull_block_s0: u16 = 0x80A0; // 100_0_0000_10100000

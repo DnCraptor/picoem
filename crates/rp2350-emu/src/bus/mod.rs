@@ -358,7 +358,7 @@ pub struct Bus {
     pub(crate) pwm: PwmRegs,
     /// HSTX — the serialiser of GPIO 12 to 19.
     pub(crate) hstx: Hstx,
-    /// IO_BANK0 plain-storage GPIO control (HLD V5 §5.8).
+    /// GPIO mux and per-core interrupt routing.
     pub(crate) io_bank0: IoBank0Regs,
     /// PADS_BANK0 storage of pad drive/pull control; the pull-ups count.
     pub(crate) pads_bank0: PadsBank0Regs,
@@ -1465,7 +1465,9 @@ impl Bus {
         let base =
             (self.gpio_in_hi.load(Ordering::Relaxed) & 0x0000_FFFF) | (qspi_noise & 0xFFFF_0000);
         let ext_mask = self.gpio_external_mask_hi;
-        let ext_val = self.gpio_external_in_hi.load(Ordering::Relaxed);
+        let ext_val = self
+            .io_bank0
+            .high_input(self.gpio_external_in_hi.load(Ordering::Relaxed));
         ((base & !ext_mask) | (ext_val & ext_mask)) & crate::sio::GPIO_HI_MASK
     }
 

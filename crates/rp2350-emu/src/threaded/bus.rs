@@ -346,13 +346,20 @@ impl WorkerBus {
                 .unwrap()
                 .rosc_write(offset, val, alias),
 
-            0x4002_0000 => self
-                .shared
-                .peripherals
-                .resets
-                .lock()
-                .unwrap()
-                .resets_write(offset, val, alias),
+            0x4002_0000 => {
+                let state = {
+                    let mut resets = self.shared.peripherals.resets.lock().unwrap();
+                    resets.resets_write(offset, val, alias);
+                    resets.resets_state
+                };
+                let mut apb = self.shared.peripherals.apb.lock().unwrap();
+                if state & (1 << crate::bus::RESET_IO_BANK0) != 0 {
+                    apb.io_bank0.reset();
+                }
+                if state & (1 << crate::bus::RESET_PADS_BANK0) != 0 {
+                    apb.pads_bank0.reset_registers();
+                }
+            }
             0x400D_0000 => self
                 .shared
                 .peripherals
@@ -1270,6 +1277,11 @@ impl CoreBus for WorkerBus {
                 // through word32 would read-then-write-back and pop
                 // the RX FIFO. Parity with `Bus::write8`
                 // (`bus/mod.rs:1319`).
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                    self.apb_write32(addr & !3, u32::from(val) * 0x0101_0101);
+                    self.shared.monitors.snoop(addr);
+                    return;
+                }
                 if self.try_narrow_write8(addr, val) {
                     self.shared.monitors.snoop(addr);
                     return;
@@ -1345,6 +1357,11 @@ impl CoreBus for WorkerBus {
             }
             0x4 => {
                 // Narrow-write dispatch — same rationale as write8.
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                    self.apb_write32(addr & !3, u32::from(val) * 0x0001_0001);
+                    self.shared.monitors.snoop(addr);
+                    return;
+                }
                 if self.try_narrow_write16(addr, val) {
                     self.shared.monitors.snoop(addr);
                     return;

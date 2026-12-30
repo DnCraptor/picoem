@@ -111,6 +111,10 @@ impl Qmi {
         self.regs[0] & CSR_EN != 0
     }
 
+    pub(crate) fn cs1_asserted(&self) -> bool {
+        self.selected[1]
+    }
+
     pub(crate) fn cs1_quad_read(&self) -> bool {
         let format = self.regs[M1_RFMT as usize / 4];
         let addr_width = format >> 2 & 3;

@@ -91,6 +91,8 @@ pub struct AtomicGpio {
     oe: [AtomicU32; 2],
     /// Packed merged input state: low32 = GPIO0..31, high32 = GPIO32..47.
     in_pins: AtomicU64,
+    #[cfg(feature = "threading")]
+    pub(super) bank_irq: AtomicU32,
     pio_pads: [AtomicPadSnapshot; 3],
     /// Packed external stimulus for GPIOs 0..31: `(val << 32) | mask`.
     external: AtomicU64,
@@ -108,6 +110,8 @@ impl AtomicGpio {
         Self {
             out: [AtomicU32::new(0), AtomicU32::new(0)],
             oe: [AtomicU32::new(0), AtomicU32::new(0)],
+            #[cfg(feature = "threading")]
+            bank_irq: AtomicU32::new(0),
             in_pins: AtomicU64::new(0),
             pio_pads: std::array::from_fn(|_| AtomicPadSnapshot::new()),
             external: AtomicU64::new(0),
@@ -143,6 +147,8 @@ impl AtomicGpio {
         Self {
             out: [AtomicU32::new(gpio_out), AtomicU32::new(0)],
             oe: [AtomicU32::new(gpio_oe), AtomicU32::new(0)],
+            #[cfg(feature = "threading")]
+            bank_irq: AtomicU32::new(0),
             in_pins: AtomicU64::new(pack_banks(gpio_in, gpio_in_hi)),
             pio_pads: std::array::from_fn(|_| AtomicPadSnapshot::new()),
             external: AtomicU64::new(external),

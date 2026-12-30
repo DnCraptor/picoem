@@ -798,7 +798,7 @@ impl Emulator {
         if self.execution_model == ExecutionModel::Threaded {
             return Err("PSRAM requires the serial runtime");
         }
-        if !matches!(gpio, 0 | 8 | 19 | 47) {
+        if !peripherals::io_bank0::supports_cs1(gpio) {
             return Err("PSRAM_CS must be GPIO 0, 8, 19 or 47");
         }
         self.attach_psram(size_bytes);
@@ -1238,13 +1238,17 @@ impl Emulator {
     fn tick_peripherals(&mut self, cycles: u32) {
         self.tick_pio(cycles);
         self.bus.tick_peripherals(cycles);
-        self.route_sio_irqs();
+        self.route_core_irqs();
     }
 
-    fn route_sio_irqs(&mut self) {
+    fn route_core_irqs(&mut self) {
         use crate::irq::{IRQ_SIO_IRQ_BELL, IRQ_SIO_IRQ_FIFO, IRQ_SIO_IRQ_MTIMECMP};
         for core in 0..2 {
             for (irq, level) in [
+                (
+                    crate::irq::IRQ_IO_IRQ_BANK0,
+                    self.bus.io_bank0.irq_pending(core),
+                ),
                 (IRQ_SIO_IRQ_FIFO, self.bus.sio.fifo_irq(core)),
                 (IRQ_SIO_IRQ_BELL, self.bus.sio.doorbell_pending[core] != 0),
                 (IRQ_SIO_IRQ_MTIMECMP, self.bus.sio.mtime_match_asserted[core]),
@@ -1398,44 +1402,38 @@ impl Emulator {
         }
     }
 
-    /// Merge SIO and PIO GPIO outputs into bus.gpio_in.
-    /// PIO output-enable overrides SIO: if a PIO block drives a pin, its value wins.
-    ///
-    /// External-input stimulus (see [`Bus::gpio_external_mask`]) is overlaid
-    /// last so the harness can force pins (CS, address bus, etc.) that would
-    /// otherwise be recomputed every tick. Mask-clear bits reflect whatever
-    /// SIO/PIO produced; mask-set bits reflect `gpio_external_in`.
     pub(crate) fn update_gpio(&mut self) {
-        let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
-        let mut out_hi = self.bus.sio.gpio_hi_out & self.bus.sio.gpio_hi_oe;
-        let mut oe_lo = self.bus.sio.gpio_oe;
-        let mut oe_hi = self.bus.sio.gpio_hi_oe;
-        for pio in &self.bus.pio {
-            let (pio_out_lo, pio_out_hi) = pio.local_to_physical_pins(pio.pad_out);
-            let (pio_oe_lo, pio_oe_hi) = pio.local_to_physical_pins(pio.pad_oe);
-            out_lo = (out_lo & !pio_oe_lo) | (pio_out_lo & pio_oe_lo);
-            out_hi = (out_hi & !pio_oe_hi) | (pio_out_hi & pio_oe_hi);
-            oe_lo |= pio_oe_lo;
-            oe_hi |= pio_oe_hi;
-        }
-        // Where the chip drives nothing: what is outside, or the pad's pull-up
-        let wired = self.bus.gpio_wired;
-        let idle = self.bus.gpio_wired_level & wired | self.bus.pads_bank0.pulled_up() & !wired;
-        out_lo |= idle as u32 & !oe_lo;
-        out_hi |= (idle >> 32) as u32 & !oe_hi;
-        let ext_mask = self.bus.gpio_external_mask;
-        let ext_val = self.bus.gpio_external_in.load(Ordering::Relaxed);
-        self.bus.gpio_in.store(
-            (out_lo & !ext_mask) | (ext_val & ext_mask),
-            Ordering::Relaxed,
+        use crate::peripherals::io_bank0::{Pins, pin_bits};
+        let bus = &mut self.bus;
+        let sio = Pins {
+            value: pin_bits(bus.sio.gpio_out, bus.sio.gpio_hi_out),
+            mask: pin_bits(bus.sio.gpio_oe, bus.sio.gpio_hi_oe),
+        };
+        let pio = bus.pio.each_ref().map(|p| Pins {
+            value: u64::from(p.pad_out) << p.gpio_base(),
+            mask: u64::from(p.pad_oe) << p.gpio_base(),
+        });
+        let wired = Pins {
+            value: bus.gpio_wired_level,
+            mask: bus.gpio_wired,
+        };
+        let external = Pins {
+            value: pin_bits(
+                bus.gpio_external_in.load(Ordering::Relaxed),
+                bus.gpio_external_in_hi.load(Ordering::Relaxed),
+            ),
+            mask: pin_bits(bus.gpio_external_mask, bus.gpio_external_mask_hi),
+        };
+        let input = bus.io_bank0.sample(
+            &mut bus.pads_bank0,
+            [sio, pio[0], pio[1], pio[2]],
+            bus.qmi.cs1_asserted(),
+            wired,
+            external,
         );
-
-        let ext_mask_hi = self.bus.gpio_external_mask_hi;
-        let ext_val_hi = self.bus.gpio_external_in_hi.load(Ordering::Relaxed);
-        self.bus.gpio_in_hi.store(
-            (out_hi & !ext_mask_hi) | (ext_val_hi & ext_mask_hi),
-            Ordering::Relaxed,
-        );
+        bus.gpio_in.store(input as u32, Ordering::Relaxed);
+        bus.gpio_in_hi
+            .store((input >> 32) as u32, Ordering::Relaxed);
     }
 
     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
@@ -1449,8 +1447,26 @@ impl Emulator {
         }
     }
 
-    /// Write a GPIO pin (stub for Phase 1).
-    pub fn gpio_write(&mut self, _pin: u8, _value: bool) {}
+    /// Force one input in the serial test harness. A reset clears the stimulus.
+    pub fn gpio_write(&mut self, pin: u8, value: bool) {
+        self.assert_not_placeholder();
+        let (level, mask) = match pin {
+            0..=31 => (&self.bus.gpio_external_in, &mut self.bus.gpio_external_mask),
+            32..=47 => (
+                &self.bus.gpio_external_in_hi,
+                &mut self.bus.gpio_external_mask_hi,
+            ),
+            _ => return,
+        };
+        let bit = 1 << (pin % 32);
+        *mask |= bit;
+        if value {
+            level.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            level.fetch_and(!bit, Ordering::Relaxed);
+        }
+        self.update_gpio();
+    }
 
     /// Read all GPIO pins as a physical 48-pin bitmask. Debug-only:
     /// asserts the emulator has not been promoted into Threaded mode.
@@ -2235,11 +2251,11 @@ mod stage4_lib_residue {
     }
 
     #[test]
-    fn gpio_write_is_stub_noop() {
+    fn reset_releases_host_gpio_stimulus() {
         let mut emu = Emulator::new(Config::default());
-        // gpio_write is documented as a Phase 1 stub. Just confirm it
-        // doesn't panic and gpio_read still reflects the merged value.
         emu.gpio_write(0, true);
+        assert!(emu.gpio_read(0));
+        emu.reset();
         assert!(!emu.gpio_read(0));
     }
 

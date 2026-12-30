@@ -781,6 +781,15 @@ fn core_worker_body(
         // return is the consume-and-merge trigger (LLD V7 §2).
         let mut pending = shared.atomics.take_irq_pending(idx);
         for (irq, level) in [
+            (
+                crate::irq::IRQ_IO_IRQ_BANK0,
+                shared
+                    .gpio
+                    .bank_irq
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    & (1 << idx)
+                    != 0,
+            ),
             (crate::irq::IRQ_SIO_IRQ_FIFO, shared.sio.fifo_irq(idx)),
             (crate::irq::IRQ_SIO_IRQ_BELL, shared.sio.doorbell_read(idx) != 0),
             (crate::irq::IRQ_SIO_IRQ_MTIMECMP, shared.sio.mtime_check_match(idx)),
@@ -1085,27 +1094,40 @@ fn coordinator_worker_body(
     ((), rec.take())
 }
 
-/// Coordinator-owned GPIO merge. Ports `Emulator::update_gpio`
-/// (`lib.rs:406-415`): start with SIO pads (`out & oe`), fold each
-/// PIO block's physical pad overlay in block order, then apply the
-/// external-stimulus overlay last.
 fn update_gpio(shared: &SharedState) {
-    let sio_out = shared.gpio.read_out(0);
-    let sio_oe = shared.gpio.read_oe(0);
-    let mut merged_lo = sio_out & sio_oe;
-    let mut merged_hi = shared.gpio.read_out(1) & shared.gpio.read_oe(1);
-    for block_idx in 0..3 {
-        let ((pad_out_lo, pad_oe_lo), (pad_out_hi, pad_oe_hi)) =
-            shared.gpio.read_pio_pads(block_idx);
-        merged_lo = (merged_lo & !pad_oe_lo) | (pad_out_lo & pad_oe_lo);
-        merged_hi = (merged_hi & !pad_oe_hi) | (pad_out_hi & pad_oe_hi);
-    }
-    let (ext_val, ext_mask) = shared.gpio.read_external();
-    let (ext_val_hi, ext_mask_hi) = shared.gpio.read_external_hi();
-    shared.gpio.write_in64(
-        (merged_lo & !ext_mask) | (ext_val & ext_mask),
-        (merged_hi & !ext_mask_hi) | (ext_val_hi & ext_mask_hi),
+    use crate::peripherals::io_bank0::{Pins, pin_bits};
+    let gpio = &shared.gpio;
+    let sio = Pins {
+        value: pin_bits(gpio.read_out(0), gpio.read_out(1)),
+        mask: pin_bits(gpio.read_oe(0), gpio.read_oe(1)),
+    };
+    let pio = |index| {
+        let ((out, oe), (out_hi, oe_hi)) = gpio.read_pio_pads(index);
+        Pins {
+            value: pin_bits(out, out_hi),
+            mask: pin_bits(oe, oe_hi),
+        }
+    };
+    let (value, mask) = gpio.read_external();
+    let (value_hi, mask_hi) = gpio.read_external_hi();
+    let external = Pins {
+        value: pin_bits(value, value_hi),
+        mask: pin_bits(mask, mask_hi),
+    };
+    let mut apb = shared.peripherals.apb.lock().unwrap();
+    let apb = &mut *apb;
+    let input = apb.io_bank0.sample(
+        &mut apb.pads_bank0,
+        [sio, pio(0), pio(1), pio(2)],
+        false,
+        Pins::default(),
+        external,
     );
+    let pending =
+        u32::from(apb.io_bank0.irq_pending(0)) | u32::from(apb.io_bank0.irq_pending(1)) << 1;
+    gpio.bank_irq
+        .store(pending, std::sync::atomic::Ordering::Relaxed);
+    gpio.write_in64(input as u32, (input >> 32) as u32);
 }
 
 /// Coordinator-owned peripheral tick. Phase 4 Stage A port of
@@ -2205,13 +2227,16 @@ mod tests {
     /// overwrite the seeded pad state before coord reads it).
     #[test]
     fn update_gpio_merges_sio_pio_and_external() {
-        let threaded = ThreadedEmulator::from_emulator(Emulator::new(Config::default()));
+        let mut emu = Emulator::new(Config::default());
+        crate::pio_tests::select_gpio(&mut emu, 0, 8);
+        crate::pio_tests::select_gpio(&mut emu, 4, 8);
+        let threaded = ThreadedEmulator::from_emulator(emu);
 
         // SIO drives bit 0 (out & oe).
         threaded.shared.gpio.write_out(0, 0x0000_0001);
         threaded.shared.gpio.write_oe(0, 0x0000_0001);
         // PIO block 2 drives bit 4 high and bit 0 low via pad_oe
-        // (higher-indexed blocks overlay lower ones per §4.2).
+        // FUNCSEL routes both pins to PIO2.
         threaded
             .shared
             .gpio
@@ -2235,7 +2260,9 @@ mod tests {
 
     #[test]
     fn threaded_update_gpio_publishes_gpio_in_hi() {
-        let threaded = ThreadedEmulator::from_emulator(Emulator::new(Config::default()));
+        let mut emu = Emulator::new(Config::default());
+        crate::pio_tests::select_gpio(&mut emu, 34, 7);
+        let threaded = ThreadedEmulator::from_emulator(emu);
 
         // PIO1 physical high-bank output drives GPIO34 high.
         threaded.shared.gpio.write_pio_pads(1, 0, 0, 1 << 2, 1 << 2);
@@ -2410,6 +2437,7 @@ mod tests {
 
         let mut emu = Emulator::new(Config::default());
 
+        crate::pio_tests::select_gpio(&mut emu, 25, 5);
         // SIO drives GPIO25 OUT=1, OE=1 pre-handoff. `AtomicGpio::seed`
         // lifts these into `shared.gpio.{out,oe}`.
         emu.bus.sio.gpio_out = SIO_BIT;

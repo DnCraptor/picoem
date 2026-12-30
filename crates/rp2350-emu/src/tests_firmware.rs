@@ -159,6 +159,31 @@ fn sio_high_bank_has_a_reserved_byte() {
     }
 }
 
+#[test]
+fn inover_applies_to_sio_but_not_the_irq_input() {
+    let mut emu = crate::Emulator::new(Default::default());
+    emu.bus.write32(GPIO_CTRL + 46 * 8, 2 << 16 | 31, 0);
+    emu.gpio_write(46, true);
+    assert_eq!(emu.bus.read32(0xd000_0008, 0) & (1 << 14), 0);
+    assert_eq!(emu.bus.read32(0x4002_8244, 0) >> 24 & 15, 10);
+}
+
+#[test]
+fn bank0_edge_reaches_only_the_selected_core() {
+    let mut emu = crate::Emulator::new(Default::default());
+    emu.core_mut(0).halt();
+    emu.core_mut(1).halt();
+    emu.bus.write32(0x4002_82a4, 8 << 24, 0);
+    emu.gpio_write(46, true);
+    emu.step().unwrap();
+    let line = 1 << crate::irq::IRQ_IO_IRQ_BANK0;
+    assert_eq!(emu.bus.atomics.irq_pending_load(0) & line, 0);
+    assert_ne!(emu.bus.atomics.irq_pending_load(1) & line, 0);
+    assert_eq!(emu.bus.read32(0x4002_8214, 0), 1 << 14);
+    emu.bus.write32(0x4002_8244, 8 << 24, 0);
+    assert_eq!(emu.bus.read32(0x4002_8214, 0), 0);
+}
+
 const GPIO_CTRL: u32 = 0x4002_8004;
 const GPIO_PAD: u32 = 0x4003_8004;
 const M1_UNCACHED: u32 = 0x1500_0000;
