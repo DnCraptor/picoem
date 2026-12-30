@@ -28,8 +28,8 @@
 //! ### Limitations
 //!
 //! * Read-error / write-error IRQs.
-//! * FIFO requests report readiness. The model can retain one such request
-//!   per channel. It does not simulate the bus FIFOs.
+//! * The model retains one request per non-PIO FIFO. It does not simulate
+//!   the bus FIFOs.
 //!
 //! ### Ordering contract
 //!
@@ -39,7 +39,7 @@
 //! data phases, but no corpus scenario distinguishes.
 
 use crate::bus::Bus;
-use crate::dreq::{DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
+use crate::dreq::{DREQ_FORCE, DREQ_PIO2_RX3, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
 use crate::peripherals::pwm::PWM_SLICE_COUNT;
 
@@ -240,6 +240,12 @@ impl DmaChannel {
         ((self.ctrl & CTRL_TREQ_SEL_MASK) >> CTRL_TREQ_SEL_SHIFT) as u8
     }
 
+    /// PIO RX can request a transfer before the channel starts.
+    fn observes_requests(&self) -> bool {
+        let treq = self.treq_sel();
+        self.busy || (treq <= DREQ_PIO2_RX3 && treq & 4 != 0)
+    }
+
     /// `RING_SIZE` field — number of low-order address bits to preserve
     /// when wrapping. 0 means "no ring". A value of N means the ring is
     /// `1 << N` bytes wide.
@@ -330,8 +336,10 @@ pub struct Dma {
     /// One-cycle assertion flags set by the timer accumulator overflow.
     /// Consumed by the DREQ readiness check during the same `tick()`.
     timer_dreq_asserted: [bool; 4],
-    /// Unserved requests. PWM and timer pulses can accumulate.
+    /// Unserved requests. A DBG_CTDREQ write clears these without flushing the FIFO.
     credits: [u8; NUM_CHANNELS],
+    /// Last observed number of RX words or free TX slots for each channel.
+    pio_available: [u8; NUM_CHANNELS],
     /// High-priority channels that already issued a transfer this round.
     high_served: u16,
     next_low: u32,
@@ -373,6 +381,7 @@ impl Dma {
             timer_accum: [0; 4],
             timer_dreq_asserted: [false; 4],
             credits: [0; NUM_CHANNELS],
+            pio_available: [0; NUM_CHANNELS],
             high_served: 0,
             next_low: 0,
             sniff_ctrl: 0,
@@ -404,12 +413,8 @@ impl Dma {
     /// closes the remaining 5x perf gap from Stage 4 of the DMA
     /// pacing HLD (2026.05.06 §4.5).
     ///
-    /// Returns `true` if either:
-    /// * any channel currently has `BUSY` set (an in-flight transfer
-    ///   that needs to advance), OR
-    /// * any of the four pacing timers is programmed (`X != 0` AND
-    ///   `Y != 0` in `Xreg = X[31:16]:Y[15:0]`) so its accumulator
-    ///   must keep ticking even with no channel armed against it.
+    /// PIO RX can deliver requests to an idle channel. The pacing timers
+    /// also run when no channel is active.
     ///
     /// Note: deliberately weaker than `!is_idle()` — `is_idle` also
     /// gates on `intr == 0`, but a latched IRQ does not need
@@ -417,7 +422,7 @@ impl Dma {
     /// fast path can safely skip ticking in that case.
     #[inline]
     pub fn needs_tick(&self) -> bool {
-        if self.channels.iter().any(|c| c.busy) {
+        if self.channels.iter().any(DmaChannel::observes_requests) {
             return true;
         }
         self.timer.iter().any(|&reg| {
@@ -520,6 +525,7 @@ impl Dma {
                     let ch = ((offset - CH_DBG_CTDREQ_OFFSET) / 0x40) as usize;
                     let inner = (offset - CH_DBG_CTDREQ_OFFSET) % 0x40;
                     match inner {
+                        0 if self.channels[ch].treq_sel() == DREQ_FORCE => u32::from(MOST_CREDITS),
                         0 => u32::from(self.credits[ch]),
                         4 => self.channels[ch].trans_count_reload,
                         _ => 0,
@@ -644,6 +650,7 @@ impl Dma {
                 let new = apply_alias(ch.ctrl, value, alias);
                 if (ch.ctrl ^ new) & CTRL_TREQ_SEL_MASK != 0 {
                     self.credits[ch_idx] = 0;
+                    self.pio_available[ch_idx] = 0;
                 }
                 ch.ctrl = new & CTRL_WRITABLE_MASK;
             }
@@ -686,6 +693,15 @@ impl Dma {
     // Per-cycle tick
     // -------------------------------------------------------------
 
+    fn pio_requests(treq: u8, bus: &Bus) -> u8 {
+        let sm = &bus.pio[treq as usize / 8].sm[treq as usize & 3];
+        if treq & 4 == 0 {
+            sm.tx_fifo_free()
+        } else {
+            sm.rx_fifo_level()
+        }
+    }
+
     /// Advance the pacing timers and issue at most one transfer.
     pub fn tick(&mut self, bus: &mut Bus) -> bool {
         // DMA-internal timers (TREQ 59–62). Format: X[31:16]:Y[15:0],
@@ -710,11 +726,17 @@ impl Dma {
         let mut high = 0u16;
         let mut low = 0u16;
         for (i, ch) in self.channels.iter().enumerate() {
-            if !ch.busy || ch.ctrl & CTRL_EN == 0 {
+            if !ch.observes_requests() {
                 continue;
             }
             let credits = &mut self.credits[i];
             match ch.treq_sel() {
+                treq @ 0..=DREQ_PIO2_RX3 => {
+                    let available = Self::pio_requests(treq, bus);
+                    let new = available.saturating_sub(self.pio_available[i]);
+                    self.pio_available[i] = available;
+                    *credits = (*credits + new).min(MOST_CREDITS);
+                }
                 treq @ DREQ_TIMER0..=DREQ_TIMER3 => {
                     let pulse = self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize];
                     *credits = (*credits + u8::from(pulse)).min(MOST_CREDITS);
@@ -724,7 +746,7 @@ impl Dma {
                 treq if bus.dreq(treq) => *credits = 1,
                 _ => {}
             }
-            if *credits != 0 {
+            if *credits != 0 && ch.busy && ch.ctrl & CTRL_EN != 0 {
                 if ch.ctrl & CTRL_HIGH_PRIORITY != 0 {
                     high |= 1 << i;
                 } else {
@@ -754,7 +776,12 @@ impl Dma {
             return false;
         } as usize;
         self.credits[index] -= 1;
+        let treq = self.channels[index].treq_sel();
         self.issue_transfer(index, bus);
+        if treq <= DREQ_PIO2_RX3 && treq == self.channels[index].treq_sel() {
+            // A new word may replace the one just consumed before the next clock.
+            self.pio_available[index] = Self::pio_requests(treq, bus);
+        }
         true
     }
 
@@ -1054,7 +1081,6 @@ mod tests {
     //! Phase 3 DMA tests (HLD V5 §5.6).
 
     use super::*;
-    use crate::dreq::DREQ_FORCE;
 
     // ----------------------------------------------------------------
     // Unit tests — field decoding & apply_ring
@@ -2339,6 +2365,112 @@ mod tests {
         bus.tick_dma();
         assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 0);
         assert_eq!(bus.read32(DMA_BASE + CH_READ_ADDR, 0), 0x2000_0108);
+    }
+
+    #[test]
+    fn force_always_has_sixty_three_credits_on_rp2350_a2() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(false, 2, false, false, DREQ_FORCE, 0, 0, false);
+        let dbg = DMA_BASE + CH_DBG_CTDREQ_OFFSET;
+        bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+        assert_eq!(bus.read32(dbg, 0), 63);
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_0100, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, TRANS_ENDLESS | 7, 0);
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl | CTRL_EN, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(dbg, 0), 63);
+        bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(dbg, 0), 63);
+    }
+
+    #[test]
+    fn pio_credit_counts_match_idle_pause_clear_and_resume_on_rp2350_a2() {
+        for rx in [false, true] {
+            let mut bus = Bus::new();
+            release_dma(&mut bus);
+            let dbg = DMA_BASE + CH_DBG_CTDREQ_OFFSET;
+            let ctrl = if rx { 0x80008 } else { 8 };
+            let running = ctrl | CTRL_EN | CTRL_BUSY;
+            let paused = ctrl | CTRL_BUSY;
+            let src = if rx { 0x5020_0020 } else { 0x2000_0100 };
+            let dst = if rx { 0x2000_0200 } else { 0x5020_0010 };
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+            bus.write32(DMA_BASE + CH_READ_ADDR, src, 0);
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, dst, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, 15, 0);
+
+            let snapshot = |bus: &mut Bus| {
+                bus.tick_peripherals(8);
+                (
+                    bus.read32(dbg, 0),
+                    bus.read32(DMA_BASE + CH_TRANS_COUNT, 0),
+                    bus.read32(DMA_BASE + CH_CTRL_TRIG, 0),
+                    bus.pio[0].read32(0x0c),
+                )
+            };
+            let request = |bus: &mut Bus| {
+                if rx {
+                    assert!(bus.pio[0].push_rx(0, 1));
+                } else {
+                    assert!(bus.pio[0].pop_tx(0).is_some());
+                }
+            };
+            assert_eq!(snapshot(&mut bus), (0, 0, ctrl, 0));
+            if rx {
+                for _ in 0..3 {
+                    request(&mut bus);
+                }
+            }
+            let idle = if rx {
+                (3, 0, ctrl, 0x30)
+            } else {
+                (0, 0, ctrl, 0)
+            };
+            assert_eq!(snapshot(&mut bus), idle);
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+            assert_eq!(snapshot(&mut bus), idle);
+            let left = if rx { 12 } else { 11 };
+            let level = if rx { 0 } else { 4 };
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl | CTRL_EN, 0);
+            assert_eq!(snapshot(&mut bus), (0, left, running, level));
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+            assert_eq!(snapshot(&mut bus), (0, left, paused, level));
+            request(&mut bus);
+            request(&mut bus);
+            let two = if rx { 0x20 } else { 2 };
+            assert_eq!(snapshot(&mut bus), (2, left, paused, two));
+            bus.write32(dbg, 0, 0);
+            assert_eq!(snapshot(&mut bus), (0, left, paused, two));
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl | CTRL_EN, 0);
+            assert_eq!(snapshot(&mut bus), (0, left, running, two));
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl, 0);
+            request(&mut bus);
+            let three = if rx { 0x30 } else { 1 };
+            assert_eq!(snapshot(&mut bus), (1, left, paused, three));
+            bus.write32(DMA_BASE + CH_AL1_CTRL, ctrl | CTRL_EN, 0);
+            assert_eq!(snapshot(&mut bus), (0, left - 1, running, two));
+            bus.write32(DMA_BASE + REG_CHAN_ABORT, 1, 0);
+            assert_eq!(snapshot(&mut bus), (0, 0, ctrl | CTRL_EN, two));
+        }
+    }
+
+    #[test]
+    fn pio_tx_credits_follow_the_joined_fifo_depth() {
+        for (join, slots) in [(0, 4), (1 << 30, 8), (1 << 31, 0)] {
+            let mut bus = Bus::new();
+            release_dma(&mut bus);
+            bus.pio[0].write32(0xd0, join, 0);
+            bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_0100, 0);
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x5020_0010, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, 10, 0);
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, CTRL_EN | 8, 0);
+            bus.tick_dma_n(10);
+            assert_eq!(bus.pio[0].read32(0x0c), slots);
+            assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 10 - slots);
+        }
     }
 
     #[test]

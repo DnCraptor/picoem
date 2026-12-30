@@ -63,6 +63,10 @@ impl PioFifo {
         self.count == 0
     }
 
+    pub(super) fn free_slots(&self) -> u8 {
+        self.depth - self.count
+    }
+
     pub fn level(&self) -> u8 {
         self.count
     }

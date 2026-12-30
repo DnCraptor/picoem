@@ -190,6 +190,11 @@ impl StateMachine {
         self.tx_fifo.is_full()
     }
 
+    /// Number of TX FIFO words that the DMA can write before the next pull.
+    pub fn tx_fifo_free(&self) -> u8 {
+        self.tx_fifo.free_slots()
+    }
+
     /// Read-only view of the SM's program counter (5-bit, 0..=31).
     /// Diagnostic — chip-side observers (PicoGUS bring-up harness) need
     /// to track PC advances per system clock without going through MMIO.
