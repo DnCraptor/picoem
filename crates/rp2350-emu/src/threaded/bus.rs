@@ -66,6 +66,12 @@ pub(crate) const PENDING_INVALIDATION_CAPACITY: usize = 16;
 // WorkerBus
 // =======================================================================
 
+/// TXF0..TXF3 of a PIO block, by any of the atomic aliases.
+fn is_pio_txf_addr(addr: u32) -> bool {
+    matches!(addr & 0xFFFF_0000, 0x5020_0000 | 0x5030_0000 | 0x5040_0000)
+        && (0x010..=0x01F).contains(&(addr & 0xFFF))
+}
+
 /// Per-CPU-thread bus view. Holds a clone of [`SharedState`] plus the
 /// per-instruction accounting fields that in the single-threaded path
 /// live directly on `Bus`.
@@ -1315,6 +1321,11 @@ impl CoreBus for WorkerBus {
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
             }
+            0x5 if is_pio_txf_addr(addr) => {
+                // The byte is in every lane, and the FIFO takes the word.
+                // Parity with `Bus::write8`.
+                self.ahb_write32(addr & !3, u32::from(val) * 0x0101_0101);
+            }
             0x5 => {
                 let aligned = addr & !3;
                 let word = self.ahb_read32(aligned);
@@ -1382,6 +1393,11 @@ impl CoreBus for WorkerBus {
                 let masked = word & !(0xFFFFu32 << shift);
                 let new_word = masked | ((val as u32) << shift);
                 self.apb_write32(aligned, new_word);
+            }
+            0x5 if is_pio_txf_addr(addr) => {
+                // The halfword is in every lane, and the FIFO takes the word.
+                // Parity with `Bus::write16`.
+                self.ahb_write32(addr & !3, u32::from(val) * 0x0001_0001);
             }
             0x5 => {
                 let aligned = addr & !3;

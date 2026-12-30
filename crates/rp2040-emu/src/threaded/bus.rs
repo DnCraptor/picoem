@@ -82,6 +82,11 @@ const SSI_BASE: u32 = 0x1800_0000;
 // WorkerBus
 // =======================================================================
 
+/// TXF0..TXF3 of a PIO block, by any of the atomic aliases.
+fn is_pio_txf_addr(addr: u32) -> bool {
+    matches!(addr & !0x3FFF, PIO0_BASE | PIO1_BASE) && (0x010..=0x01F).contains(&(addr & 0xFFF))
+}
+
 /// Per-CPU-thread bus view. Carries a clone of [`SharedState`] plus the
 /// per-instruction accounting fields that in the serial path live
 /// directly on `Bus`.
@@ -1082,6 +1087,12 @@ impl CoreBus for WorkerBus {
             self.shared.memory.write8(addr, val);
             return;
         }
+        if is_pio_txf_addr(addr) {
+            // The byte is in every lane, and the FIFO takes the word.
+            // Parity with `Bus::write8`.
+            self.bus_write32(addr & !3, u32::from(val) * 0x0101_0101);
+            return;
+        }
         // Sub-word MMIO write: serial `Bus` ignores narrow writes to
         // most peripherals (PIO / SIO GPIO) because RMW would trigger
         // side-effects on read-with-side-effects registers. Stage 3b.3
@@ -1098,6 +1109,12 @@ impl CoreBus for WorkerBus {
     fn write16(&mut self, addr: u32, val: u16) {
         if Self::is_ram_or_rom_addr(addr) {
             self.shared.memory.write16(addr, val);
+            return;
+        }
+        if is_pio_txf_addr(addr) {
+            // The halfword is in every lane, and the FIFO takes the word.
+            // Parity with `Bus::write16`.
+            self.bus_write32(addr & !3, u32::from(val) * 0x0001_0001);
             return;
         }
         let word_addr = addr & !3;
@@ -1578,6 +1595,33 @@ mod tests {
             ),
             "expected WriteReg{{block:0, offset:0x010, val:0xDEAD_BEEF, alias:0}}, got {:?}",
             drained[0]
+        );
+    }
+
+    /// A byte or a halfword written to a TX FIFO is in every lane of the word,
+    /// whichever of the lanes and of the aliases the address names, as it is
+    /// with the serial `Bus`.
+    #[test]
+    fn pio_narrow_txf_writes_are_in_every_lane() {
+        let (shared, mut b0) = fresh_worker(0);
+        b0.write8(0x5030_0014, 0xA5);
+        b0.write8(0x5030_0017, 0x3C);
+        b0.write16(0x5030_001E, 0xBEEF);
+        b0.write8(0x5030_2010, 0x81);
+        let word = |offset, val, alias| PioCommand::WriteReg {
+            block: 1,
+            offset,
+            val,
+            alias,
+        };
+        assert_eq!(
+            shared.pio.drain_commands(1),
+            [
+                word(0x014, 0xA5A5_A5A5, 0),
+                word(0x014, 0x3C3C_3C3C, 0),
+                word(0x01C, 0xBEEF_BEEF, 0),
+                word(0x010, 0x8181_8181, 2),
+            ]
         );
     }
 

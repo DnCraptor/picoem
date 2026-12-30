@@ -429,6 +429,51 @@ impl PioBlock {
         self.merge_pin_outputs();
     }
 
+    /// [`Self::step_n_with_pins`] with something at the pins that answers
+    /// within the `n` clocks: `outside` gets the block's outputs and their
+    /// output enables after each clock in which an SM did something, and gives
+    /// the pins for the next one.
+    pub fn step_n_with_outside(
+        &mut self,
+        n: u32,
+        mut gpio_pins: u64,
+        mut outside: impl FnMut(u32, u32) -> u64,
+    ) {
+        if self.sm_enabled_mask == 0 {
+            return;
+        }
+        let mut left = n;
+        while left > 0 {
+            let idle = self.sm.iter().map(|sm| sm.idle_clocks()).min();
+            let idle = idle.unwrap_or(0).min(left);
+            if idle > 0 {
+                for sm in &mut self.sm {
+                    sm.pass(idle);
+                }
+                left -= idle;
+                continue;
+            }
+            let gpio_in = self.local_gpio_window(gpio_pins);
+            let irq_flags = self.irq_flags;
+            if self
+                .sm
+                .iter()
+                .all(|sm| !sm.enabled || sm.rests(irq_flags, gpio_in))
+            {
+                for (i, sm) in self.sm.iter_mut().enumerate() {
+                    if sm.rest(left) != 0 {
+                        self.fdebug |= sm.fifo_stall() << i;
+                    }
+                }
+                break;
+            }
+            self.step_with_pins(gpio_pins);
+            gpio_pins = outside(self.pad_out, self.pad_oe);
+            left -= 1;
+        }
+        self.merge_pin_outputs();
+    }
+
     #[inline]
     fn local_gpio_window(&self, gpio_pins: u64) -> u32 {
         ((gpio_pins >> self.gpio_base) & 0xFFFF_FFFF) as u32
@@ -1064,6 +1109,7 @@ impl PioBlock {
                 self.sm[i].stalled = false;
                 self.sm[i].pending_exec = None;
                 self.sm[i].stall_kind = StallKind::None;
+                self.sm[i].autopush_waits = false;
             }
         }
 
@@ -2274,6 +2320,25 @@ mod tests {
         let val = pio.sm[0].rx_fifo.pop().unwrap();
         // Left-shift: (15 << 8) | 15 = 0x0F0F
         assert_eq!(val, 0x0F0F);
+    }
+
+    #[test]
+    fn autopush_with_the_fifo_full_waits_in_the_in_that_shifted() {
+        // IN X, 8 five times, then JMP to itself: four words in the FIFO, the
+        // fifth waits, and it needs no other IN to come
+        let mut pio =
+            make_pio_with_program(&[0xE02F, 0x4028, 0x4028, 0x4028, 0x4028, 0x4028, 0x0006]);
+        let shiftctrl = (pio.sm[0].shiftctrl & !(0x1F << 20)) | (8 << 20) | (1 << 16);
+        pio.sm[0].shiftctrl = shiftctrl & !(1 << 18);
+        step_n(&mut pio, 20, 0);
+        assert!(pio.sm[0].stalled);
+        assert_eq!(pio.sm[0].pc, 5);
+        for _ in 0..5 {
+            assert_eq!(pio.sm[0].rx_fifo.pop(), Some(0x0F));
+            step_n(&mut pio, 2, 0);
+        }
+        assert_eq!(pio.sm[0].rx_fifo.pop(), None);
+        assert_eq!(pio.sm[0].pc, 6);
     }
 
     #[test]
