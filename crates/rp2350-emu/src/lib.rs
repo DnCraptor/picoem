@@ -277,6 +277,13 @@ pub enum Cores {
 }
 
 impl Cores {
+    fn core0_sio(&mut self) -> &mut core::PerCoreSio {
+        match self {
+            Cores::Arm(cs) => &mut cs[0].sio_local,
+            Cores::RiscV(cs) => &mut cs[0].sio_local,
+        }
+    }
+
     pub fn expect_arm(&self) -> &[CortexM33; 2] {
         match self {
             Cores::Arm(cs) => cs,
@@ -1526,11 +1533,8 @@ impl Emulator {
     /// Write a 32-bit word to an MMIO address via the bus. Charges zero
     /// emulator cycles (intended for setup code running outside `run()`).
     ///
-    /// Delegates to [`Bus::write32`], so alias bits (`(addr >> 12) & 3`)
-    /// are honoured: base address = normal, XOR alias = `|0x1000`, SET
-    /// alias = `|0x2000`, CLR alias = `|0x3000`. Useful for poking PIO
-    /// INSTR_MEM, configuring SIO GPIO_OE/_OUT, releasing RESETS bits,
-    /// etc., without hand-rolling the bus machinery.
+    /// INTERP and TMDS accesses use core 0. The bus handles the peripheral
+    /// SET, CLEAR and XOR aliases.
     pub fn mmio_write32(&mut self, addr: u32, value: u32) {
         self.assert_not_placeholder();
         // Mirror the `step()` stash so PLL write-time lock-arm transitions
@@ -1557,6 +1561,10 @@ impl Emulator {
                 let prev = self.bus.atomics.irq_pending_load(0);
                 self.bus.atomics.set_irq_pending(0, (prev & keep) | mask64);
             }
+        } else if core::PerCoreSio::owns_address(addr) {
+            self.cores
+                .core0_sio()
+                .write_mmio(addr, value, 4, 0, &mut self.bus);
         } else {
             self.bus.write32(addr, value, 0);
         }
@@ -1565,13 +1573,9 @@ impl Emulator {
     /// Read a 32-bit word from an MMIO address via the bus. Charges zero
     /// emulator cycles (intended for setup code running outside `run()`).
     ///
-    /// **Warning: reads may have side effects.** Several RP2350 MMIO
-    /// registers mutate state on read — e.g. PIO `RXFn` pops the receive
-    /// FIFO, SIO divider `QUOTIENT` / `REMAINDER` clear the CSR dirty
-    /// bit, and a handful of W1C sticky flags are cleared by reads. Setup
-    /// code should therefore be write-heavy; reads through this method
-    /// are for confirmation only and should be chosen carefully to avoid
-    /// disturbing the peripheral's state.
+    /// Reads can change device state. For example, a read of PIO `RXFn`
+    /// removes a word from the receive FIFO. A read of a TMDS POP register
+    /// advances the encoder on core 0.
     pub fn mmio_read32(&mut self, addr: u32) -> u32 {
         self.assert_not_placeholder();
         // Mirror the `step()` stash so PLL CS reads observe the current
@@ -1580,6 +1584,8 @@ impl Emulator {
         // Phase 0b.1 Commit B: PPB addresses route to core 0's PPB.
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             self.core_mut(0).ppb.read32(addr)
+        } else if core::PerCoreSio::owns_address(addr) {
+            self.cores.core0_sio().read_mmio(addr, 4, 0, &mut self.bus)
         } else {
             self.bus.read32(addr, 0)
         }
@@ -2589,6 +2595,37 @@ mod stage5_lib_residue {
         let mut emu = Emulator::new(Config::default());
         emu.poke(0xEFFF_F000, 0xCAFE_BABE);
         assert_eq!(emu.peek(0xEFFF_F000), 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn mmio_setup_uses_the_same_core_zero_sio_as_the_cpu() {
+        for arch in [Arch::Arm, Arch::RiscV] {
+            let mut emu = EmulatorBuilder::new(Config::default())
+                .arch(arch)
+                .build()
+                .unwrap();
+            let base = 0xd000_0088;
+            let tmds = 0xd000_01c0;
+            let lock17 = 0xd000_0144;
+            emu.mmio_write32(base, 0x1234_5678);
+            assert_eq!(emu.mmio_read32(lock17), 1 << 17);
+            emu.mmio_write32(tmds, 0x151f_f000);
+            emu.mmio_write32(tmds + 4, 0x8591_8591);
+            assert_eq!(emu.mmio_read32(lock17), 1 << 17);
+            assert_eq!(emu.mmio_read32(tmds + 12), 0x18f6_3d8f);
+            let (first, second) = match &mut emu.cores {
+                Cores::Arm([a, b]) => (&mut a.sio_local, &mut b.sio_local),
+                Cores::RiscV([a, b]) => (&mut a.sio_local, &mut b.sio_local),
+            };
+            assert_eq!(first.read32(0x1cc), 0x370d_c370);
+            assert_eq!(second.read32(0x1c0), 0);
+            assert_eq!(second.read32(0x088), 0);
+            assert_eq!(first.read32(0x088), 0x1234_5678);
+            first.write32(0x088, 5);
+            assert_eq!(emu.mmio_read32(base), 5);
+            assert_eq!(emu.mmio_read32(0xd000_0078), 0);
+            assert_eq!(emu.cycles(), 0);
+        }
     }
 
     // ------------------- mmio_*32 PPB dispatch (lines 1346, 1350, 1354, 1383) -------------------

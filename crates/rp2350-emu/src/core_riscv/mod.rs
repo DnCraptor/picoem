@@ -50,7 +50,7 @@ pub struct Hazard3 {
     pub(crate) cycles: u64,
     /// Hart ID (0 or 1). Exposed as `mhartid`.
     hart_id: u8,
-    sio_local: PerCoreSio,
+    pub(crate) sio_local: PerCoreSio,
     /// Halt flag — observed by `step_pair_riscv`. P2/P4 populate this.
     pub(crate) halted: bool,
     /// `wfi`-parked flag. P4 wake logic clears this when
