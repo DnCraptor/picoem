@@ -775,7 +775,7 @@ fn branch_cond_taken() {
     // 1101_0000_00000011 = 0xD003
     let cy = c.execute_one(0xD003);
     assert_eq!(c.regs.pc(), 0x100A); // read_pc()=0x1004, +6=0x100A
-    assert_eq!(cy, 1); // taken — M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -805,7 +805,7 @@ fn bl_forward() {
     assert_eq!(c.regs.lr(), 0x1005);
     // target = read_pc() + 100 = 0x1004 + 100 = 0x1068
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1046,7 +1046,7 @@ fn thumb32_bl_routes_through_branch_misc() {
     let cy = c.execute_one_wide(0xF000, 0xF832);
     assert_eq!(c.regs.lr(), 0x1005);
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1912,7 +1912,7 @@ fn b_w_cond_taken() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x1000 + 4 = 0x1004, target = 0x1004 + 100 = 0x1068
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1938,7 +1938,7 @@ fn b_w_cond_backward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x2000 + 4 = 0x2004, target = 0x2004 + (-50) = 0x1FD2
     assert_eq!(c.regs.pc(), 0x1FD2);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1954,7 +1954,7 @@ fn b_w_uncond_forward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x1000 + 4 = 0x1004, target = 0x1004 + 1000 = 0x13EC
     assert_eq!(c.regs.pc(), 0x13EC);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -1966,7 +1966,7 @@ fn b_w_uncond_backward() {
     let cy = c.execute_one_wide(hw0, hw1);
     // read_pc = 0x2000 + 4 = 0x2004, target = 0x2004 + (-100) = 0x1FA0
     assert_eq!(c.regs.pc(), 0x1FA0);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -1982,7 +1982,7 @@ fn bl_still_works() {
     let cy = c.execute_one_wide(0xF000, 0xF832);
     assert_eq!(c.regs.lr(), 0x1005);
     assert_eq!(c.regs.pc(), 0x1068);
-    assert_eq!(cy, 1); // M33 measured: 1 cycle
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -5252,11 +5252,9 @@ fn bus_unmapped_region_reads_zero() {
 //
 // RP2350 SRAM: SRAM0-7 are 64 KB each (512 KB total), word-striped.
 // SRAM8 is 4 KB at offset 0x80000, SRAM9 is 4 KB at offset 0x81000.
-// Stripe formula: bank = (word_offset) % 8, where word_offset = (addr - base) / 4.
 
 #[test]
 fn sram_bank0_write_read() {
-    // Word at SRAM base + 0x00 → bank 0 (word_offset 0 % 8 = 0)
     let (_, mut bus) = core_and_bus();
     bus.write32(0x2000_0000, 0x1111_1111, 0);
     assert_eq!(bus.read32(0x2000_0000, 0), 0x1111_1111);
@@ -5286,13 +5284,6 @@ fn sram9_write_read() {
 
 #[test]
 fn sram_striped_access_consecutive_words_go_to_consecutive_banks() {
-    // Consecutive 32-bit words go to consecutive banks:
-    //   0x20000000 → bank 0 (word 0 % 8)
-    //   0x20000004 → bank 1 (word 1 % 8)
-    //   0x20000008 → bank 2 (word 2 % 8)
-    //   ...
-    //   0x2000001C → bank 7 (word 7 % 8)
-    //   0x20000020 → bank 0 (word 8 % 8) — wraps
     let (_, mut bus) = core_and_bus();
     for i in 0u32..9 {
         let addr = 0x2000_0000 + i * 4;
@@ -5314,14 +5305,22 @@ fn sram_striped_access_consecutive_words_go_to_consecutive_banks() {
 
 #[test]
 fn bank_for_address_striped_region() {
-    // crate::memory::bank_for_address(addr) → bank index (0..9)
-    // Striped region: bank = (word_offset) % 8
-    assert_eq!(crate::memory::bank_for_address(0x2000_0000), Some(0)); // word 0 → bank 0
-    assert_eq!(crate::memory::bank_for_address(0x2000_0004), Some(1)); // word 1 → bank 1
-    assert_eq!(crate::memory::bank_for_address(0x2000_0008), Some(2)); // word 2 → bank 2
-    assert_eq!(crate::memory::bank_for_address(0x2000_000C), Some(3)); // word 3 → bank 3
-    assert_eq!(crate::memory::bank_for_address(0x2000_001C), Some(7)); // word 7 → bank 7
-    assert_eq!(crate::memory::bank_for_address(0x2000_0020), Some(0)); // word 8 → wraps to bank 0
+    use crate::memory::bank_for_address;
+    for (region, banks) in [(0x2000_0000, [0, 1, 2, 3]), (0x2004_0000, [4, 5, 6, 7])] {
+        for byte in 0..0x40000 {
+            let expected = banks[(byte % 16 / 4) as usize];
+            assert_eq!(bank_for_address(region + byte), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn sram_port_repeats_after_four_words_within_one_region() {
+    let (_, bus) = core_and_bus();
+    assert_eq!(bus.arbitrate_pair(0x2000_0000, 0x2000_0010), (0, 1));
+    assert_eq!(bus.arbitrate_pair(0x2004_000c, 0x2004_001c), (0, 1));
+    assert_eq!(bus.arbitrate_pair(0x2000_0000, 0x2004_0000), (0, 0));
+    assert_eq!(bus.arbitrate_pair(0x2003_ffff, 0x2004_000c), (0, 0));
 }
 
 #[test]
@@ -5539,7 +5538,6 @@ fn arbitration_two_cores_different_banks_no_contention() {
 fn arbitration_two_cores_same_bank_one_stalls() {
     // Two cores accessing the same SRAM bank: one stalls 1 cycle.
     // Core 0 → bank 0 (0x20000000), Core 1 → bank 0 (0x20000020)
-    // Both map to bank 0 (word offsets 0 and 8, both % 8 = 0).
     let bus = Bus::new();
     let (stall0, stall1) = bus.arbitrate_pair(
         /*core0_addr=*/ 0x2000_0000, // bank 0 (word 0)
@@ -5727,9 +5725,6 @@ fn dual_core_extra_wait_states_no_pollution() {
 fn sram_bank2_read_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000008: offset 0x8, bank = (0x8 >> 2) & 7 = 2
-    // Bank 2/6 penalty removed from data paths (modeled on instruction
-    // fetch only, conditional on sequentiality in decode.rs).
     let _ = bus.read32(0x2000_0008, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
 }
@@ -5738,9 +5733,8 @@ fn sram_bank2_read_extra_wait() {
 fn sram_bank6_read_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000018: offset 0x18, bank = (0x18 >> 2) & 7 = 6
     // Bank 2/6 penalty removed from data paths.
-    let _ = bus.read32(0x2000_0018, 0);
+    let _ = bus.read32(0x2004_0008, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
 }
 
@@ -5748,7 +5742,6 @@ fn sram_bank6_read_extra_wait() {
 fn sram_bank0_no_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000000: offset 0x0, bank = (0x0 >> 2) & 7 = 0
     let _ = bus.read32(0x2000_0000, 0);
     assert_eq!(
         bus.extra_wait_states(),
@@ -5761,7 +5754,6 @@ fn sram_bank0_no_extra_wait() {
 fn sram_bank2_write_extra_wait() {
     let mut bus = crate::bus::Bus::new();
     bus.reset_extra_wait_states();
-    // 0x20000008: offset 0x8, bank = (0x8 >> 2) & 7 = 2
     // Bank 2/6 penalty removed from data paths.
     bus.write32(0x2000_0008, 0xDEAD_BEEF, 0);
     assert_eq!(bus.extra_wait_states(), 0, "bank 2/6 data penalty removed");
@@ -9230,10 +9222,7 @@ fn decode_cache_wide_boundary_invalidation() {
 }
 
 #[test]
-fn decode_cache_bank2_fetch_wait_preserved() {
-    // Code placed in SRAM bank 2: the fetch adds +1 extra wait state on
-    // each read. The returned cycle count from decode_execute must be
-    // identical on the first (populate) and second (hit) execution.
+fn decode_cache_has_no_static_sram_bank_penalty() {
     let (mut core, mut bus) = core_and_bus();
 
     // Bank 2 address: (offset >> 2) & 7 == 2 means offset 8, 40, 72, ...
@@ -9263,12 +9252,8 @@ fn decode_cache_bank2_fetch_wait_preserved() {
         c1, c2,
         "populate and hit must return identical cycle counts for bank-2 SRAM"
     );
-    assert!(c1 >= 2, "bank 2 fetch adds a wait state, so cycles >= 1+1");
-    assert_eq!(
-        core.decode_cache[cache_slot(pc)].fetch_wait,
-        1,
-        "fetch_wait for bank 2 is 1"
-    );
+    assert_eq!(c1, 1);
+    assert_eq!(core.decode_cache[cache_slot(pc)].fetch_wait, 0);
 }
 
 #[test]
@@ -11177,7 +11162,7 @@ mod stage1_execute_coverage {
         let cy = c.execute_one(0x4487);
         // result = read_pc() + R0 = 0x1004 + 0x10 = 0x1014; set_pc masks bit 0.
         assert_eq!(c.regs.pc(), 0x1014 & !1);
-        assert_eq!(cy, 3, "pipeline flush cost");
+        assert_eq!(cy, 2);
     }
 
     // line 361 / 362: ADD high regs with Rd == 15 AND Rm == 15 (PC+PC).
@@ -11191,7 +11176,7 @@ mod stage1_execute_coverage {
         let cy = c.execute_one(0x44FF);
         // read_pc() = 0x1004 → result = 0x1004 + 0x1004 = 0x2008
         assert_eq!(c.regs.pc(), 0x2008 & !1);
-        assert_eq!(cy, 3);
+        assert_eq!(cy, 2);
     }
 
     // line 372: CMP high regs with Rn == 15 (PC).
@@ -11236,7 +11221,7 @@ mod stage1_execute_coverage {
         // MOV PC, R0: op=10, D=1, Rm=0, Rd_low=7 → 0100_0110_1_0000_111 = 0x4687
         let cy = c.execute_one(0x4687);
         assert_eq!(c.regs.pc(), 0x2000_0100);
-        assert_eq!(cy, 3, "pipeline flush");
+        assert_eq!(cy, 2);
     }
 
     // line 384: MOV PC, Rm where Rm contains an EXC_RETURN magic value.
@@ -11741,7 +11726,7 @@ mod stage1_execute_coverage {
         // BLS +8: cond=1001, imm8=4 → 1101_1001_00000100 = 0xD904
         let cy = c.execute_one(0xD904);
         assert_eq!(c.regs.pc(), 0x100C);
-        assert_eq!(cy, 1);
+        assert_eq!(cy, 2);
     }
 
     // ---- UDF (cond == 0xE) triggers UsageFault ----
@@ -11757,42 +11742,14 @@ mod stage1_execute_coverage {
         );
     }
 
-    // ---- Unconditional branch cycle-cost tiers (line 874, 876) ----
-
-    // line 874: forward / zero offset → cycle cost 1.
     #[test]
-    fn b_unconditional_forward_cost_1() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // B +8: imm11 = 4 → 0xE004
-        let cy = c.execute_one(0xE004);
-        assert_eq!(cy, 1, "forward B steady-state cost");
-        assert_eq!(c.regs.pc(), 0x100C);
-    }
-
-    // line 876: small backward (-256 <= signed < 0) → cycle cost 3.
-    #[test]
-    fn b_unconditional_small_backward_cost_3() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // B -4: imm11 = 0x7FE → 0xE7FE. offset = -4.
-        let cy = c.execute_one(0xE7FE);
-        assert_eq!(cy, 3, "small backward cost");
-    }
-
-    // Large backward (signed < -256) → cost 5.
-    #[test]
-    fn b_unconditional_large_backward_cost_5() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.set_pc(0x1000);
-        // offset = -512 (0xFE00). imm11 field = offset/2 = -256 = 0x700 (11-bit signed).
-        // Two's complement in 11 bits: -256 = 2048 - 256 = 1792 = 0x700.
-        // Encoding: 11100_100_00000000 + ... wait 0xE700? Let me re-derive.
-        // B imm11: opcode = 11100_imm11 → 0xE000 | (imm11 & 0x7FF).
-        // For imm11 = 0x700 (representing signed -256 * 2 = -512 bytes offset).
-        // So opcode = 0xE000 | 0x700 = 0xE700.
-        let cy = c.execute_one(0xE700);
-        assert_eq!(cy, 5, "large backward cost");
+    fn standalone_branch_cost_is_independent_of_distance_and_direction() {
+        for (op, target) in [(0xe004, 0x100c), (0xe7fe, 0x1000), (0xe700, 0xe04)] {
+            let mut c = CortexM33::for_test(0);
+            c.regs.set_pc(0x1000);
+            assert_eq!(c.execute_one(op), 2);
+            assert_eq!(c.regs.pc(), target);
+        }
     }
 
     // ---- SVC raises exception 11 (cond == 0xF) ----
@@ -12522,45 +12479,19 @@ mod stage1_decode_coverage {
         // The populate path was exercised with bus_fault=true regardless.
     }
 
-    // ---- decode_execute: pure path with bank-2/6 fetch penalty ----
-
-    /// Fetch from SRAM bank 2 (offset & 0x1C == 0x08) produces a non-zero
-    /// fetch_wait. Covers the `bank == 2 || bank == 6` True branch at
-    /// line 434, and the non-sequential penalty at line 344.
     #[test]
-    fn decode_execute_bank2_penalty_first_fetch() {
-        let (mut c, mut bus) = core_and_bus();
-        // Bank 2: offset bits [4:2] = 010 → offset 0x08 satisfies
-        // (off >> 2) & 7 == 2. PC must be half-aligned.
-        let pc = 0x2000_0008u32;
-        bus.write16(pc, 0x0000, 0); // LSLS R0, R0, #0 — pure narrow
-        bus.write16(pc + 2, 0xE7FE, 0); // B .
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
-        // Coverage is the point; semantics elsewhere.
-    }
-
-    /// Fetch from bank 6 (offset & 0x1C == 0x18). Same branch as bank 2.
-    #[test]
-    fn decode_execute_bank6_penalty_first_fetch() {
-        let (mut c, mut bus) = core_and_bus();
-        let pc = 0x2000_0018u32;
-        bus.write16(pc, 0x0000, 0);
-        bus.write16(pc + 2, 0xE7FE, 0);
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
-    }
-
-    /// Fetch from bank 0 (no penalty). Covers the `bank == 2 || bank == 6`
-    /// False branch at line 434.
-    #[test]
-    fn decode_execute_bank0_no_penalty() {
-        let (mut c, mut bus) = core_and_bus();
-        let pc = 0x2000_0000u32; // bank 0
-        bus.write16(pc, 0x0000, 0);
-        bus.write16(pc + 2, 0xE7FE, 0);
-        c.regs.set_pc(pc);
-        c.step(&mut bus);
+    fn narrow_sram_fetch_cost_is_independent_of_the_physical_bank() {
+        let (mut core, mut bus) = core_and_bus();
+        for pc in [0x2000_0000, 0x2000_0008, 0x2000_0018, 0x2004_0000, 0x2004_0008] {
+            bus.write16(pc, 0x3201, 0);
+            bus.write16(pc + 2, 0x3201, 0);
+            core.regs.set_pc(pc);
+            for _ in 0..2 {
+                let before = core.cycles();
+                core.step(&mut bus);
+                assert_eq!(core.cycles() - before, 1, "pc={pc:#x}");
+            }
+        }
     }
 
     // ---- decode_execute: flag_only branch on pure narrow path (line 451) ----
@@ -12784,8 +12715,6 @@ mod stage1_decode_coverage {
         assert_eq!(c.reg(0), 0);
     }
 
-    /// Sequential fetch (no bank penalty) on WorkerBus — covers line 350
-    /// False (`is_sequential`).
     #[test]
     fn worker_bus_decode_execute_sequential_fetch() {
         let (mut c, mut bus) = core_and_worker_bus();
@@ -20142,7 +20071,9 @@ mod stage7_core_mod_coverage {
 
     #[test]
     fn percoresio_owns_offset_range() {
-        assert!(PerCoreSio::owns_offset(0x060));
+        assert!(!PerCoreSio::owns_offset(0x060));
+        assert!(!PerCoreSio::owns_offset(0x07f));
+        assert!(PerCoreSio::owns_offset(0x080));
         assert!(PerCoreSio::owns_offset(0x0FC));
         assert!(!PerCoreSio::owns_offset(0x05F));
         assert!(!PerCoreSio::owns_offset(0x100));
@@ -20159,22 +20090,6 @@ mod stage7_core_mod_coverage {
         let mut s = PerCoreSio::default();
         s.write32(0x050, 0xDEAD);
         assert_eq!(s.read32(0x050), 0);
-    }
-
-    #[test]
-    fn percoresio_divider_result_read_unknown_offset_returns_zero() {
-        // divider_result_read's match has 0x070 and 0x074 arms and _ => return 0;
-        // this path is reached only internally, but reading 0x078 while dirty
-        // doesn't go through that function — verify the dirty-counter
-        // advancement works across both offsets instead.
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 100);
-        s.write32(0x064, 7);
-        let _ = s.read32(0x070);
-        let _ = s.read32(0x074);
-        // dirty should have cleared after both reads.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x2, 0);
     }
 
     #[test]
@@ -20277,19 +20192,17 @@ mod stage7_core_mod_coverage {
     }
 
     #[test]
-    fn bus_access_sio_local_narrow() {
+    fn narrow_access_to_reserved_divider_offsets() {
         let atomics = Arc::new(CoreAtomics::default());
         let mut cpu = CortexM33::new(0, Arc::clone(&atomics));
         let mut bus = Bus::with_atomics(atomics);
-        // DIV_QUOTIENT direct write.
-        cpu.bus_write32(0xD000_0070, 0xDEAD_BEEF, &mut bus);
-        // Read8 / Read16 covered.
-        assert_eq!(cpu.bus_read8(0xD000_0070, &mut bus), 0xEF);
-        assert_eq!(cpu.bus_read16(0xD000_0072, &mut bus), 0xDEAD);
-        // Write8 / Write16 are dropped.
-        cpu.bus_write8(0xD000_0070, 0x42, &mut bus);
-        cpu.bus_write16(0xD000_0070, 0x0000, &mut bus);
-        assert_eq!(cpu.bus_read32(0xD000_0070, &mut bus), 0xDEAD_BEEF);
+        // The RP2040 divider addresses are reserved on RP2350.
+        cpu.bus_write32(0xd000_0070, 0xdead_beef, &mut bus);
+        assert_eq!(cpu.bus_read8(0xd000_0070, &mut bus), 0);
+        assert_eq!(cpu.bus_read16(0xd000_0072, &mut bus), 0);
+        cpu.bus_write8(0xd000_0070, 0x42, &mut bus);
+        cpu.bus_write16(0xd000_0070, 0xffff, &mut bus);
+        assert_eq!(cpu.bus_read32(0xd000_0070, &mut bus), 0);
     }
 
     #[test]
@@ -20332,7 +20245,10 @@ mod stage7_dma_coverage {
         assert_eq!(bus.read32(DMA_BASE + 0x18, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x2C, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x34, 0), 0x2222);
-        // AL1_TRANS_COUNT_TRIG (0x1C).
+        // Every alias reads the live count. Only the trigger copies the reload count.
+        assert_eq!(bus.read32(DMA_BASE + 0x1c, 0), 0);
+        assert_eq!(bus.read32(DMA_BASE + 0x804, 0), 5);
+        bus.write32(DMA_BASE + 0x0c, COPY_WORDS, 0);
         assert_eq!(bus.read32(DMA_BASE + 0x1C, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x24, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x38, 0), 5);
@@ -23187,10 +23103,8 @@ mod stage8_workerbus_smoke {
     }
 
     #[test]
-    fn bus_wrappers_sio_local_div_write_read() {
-        // SIO DIV at 0xD000_0060 is the UDIV_DIVIDEND register in SIO-local.
+    fn threaded_divider_offsets_read_zero_after_a_store() {
         let (mut c, mut bus) = core_and_worker_bus();
-        // STR R0, [R1] → SIO DIV UDIV_DIVIDEND.
         narrow_at(&mut bus, 0x2000_8400, 0x6008);
         c.set_reg(0, 100);
         c.set_reg(1, 0xD000_0060);
@@ -23201,8 +23115,7 @@ mod stage8_workerbus_smoke {
         narrow_at(&mut bus, 0x2000_8410, 0x680A);
         c.regs.set_pc(0x2000_8410);
         c.step_no_atomics(&mut bus);
-        // Whatever the DIV register returns — we just want the code path.
-        let _ = c.reg(2);
+        assert_eq!(c.reg(2), 0);
     }
 
     #[test]
@@ -28375,14 +28288,7 @@ mod stage3_dma_residue {
     //! arbitration corners (no-busy, multi-busy, halted-channel skip),
     //! the DMA-internal pacing-timer guards (`X==0 || Y==0`), the
     //! self-chain / out-of-range / reload=0 chain bypasses, the
-    //! warn-once latches reached via `CTRL_TRIG` (not just `AL1_CTRL`),
-    //! and the alias=1/2/3 paths on per-channel registers.
-    //!
-    //! These tests poke MMIO via `Bus::{read32,write32}` rather than
-    //! talking to `Dma` directly when the goal is end-to-end behaviour;
-    //! they fall through to direct `Dma::write32` only for the
-    //! warn-once helpers (so the channel index in the warn metadata
-    //! is observable). Append-only: no production code is touched.
+    //! byte swapping, channel priority, and register aliases.
     use crate::bus::Bus;
     use crate::dma::{DMA_BASE, Dma, NUM_CHANNELS};
     use crate::dreq::{DREQ_FORCE, DREQ_TIMER0, DREQ_UART0_TX};
@@ -28479,14 +28385,8 @@ mod stage3_dma_residue {
         assert!(bus.dma.is_idle());
     }
 
-    /// Two channels ready in the same tick — Stage 7 semantics: each
-    /// fires its own bus access in low-to-high index order within
-    /// the same tick (start-of-tick DREQ snapshot, no early break).
-    /// Pre-Stage-7 only the lowest-index channel fired per tick; the
-    /// regression that surfaced after the GlueDma cleanup against the
-    /// OneROM full-system smoke (CH0 and CH1 paced on the same DREQ).
     #[test]
-    fn fixed_priority_lower_index_wins() {
+    fn one_transfer_per_clock_for_two_ready_channels() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.write32(0x2000_0100, 0xA001, 0);
@@ -28501,16 +28401,11 @@ mod stage3_dma_residue {
         // Trigger both via CTRL_TRIG.
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c0, 0);
         bus.write32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, c5, 0);
-        // One tick — both channels fire (low-to-high) and complete.
         bus.tick_dma();
-        let r0 = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        let r5 = bus.read32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, 0);
-        assert_eq!(r0 & CTRL_BUSY, 0, "channel 0 must complete in this tick");
-        assert_eq!(
-            r5 & CTRL_BUSY,
-            0,
-            "channel 5 must also complete in the same tick (Stage 7)"
-        );
+        assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_ne!(bus.read32(DMA_BASE + 5 * 0x40 + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(0x2000_0400, 0), 0);
+        bus.tick_dma();
         assert_eq!(bus.read32(0x2000_0300, 0), 0xA001);
         assert_eq!(bus.read32(0x2000_0400, 0), 0xB005);
     }
@@ -28642,20 +28537,6 @@ mod stage3_dma_residue {
         assert_eq!(r & CTRL_BUSY, 0);
     }
 
-    /// `chain_to >= NUM_CHANNELS` is masked at field-decode (4-bit
-    /// field, max 15). With `chain_to = 15` and ch_idx=0, the
-    /// `chain_to < NUM_CHANNELS` guard is true (15 < 16). Ch15 must
-    /// have non-zero reload to actually arm — pre-program it with
-    /// reload=1, and verify it fires.
-    ///
-    /// Stage 7 semantics: CH0 fires at iteration i=0 and chain-arms
-    /// CH15; the same tick's loop continues low-to-high and CH15
-    /// fires when iteration reaches i=15 (start-of-tick DREQ snapshot
-    /// + TREQ=63 force = always ready). Both CH0 and CH15 complete in
-    /// the same `tick_dma()` call. Pre-Stage-7 the loop `break`'d
-    /// after CH0 and CH15 was observed BUSY-but-not-fired between
-    /// ticks; the new oracle is "destination has the data after one
-    /// tick".
     #[test]
     fn chain_to_fifteen_arms_target() {
         let mut bus = Bus::new();
@@ -28669,8 +28550,10 @@ mod stage3_dma_residue {
         let c0 = ctrl(true, 2, false, false, DREQ_FORCE, 15, 0, false);
         program(&mut bus, 0, 0x2000_0100, 0x2000_0200, 1, c0);
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c0, 0);
-        bus.tick_dma(); // ch0 completes, chains to 15, ch15 fires same tick.
-        // Both destinations populated.
+        bus.tick_dma();
+        assert_ne!(bus.read32(DMA_BASE + 15 * 0x40 + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(0x2000_0400, 0), 0);
+        bus.tick_dma();
         assert_eq!(bus.read32(0x2000_0200, 0), 0x1A_1A1A, "ch0 transfer");
         assert_eq!(bus.read32(0x2000_0400, 0), 0x2B_2B2B, "ch15 transfer");
         // Both BUSY clear (both completed).
@@ -28794,45 +28677,43 @@ mod stage3_dma_residue {
         let mut dma = Dma::new();
         dma.write32(CH_TRANS_COUNT, 0xFF, 0);
         dma.write32(CH_TRANS_COUNT, 0x0F, 3); // CLR
-        assert_eq!(dma.channel(0).trans_count, 0xF0);
+        assert_eq!(dma.channel(0).trans_count, 0);
+        assert_eq!(dma.channel(0).trans_count_reload, 0xF0);
     }
 
-    /// CTRL_TRIG with `BSWAP` set fires the warn-once latch via the
-    /// `CTRL_TRIG` path (separate code path from `AL1_CTRL`). Issuing
-    /// the same write twice must still warn only once.
     #[test]
-    fn ctrl_trig_bswap_warn_fires_once() {
-        // Use the bus path so check_inert_ctrl_bits is reached via
-        // CTRL_TRIG, not just AL1_CTRL.
+    fn ctrl_trig_bswap_changes_the_word_written_to_memory() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         let c = ctrl(true, 2, true, true, DREQ_FORCE, 0, 0, false) | CTRL_BSWAP;
-        bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
-        bus.write32(DMA_BASE, 0x2000_0100, 0);
-        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+        bus.write32(0x2000_0100, 0x6745_2301, 0);
+        program(&mut bus, 0, 0x2000_0100, 0x2000_0200, 1, c);
         bus.write32(DMA_BASE + CH_CTRL_TRIG, c, 0);
-        // No assertion on stdout — the warn-once latch lives on the Dma
-        // struct itself; we just exercise the path so coverage records
-        // both arms of the inert-bits guard.
-        let r = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        // BSWAP is at bit 24 — masked out of CTRL_WRITABLE_MASK so the
-        // readback should NOT report BSWAP set. (Bit 24 is BSWAP — we
-        // only need to confirm the channel still arms.)
-        assert_ne!(r & CTRL_BUSY, 0);
+        assert_ne!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BSWAP, 0);
+        bus.tick_dma();
+        assert_eq!(bus.read32(0x2000_0200, 0), 0x0123_4567);
     }
 
-    /// CTRL_TRIG with HIGH_PRIORITY set — same shape, separate latch.
     #[test]
-    fn ctrl_trig_high_priority_warn_fires_once() {
+    fn high_priority_round_serves_each_high_channel_then_one_low_channel() {
         let mut bus = Bus::new();
         release_dma(&mut bus);
-        let c = ctrl(true, 2, true, true, DREQ_FORCE, 0, 0, false) | CTRL_HIGH_PRIORITY;
-        bus.write32(DMA_BASE + CH_TRANS_COUNT, 1, 0);
-        bus.write32(DMA_BASE, 0x2000_0100, 0);
-        bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
-        bus.write32(DMA_BASE + CH_CTRL_TRIG, c, 0);
-        let r = bus.read32(DMA_BASE + CH_CTRL_TRIG, 0);
-        assert_ne!(r & CTRL_BUSY, 0);
+        let dst = 0x2000_0200;
+        for ch in [0, 2, 7, 15] {
+            let src = 0x2000_0100 + 4 * ch;
+            bus.write32(src, ch, 0);
+            let mut c = ctrl(true, 2, false, false, DREQ_FORCE, ch, 0, false);
+            if ch == 7 || ch == 15 {
+                c |= CTRL_HIGH_PRIORITY;
+            }
+            program(&mut bus, ch, src, dst, 2, c);
+        }
+        bus.write32(DMA_BASE + REG_MULTI_CHAN_TRIGGER, 0x8085, 0);
+        for expected in [7, 15, 0, 7, 15, 2, 0, 2] {
+            bus.tick_dma();
+            assert_eq!(bus.read32(dst, 0), expected);
+        }
+        assert_eq!(bus.read32(DMA_BASE + REG_INTR, 0), 0x8085);
     }
 
     // ------------------------------------------------------------------
@@ -28975,7 +28856,7 @@ mod stage3_dma_residue {
 
 mod core_mod_branches {
     use crate::bus::Bus;
-    use crate::core::{CortexM33, Fault, PerCoreSio};
+    use crate::core::{CortexM33, Fault};
     use crate::threaded::CoreAtomics;
     use std::sync::Arc;
 
@@ -28986,119 +28867,6 @@ mod core_mod_branches {
         let cpu = CortexM33::new(0, Arc::clone(&atomics));
         let bus = Bus::with_atomics(atomics);
         (cpu, bus)
-    }
-
-    // -------------------------------------------------------------------
-    // PerCoreSio div CSR (offset 0x078): bit 1 (DIRTY) tracking
-    // -------------------------------------------------------------------
-
-    /// CSR readback at 0x078 with a fresh (clean) divider — DIRTY=0.
-    /// Targets the `else` arm of the dirty-bit conditional in
-    /// `PerCoreSio::read32` for the 0x078 CSR.
-    #[test]
-    fn percoresio_csr_clean_dirty_bit_zero() {
-        let mut s = PerCoreSio::default();
-        // No write yet → dirty=false. CSR low bits: READY=1, DIRTY=0.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x3, 0x1, "READY=1, DIRTY=0 on a fresh divider");
-    }
-
-    /// CSR readback at 0x078 immediately after a divide — DIRTY=1.
-    /// Pairs with the test above to lock the true branch.
-    #[test]
-    fn percoresio_csr_dirty_bit_set_after_compute() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 100);
-        s.write32(0x064, 7);
-        // DIRTY (bit 1) must be set, and READY (bit 0) is always 1.
-        let csr = s.read32(0x078);
-        assert_eq!(csr & 0x3, 0x3, "READY=1, DIRTY=1 right after a divide");
-    }
-
-    /// `divider_result_read` increments `reads_pending` exactly once on the
-    /// first read, then clears DIRTY on the second. Targets:
-    ///   line 107 — `if d.dirty { ... }` true arm
-    ///   line 109 — `if d.reads_pending >= 2 { ... }` true arm.
-    #[test]
-    fn percoresio_dirty_clears_only_after_two_reads() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 42);
-        s.write32(0x064, 6); // 42 / 6 = 7
-        // First read: returns the value and increments reads_pending; DIRTY
-        // remains set (line 107 hit, line 109 false).
-        assert_eq!(s.read32(0x070), 7);
-        assert_eq!(s.read32(0x078) & 0x2, 0x2, "DIRTY still set after one read");
-        // Second read: line 109 true → clears DIRTY.
-        assert_eq!(s.read32(0x074), 0);
-        assert_eq!(s.read32(0x078) & 0x2, 0x0, "DIRTY cleared after second read");
-    }
-
-    /// `divider_result_read` on a non-dirty divider does NOT increment
-    /// `reads_pending` — targets the false arm of line 107
-    /// (`if d.dirty`).
-    #[test]
-    fn percoresio_dirty_false_arm_no_increment() {
-        let mut s = PerCoreSio::default();
-        // Direct write to QUOTIENT then immediately drain the dirty flag
-        // by reading both halves. Now further reads stay non-dirty.
-        s.write32(0x070, 0x1234);
-        let _ = s.read32(0x070); // first read while dirty
-        let _ = s.read32(0x074); // second read clears dirty
-        // Subsequent reads must not panic and must keep DIRTY clear (the
-        // dirty=false branch on line 107).
-        let _ = s.read32(0x070);
-        assert_eq!(s.read32(0x078) & 0x2, 0x0);
-    }
-
-    // -------------------------------------------------------------------
-    // PerCoreSio compute_division: divisor==0 / signed / unsigned arms
-    // -------------------------------------------------------------------
-
-    /// Targets line 159 (`if d.divisor == 0`) true arm via the unsigned
-    /// path → quotient = 0xFFFF_FFFF; the signed=false branch is taken.
-    #[test]
-    fn compute_division_unsigned_div_by_zero() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x060, 0xCAFE); // unsigned dividend
-        s.write32(0x064, 0); // divisor = 0 — triggers unsigned compute
-        assert_eq!(s.read32(0x070), 0xFFFF_FFFF);
-        assert_eq!(s.read32(0x074), 0xCAFE);
-    }
-
-    /// Targets line 161 (`if d.signed`) true arm + line 163 inner ternary
-    /// for negative dividend.
-    #[test]
-    fn compute_division_signed_div_by_zero_negative_dividend() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, (-7i32) as u32); // signed dividend, negative
-        s.write32(0x06C, 0); // divisor = 0 — triggers signed compute
-        // negative dividend / 0 → quotient = 1 (per RP2350 silicon).
-        assert_eq!(s.read32(0x070), 1);
-        assert_eq!(s.read32(0x074) as i32, -7);
-    }
-
-    /// Targets line 163 ternary FALSE arm (positive dividend) for signed
-    /// div-by-zero.
-    #[test]
-    fn compute_division_signed_div_by_zero_positive_dividend() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, 5);
-        s.write32(0x06C, 0);
-        // positive dividend / 0 → quotient = -1.
-        assert_eq!(s.read32(0x070) as i32, -1);
-        assert_eq!(s.read32(0x074), 5);
-    }
-
-    /// Targets line 172 (`} else if d.signed`) — non-zero divisor, signed
-    /// path with negative dividend (covers wrapping_div / wrapping_rem).
-    #[test]
-    fn compute_division_signed_nonzero_negative() {
-        let mut s = PerCoreSio::default();
-        s.write32(0x068, (-100i32) as u32);
-        s.write32(0x06C, (-7i32) as u32);
-        // -100 / -7 = 14 remainder -100 - (14*-7) = -100+98 = -2.
-        assert_eq!(s.read32(0x070), 14);
-        assert_eq!(s.read32(0x074) as i32, -2);
     }
 
     // -------------------------------------------------------------------
@@ -29207,29 +28975,21 @@ mod core_mod_branches {
         bus.set_mmio_trace_sink(None);
     }
 
-    /// Narrow accesses to SIO_LOCAL with trace on — drives the
-    /// `Self::is_sio_local(addr)` true arm + the trace-on subarm in
-    /// `bus_read16` (line 858, 863) and `bus_write16` (line 897) and
-    /// `bus_write8` (line 941). DIV_QUOTIENT (0xD000_0070) is the
-    /// canonical target.
     #[test]
     fn bus_narrow_sio_local_with_trace() {
         let (mut cpu, mut bus) = make_env();
-        cpu.bus_write32(0xD000_0070, 0xDEAD_BEEF, &mut bus);
+        let base = 0xd000_0088;
+        cpu.bus_write32(base, 0xdead_beef, &mut bus);
         bus.mmio_trace_enabled = true;
-        let sink = Vec::<u8>::new();
-        bus.set_mmio_trace_sink(Some(Box::new(sink)));
-        // 16-bit read at offset 0 (low half) and offset 2 (high half).
-        assert_eq!(cpu.bus_read16(0xD000_0070, &mut bus), 0xBEEF);
-        assert_eq!(cpu.bus_read16(0xD000_0072, &mut bus), 0xDEAD);
-        // 8-bit reads — covers each byte lane.
-        assert_eq!(cpu.bus_read8(0xD000_0070, &mut bus), 0xEF);
-        assert_eq!(cpu.bus_read8(0xD000_0073, &mut bus), 0xDE);
-        // Narrow writes to SIO_LOCAL are silently dropped (pre-Stage-3
-        // semantics) — ensure value is preserved.
-        cpu.bus_write16(0xD000_0070, 0x0000, &mut bus);
-        cpu.bus_write8(0xD000_0070, 0x00, &mut bus);
-        assert_eq!(cpu.bus_read32(0xD000_0070, &mut bus), 0xDEAD_BEEF);
+        bus.set_mmio_trace_sink(Some(Box::new(Vec::<u8>::new())));
+        assert_eq!(cpu.bus_read16(base, &mut bus), 0xbeef);
+        assert_eq!(cpu.bus_read16(base + 2, &mut bus), 0xdead);
+        assert_eq!(cpu.bus_read8(base, &mut bus), 0xef);
+        assert_eq!(cpu.bus_read8(base + 3, &mut bus), 0xde);
+        cpu.bus_write16(base, 0x8591, &mut bus);
+        assert_eq!(cpu.bus_read32(base, &mut bus), 0x8591_8591);
+        cpu.bus_write8(base, 0x53, &mut bus);
+        assert_eq!(cpu.bus_read32(base, &mut bus), 0x5353_5353);
         bus.mmio_trace_enabled = false;
         bus.set_mmio_trace_sink(None);
     }
@@ -35207,6 +34967,41 @@ fn fifo_interrupt_comes_for_each_word() {
 }
 
 /// A write to NVIC_ICPR0 by core 1's firmware.
+#[test]
+fn doorbells_reassert_only_while_a_bit_remains_on_the_receiving_core() {
+    let mut emu = fifo_irq_emu(false);
+    let irq = 1 << crate::irq::IRQ_SIO_IRQ_BELL;
+    emu.bus.write32(0xd000_0180, 0x181, 0);
+    for (clear, level) in [(0, true), (1, true), (0x80, false)] {
+        emu.bus.write32(0xd000_018c, clear, 1);
+        let Cores::Arm(cores) = &mut emu.cores else { unreachable!() };
+        cores[1].bus_write32(0xe000_e280, irq, &mut emu.bus);
+        emu.run(100).unwrap();
+        assert_eq!(emu.core_mut(1).ppb.read32(0xe000_e200) & irq != 0, level);
+        assert_eq!(emu.core_mut(0).ppb.read32(0xe000_e200) & irq, 0);
+    }
+}
+
+#[test]
+fn mtime_compare_registers_start_disarmed_and_match_even_when_stopped() {
+    let mut emu = fifo_irq_emu(false);
+    let irq = 1 << crate::irq::IRQ_SIO_IRQ_MTIMECMP;
+    let base = 0xd000_0000;
+    for core in 0..2 {
+        assert_eq!(emu.bus.read32(base + 0x1b8, core), u32::MAX);
+        assert_eq!(emu.bus.read32(base + 0x1bc, core), u32::MAX);
+    }
+    emu.bus.write32(base + 0x1a4, 0, 0);
+    emu.bus.write32(base + 0x1b8, 77, 1);
+    emu.bus.write32(base + 0x1bc, 0, 1);
+    emu.bus.write32(base + 0x1b0, 77, 0);
+    emu.run(100).unwrap();
+    assert_eq!(emu.core_mut(0).ppb.read32(0xe000_e200) & irq, 0);
+    assert_eq!(emu.core_mut(1).ppb.read32(0xe000_e200) & irq, irq);
+    emu.bus.write32(base + 0x1b8, 78, 1);
+    assert!(!emu.bus.sio.mtime_match_asserted[1]);
+}
+
 fn clear_pending_fifo_irq(emu: &mut Emulator) {
     emu.core_mut(1).ppb.write32(0xE000_E280, 1 << 25);
     emu.bus.atomics.clear_irq(1, 25);

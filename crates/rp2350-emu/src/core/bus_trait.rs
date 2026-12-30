@@ -17,7 +17,7 @@
 //! Several pieces of per-instruction state still live on `Bus` rather than
 //! on `CortexM33` (trace sink, the `sio` sub-block, direct `gpio_in`, the
 //! `atomics` Arc). Later stages of the Phase 3 roadmap move those onto
-//! the core (Stage 3 for DIV/INTERP, Stage 5 for SIO/GPIO via
+//! the core (Stage 3 for INTERP, Stage 5 for SIO/GPIO via
 //! `SharedState`), at which point the trait surface shrinks back to the
 //! 13-method canonical shape. The decode cache already lives on
 //! `CortexM33` (Phase 3 follow-up #10) — writes into executable memory
@@ -108,11 +108,7 @@ pub trait CoreBus {
     fn extra_wait_states(&self) -> u32;
     fn reset_extra_wait_states(&mut self);
 
-    /// Address of the most recently fetched instruction. Used by
-    /// `CortexM33::decode` to determine whether the current fetch is
-    /// sequential (prefetch buffer absorbs bank 2/6 penalty) or
-    /// non-sequential (penalty applies). Silicon fidelity fix from
-    /// test_silicon baseline campaign (2026-04-16).
+    /// Address of the last instruction halfword for sequential fetch accounting.
     fn last_fetch_addr(&self) -> u32;
     fn set_last_fetch_addr(&mut self, addr: u32);
 

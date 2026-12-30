@@ -74,10 +74,8 @@ pub(crate) struct DecodedOp {
     pub hw0: u16,
     /// Second halfword (at PC+2). Zero for narrow instructions.
     pub hw1: u16,
-    /// Extra wait states the bus charged when these halfwords were last
-    /// fetched (bank 2/6 SRAM `+1`; other regions 0). Max observed = 2
-    /// (wide instruction straddling bank 2/6). Replayed on every hit so
-    /// the fast path matches the non-cached cycle count exactly.
+    /// Static bus waits on a non-sequential fetch. Live XIP waits and the
+    /// branch target alignment penalty depend on the current execution.
     pub fetch_wait: u8,
     /// Packed flags.
     ///   bit 0 — `is_wide`
@@ -413,10 +411,7 @@ pub struct Bus {
     /// (STM/LDM/PUSH/POP). The SRAM controller handles sequential word
     /// accesses without per-word bank penalties.
     pub(crate) burst_mode: bool,
-    /// Address of the most recently fetched instruction. Used to determine
-    /// whether the current fetch is sequential (prefetch buffer absorbs
-    /// bank penalty) or non-sequential (bank penalty applies).
-    /// Initialized to `u32::MAX` so the first fetch is non-sequential.
+    /// Address of the last instruction halfword for sequential fetch accounting.
     pub(crate) last_fetch_addr: u32,
     /// 4 KB boot RAM at 0xEFFF_F000..0xF000_0000.
     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
@@ -490,7 +485,7 @@ pub struct Bus {
     /// When flash is loaded, returns pseudo-random noise to simulate
     /// QSPI pin activity (the bootrom samples this to detect flash).
     pub(crate) gpio_hi_noise_state: u32,
-    /// Single-cycle IO block (GPIO, CPUID, spinlocks, FIFO, divider, etc.).
+    /// Shared single-cycle IO registers.
     pub sio: Sio,
     /// Three PIO blocks (PIO0, PIO1, PIO2).
     pub pio: [PioBlock; 3],
@@ -1480,7 +1475,7 @@ impl Bus {
     pub fn load_flash(&mut self, data: &[u8]) {
         self.memory.load_flash(data);
         self.flash_loaded = true;
-        self.xip_cache.flush_all();
+        self.reset_xip_cache();
         self.pending_invalidation_regions |= invalidation_regions::XIP;
     }
 
@@ -1491,7 +1486,7 @@ impl Bus {
         self.memory.attach_flash(size_bytes.clamp(4096, xip::QMI_WINDOW_SIZE).next_power_of_two());
         self.flash_chip = true;
         self.flash_loaded = true;
-        self.xip_cache.flush_all();
+        self.reset_xip_cache();
         self.pending_invalidation_regions |= invalidation_regions::XIP;
     }
 
@@ -1511,13 +1506,20 @@ impl Bus {
         self.pending_invalidation_regions |= invalidation_regions::XIP;
     }
 
-    /// Read-only slice of attached QMI CS1 PSRAM (empty if not attached).
-    pub fn psram(&self) -> &[u8] {
-        &self.psram
+    pub(crate) fn reset_xip_cache(&mut self) {
+        self.xip_cache.prepare_host_write(&mut self.psram);
+        self.xip_cache.flush_all();
     }
 
-    /// Mutable slice of attached QMI CS1 PSRAM (empty if not attached).
+    /// Host view of PSRAM, including dirty lines. Reading this does not clean the cache.
+    pub fn psram(&self) -> &[u8] {
+        self.xip_cache.psram_view(&self.psram)
+    }
+
+    /// Make pending CS1 writes visible before the host replaces any bytes.
     pub fn psram_mut(&mut self) -> &mut [u8] {
+        self.xip_cache.prepare_host_write(&mut self.psram);
+        self.pending_invalidation_regions |= invalidation_regions::XIP;
         &mut self.psram
     }
 
@@ -1552,18 +1554,31 @@ impl Bus {
     /// cache hits, so XIP flash/PSRAM cache hits and evictions stay live.
     #[inline]
     pub fn xip_fetch_wait(&mut self, pc: u32, is_wide: bool) -> u32 {
-        if !self.xip_cache.timing.enabled || (pc >> 28) != 0x1 || Self::is_xip_sram(pc) {
+        if (pc >> 28) != 0x1 || Self::is_xip_sram(pc) {
             return 0;
         }
-        let Some((off, is_cs1, cached)) = xip::decode_xip_region(pc).and_then(|r| r.access())
-        else {
+        let Some(region) = xip::decode_xip_region(pc) else {
             return 0;
         };
-        let mut wait = self.xip_cache.access_read(off, is_cs1, cached);
+        let Some((off, cs1, cached)) = region.access() else {
+            return 0;
+        };
+        let Some(translated) = self.qmi_offset(off, cs1, region.is_translated()) else {
+            return 0;
+        };
+        let physical = if cs1 {
+            self.psram_at(translated)
+        } else {
+            translated as usize
+        };
+        if cs1 && physical >= self.psram.len() {
+            return 0;
+        }
+        let (mut wait, _) =
+            self.xip_cache
+                .read(pc & 0x03ff_ffff, physical, cached, &mut self.psram);
         if is_wide && (off & 7) == 6 {
-            wait += self
-                .xip_cache
-                .access_read(off.wrapping_add(2), is_cs1, cached);
+            wait += self.xip_fetch_wait(pc.wrapping_add(2), false);
         }
         wait
     }
@@ -1608,12 +1623,17 @@ impl Bus {
 
     /// Extra wait states for a CS1 PSRAM access. Sequential DMA accesses to the uncached
     /// window continue the QMI burst and pay only for their data. Any other transaction ends the burst.
-    fn cs1_wait(&mut self, offset: u32, width: u32, is_write: bool, cached: bool) -> u32 {
-        let command = if is_write {
-            self.xip_cache.access_write_cs1(offset, cached)
-        } else {
-            self.xip_cache.access_read(offset, true, cached)
-        };
+    fn cs1_wait(
+        &mut self,
+        offset: u32,
+        width: u32,
+        is_write: bool,
+        cached: bool,
+        command: u32,
+    ) -> u32 {
+        if !self.xip_cache.timing.enabled {
+            return 0;
+        }
         if !self.dma_active || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
@@ -1640,28 +1660,42 @@ impl Bus {
                 self.atomics.set_bus_fault(core as usize, addr);
                 return None;
             };
-            if is_cs1 {
-                let p = self.psram_at(off);
-                let w = width as usize;
-                if p + w > self.psram.len() {
-                    self.atomics.set_bus_fault(core as usize, addr);
-                    return None;
-                }
-                let wait = self.cs1_wait(off, width, false, cached);
-                self.last_access_cycles += wait;
-                self.extra_wait_states += wait;
-                let mut buf = [0u8; 4];
-                buf[..w].copy_from_slice(&self.psram[p..p + w]);
-                return Some(u32::from_le_bytes(buf));
-            }
-            if !self.flash_loaded {
+            let p = if is_cs1 {
+                self.psram_at(off)
+            } else {
+                off as usize
+            };
+            let w = width as usize;
+            if (is_cs1 && p + w > self.psram.len()) || (!is_cs1 && !self.flash_loaded) {
                 self.atomics.set_bus_fault(core as usize, addr);
                 return None;
             }
-            let wait = self.xip_cache.access_read(off, false, cached);
+            if (p & 7) + w > 8 {
+                let first = width / 2;
+                let low = self.xip_read_word(addr, first, core)?;
+                let high = self.xip_read_word(addr + first, width - first, core)?;
+                return Some(low | high << (8 * first));
+            }
+            let (command, line) =
+                self.xip_cache
+                    .read(addr & 0x03ff_ffff, p, cached, &mut self.psram);
+            let wait = if is_cs1 {
+                self.cs1_wait(off, width, false, line.is_some(), command)
+            } else {
+                command
+            };
             self.last_access_cycles += wait;
             self.extra_wait_states += wait;
-            return Some(self.read_flash_width(off, width));
+            let mut buf = [0u8; 4];
+            if let Some(data) = line {
+                let start = p & 7;
+                buf[..w].copy_from_slice(&data[start..start + w]);
+            } else if is_cs1 {
+                buf[..w].copy_from_slice(&self.psram[p..p + w]);
+            } else {
+                return Some(self.read_flash_width(off, width));
+            }
+            return Some(u32::from_le_bytes(buf));
         }
         if !self.flash_loaded {
             self.atomics.set_bus_fault(core as usize, addr);
@@ -1672,7 +1706,9 @@ impl Bus {
 
     fn xip_write_word(&mut self, addr: u32, val: u32, width: u32, core: u8) {
         match xip::decode_xip_region(addr) {
-            Some(r) if r.access().is_some_and(|(_, is_cs1, _)| is_cs1) && !self.psram.is_empty() => {
+            Some(r)
+                if r.access().is_some_and(|(_, is_cs1, _)| is_cs1) && !self.psram.is_empty() =>
+            {
                 let (off, _, cached) = r.access().unwrap();
                 let Some(off) = self.qmi_offset(off, true, r.is_translated()) else {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -1684,14 +1720,44 @@ impl Bus {
                     self.atomics.set_bus_fault(core as usize, addr);
                     return;
                 }
-                self.psram[p..p + w].copy_from_slice(&val.to_le_bytes()[..w]);
-                let wait = self.cs1_wait(off, width, true, cached);
+                if !self.xip_cache.cs1_writable() {
+                    // A read-only XIP window downgrades a store to a read (table 450).
+                    self.xip_read_word(addr, width, core);
+                    return;
+                }
+                if (p & 7) + w > 8 {
+                    let first = width / 2;
+                    self.xip_write_word(addr, val, first, core);
+                    self.xip_write_word(addr + first, val >> (8 * first), width - first, core);
+                    return;
+                }
+                let command = self.xip_cache.write_cs1(
+                    addr & 0x03ff_ffff,
+                    p,
+                    cached,
+                    &val.to_le_bytes()[..w],
+                    &mut self.psram,
+                );
+                let wait = self.cs1_wait(
+                    off,
+                    width,
+                    true,
+                    cached && self.xip_cache.cache_enabled(),
+                    command,
+                );
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
                 self.invalidate_pc_range(addr, width as u8);
             }
             Some(xip::XipRegion::Maintenance(off)) => {
-                let wait = self.xip_cache.maintenance_write(off);
+                let wait = self.xip_cache.maintain(off, &mut self.psram);
+                if matches!(off & 7, 0 | 1 | 7) {
+                    self.pending_invalidation_regions |= invalidation_regions::XIP;
+                } else if matches!(off & 7, 2 | 3) {
+                    let line = 0x1000_0000 | (off & !7);
+                    self.invalidate_pc_range(line, 4);
+                    self.invalidate_pc_range(line + 4, 4);
+                }
                 self.last_access_cycles += wait;
                 self.extra_wait_states += wait;
             }
@@ -1854,8 +1920,6 @@ impl Bus {
                 }
             },
             0x2 if offset < SRAM_SIZE as u32 => {
-                // sram_bank_wait removed: bank 2/6 penalty is modeled on
-                // instruction fetch only (in decode.rs), not data accesses.
                 self.memory.sram_read8(offset)
             }
             0x4 | 0x5 => {
@@ -1991,7 +2055,7 @@ impl Bus {
                 let word_offset = reg_offset & !3;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(word_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read8 — use CortexM33::bus_read8 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read8",
                     addr
                 );
                 let word = match word_offset {
@@ -2027,7 +2091,7 @@ impl Bus {
         let region = addr >> 28;
         debug_assert!(
             region != 0xD || !crate::core::PerCoreSio::owns_offset(addr & 0xFFF),
-            "DIV/INTERP addr 0x{:08X} reached Bus::write8 — use CortexM33::bus_write8 wrapper",
+            "Core-local SIO address 0x{:08X} reached Bus::write8",
             addr
         );
         let alias = (addr >> 12) & 3;
@@ -2771,7 +2835,7 @@ impl Bus {
                 let word_offset = reg_offset & !3;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(word_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read16 — use CortexM33::bus_read16 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read16",
                     addr
                 );
                 let word = match word_offset {
@@ -2811,7 +2875,7 @@ impl Bus {
         );
         debug_assert!(
             addr >> 28 != 0xD || !crate::core::PerCoreSio::owns_offset(addr & 0xFFF),
-            "DIV/INTERP addr 0x{:08X} reached Bus::write16 — use CortexM33::bus_write16 wrapper",
+            "Core-local SIO address 0x{:08X} reached Bus::write16",
             addr
         );
         // RV32A: invalidate any LR/SC reservation that covers this word
@@ -3413,7 +3477,7 @@ impl Bus {
                 let reg_offset = addr & 0xFFF;
                 debug_assert!(
                     !crate::core::PerCoreSio::owns_offset(reg_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::read32 — use CortexM33::bus_read32 wrapper",
+                    "Core-local SIO address 0x{:08X} reached Bus::read32",
                     addr
                 );
                 match reg_offset {
@@ -3624,8 +3688,9 @@ impl Bus {
             0xD => {
                 let reg_offset = addr & 0xFFF;
                 debug_assert!(
-                    !crate::core::PerCoreSio::owns_offset(reg_offset),
-                    "DIV/INTERP addr 0x{:08X} reached Bus::write32 — use CortexM33::bus_write32 wrapper",
+                    !crate::core::PerCoreSio::owns_offset(reg_offset)
+                        || crate::sio::released_spinlock(reg_offset).is_some(),
+                    "Core-local SIO address 0x{:08X} reached Bus::write32",
                     addr
                 );
                 self.sio.write32(reg_offset, val, core as usize);

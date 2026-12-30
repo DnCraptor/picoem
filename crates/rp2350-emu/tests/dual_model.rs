@@ -40,10 +40,7 @@ const SIO_FIFO_RD: u32 = SIO_BASE + 0x058;
 const SIO_GPIO_OUT: u32 = SIO_BASE + 0x010;
 const SIO_GPIO_OE_SET: u32 = SIO_BASE + 0x038;
 const SIO_GPIO_OUT_SET: u32 = SIO_BASE + 0x018;
-/// Unsigned dividend register (core-local CP0 divider; harness-side
-/// `mmio_write32` to this range trips `Bus::write32`'s debug-assert,
-/// so we only embed this in a literal pool for on-core STR loops).
-const SIO_DIV_UDIVIDEND: u32 = SIO_BASE + 0x060;
+const SIO_RESERVED: u32 = SIO_BASE + 0x060;
 fn spinlock_addr(n: u32) -> u32 {
     SIO_BASE + 0x100 + 4 * n
 }
@@ -561,51 +558,29 @@ fn spinlock_core0_acquire_release_loop() {
 }
 
 // ---------------------------------------------------------------------------
-// SIO divider (1 test)
+// Reserved SIO addresses
 // ---------------------------------------------------------------------------
-//
-// NOTE: the harness-side `mmio_write32(SIO_DIV_UDIVIDEND, …)` path is
-// NOT a valid handoff on RP2350 — `Bus::write32` debug-asserts on
-// `PerCoreSio::owns_offset`, which covers 0x060..=0x0FC. The RP2350
-// integer divider is not the RP2040 MMIO-reserved block the earlier
-// draft implied; it's a per-core CP0-coprocessor implementation
-// (`PerCoreSio`, `crates/rp2350_emu/src/sio/mod.rs:539-565`). Divider
-// semantics are therefore exercised by the in-crate CP0 unit tests,
-// not via this dual-model scheduler oracle — the divider's
-// behaviour is scheduler-orthogonal.
 
-/// Divider-address STR loop running on core 0 — the CPU's
-/// `CortexM33::bus_write8` wrapper takes the DIV path correctly, so
-/// this runs without tripping the bus debug-assert. We're measuring
-/// scheduler-visible advancement under a repeated STR-to-SIO
-/// sequence, not divider semantics.
+/// Repeated stores to the RP2040 divider addresses must not halt an RP2350 core.
 #[test]
-fn divider_core0_write_loop() {
+fn reserved_sio_stores_do_not_halt_core0() {
     both_models_run(
         RUN_CYCLES,
         |emu| {
-            // Layout at SRAM_BASE:
-            //   LDR R2, [PC, #12]   (0x4A03)  — R2 = SIO_DIV_UDIVIDEND
-            //   MOVS R0, #100       (0x2064)
-            //   MOVS R1, #7         (0x2107)
-            //   STR R0, [R2]        (0x6010)
-            //   STR R1, [R2, #4]    (0x6051)  — triggers divide
-            //   B .-6               (0xE7FA)
-            //   NOP                 (0xBF00)
-            //   .word SIO_DIV_UDIVIDEND
+            // Load the reserved address, store two operands and repeat.
             emu.core_mut(0).regs.msp = STACK_TOP;
             emu.core_mut(0).regs.r[13] = STACK_TOP;
             emu.poke(SRAM_BASE, 0x2064_4A03);
             emu.poke(SRAM_BASE + 4, 0x6010_2107);
             emu.poke(SRAM_BASE + 8, 0xE7FA_6051);
             emu.poke(SRAM_BASE + 12, 0x0000_BF00);
-            emu.poke(SRAM_BASE + 16, SIO_DIV_UDIVIDEND);
+            emu.poke(SRAM_BASE + 16, SIO_RESERVED);
             emu.core_mut(0).regs.set_pc(SRAM_BASE);
             emu.core_mut(0).regs.xpsr = 1 << 24;
             emu.core_mut(1).halt();
         },
         |model, c0, _c1| {
-            assert!(c0 > 0, "core 0 divide loop should cycle on {model:?}");
+            assert!(c0 > 0, "core 0 stopped on {model:?}");
         },
     );
 }

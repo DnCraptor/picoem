@@ -3,7 +3,13 @@ use tracing::trace;
 use picoem_common::Fifo;
 
 mod interp;
+pub(crate) mod tmds;
 pub use interp::Interp;
+
+/// RP2350-E2 ignores address bit 7 when a write releases a spinlock.
+pub(crate) fn released_spinlock(offset: u32) -> Option<usize> {
+    (0x100..=0x1fc).contains(&offset).then_some(((offset >> 2) & 31) as usize)
+}
 
 /// `MTIME_CTRL.EN` bit mask (datasheet §3.1 Table 80, bit 0).
 /// When 0, the MTIME counter is frozen regardless of tick source.
@@ -23,15 +29,27 @@ pub(crate) const MTIME_CTRL_FULLSPEED: u32 = 1 << 1;
 /// 0x0F, which incorrectly asserted FULLSPEED=1 at reset. See
 /// `wrk_docs/2026.04.17 - HLD - Residual A.2.1 MTIME WATCHDOG_TICK Fix.md`.
 pub(crate) const MTIME_CTRL_RESET: u32 = 0x0D;
+pub(crate) const MTIME_CTRL_MASK: u32 = 0xf;
+
+pub(crate) fn mtime_increment(ctrl: u32, ticks: u32, sys_clks: u32) -> u32 {
+    if ctrl & MTIME_CTRL_EN == 0 {
+        0
+    } else if ctrl & MTIME_CTRL_FULLSPEED != 0 {
+        sys_clks
+    } else {
+        ticks
+    }
+}
+
+pub(crate) fn update_softirq(pending: u32, value: u32) -> u32 {
+    // Simultaneous SET and CLR for one hart gives SET priority.
+    ((pending & !(value >> 8)) | value) & 3
+}
 
 /// Single-cycle IO block.
 ///
-/// GPIO output/OE/input registers + CPUID dispatch, FIFOs, spinlocks,
-/// doorbells, MTIME. Phase 3 Stage 3 (LLD V7 §6): the **per-core**
-/// DIV and INTERP register files have moved off `Sio` onto each
-/// `CortexM33` as `PerCoreSio`, because cores see distinct register
-/// state there. Intercept lives in `CortexM33::bus_read32/write32` at
-/// SIO offsets 0x060..=0x0FC — those offsets never reach `Sio`.
+/// The cores share GPIO, FIFOs, spinlocks, doorbells and MTIME.
+/// Each core keeps its own interpolators and TMDS encoder in `PerCoreSio`.
 pub struct Sio {
     /// SIO GPIO output register (offset 0x010).
     pub gpio_out: u32,
@@ -54,7 +72,7 @@ pub struct Sio {
     /// set `event_flag[other_core]`. Value is the receiver core index,
     /// or `None` if no event pending.
     pub pending_fifo_event: Option<usize>,
-    /// Doorbell pending bits — 4 bits per core (§2.5).
+    /// Eight doorbell bits per core (RP2350 DS-4, 3.1.6).
     pub doorbell_pending: [u8; 2],
     /// RISCV_SOFTIRQ register (offset 0x1A0, §3.1, Table 79). Split SET/CLR
     /// register: bits [1:0] (CORE0_SET/CORE1_SET) write-1-to-set; bits [9:8]
@@ -94,7 +112,7 @@ impl Sio {
             riscv_softirq: 0,
             mtime: 0,
             mtime_ctrl: MTIME_CTRL_RESET,
-            mtimecmp: [0; 2],
+            mtimecmp: [u64::MAX; 2],
             mtime_match_asserted: [false; 2],
         }
     }
@@ -139,8 +157,7 @@ impl Sio {
     }
 
     /// Explicitly reset all SIO state. Called from `Emulator::reset()`.
-    /// Per-core DIV/INTERP state (`PerCoreSio`) is cleared on the
-    /// individual `CortexM33`s in `Emulator::reset` — not here.
+    /// Each core resets its own interpolators and TMDS encoder.
     pub fn reset(&mut self) {
         self.gpio_out = 0;
         self.gpio_oe = 0;
@@ -156,15 +173,12 @@ impl Sio {
         self.riscv_softirq = 0;
         self.mtime = 0;
         self.mtime_ctrl = MTIME_CTRL_RESET;
-        self.mtimecmp = [0; 2];
+        self.mtimecmp = [u64::MAX; 2];
         self.mtime_match_asserted = [false; 2];
     }
 
     /// 32-bit register read. `offset` is already masked to 12 bits by Bus.
-    /// GPIO_IN (0x004) and GPIO_HI_IN (0x008) are handled by Bus before
-    /// calling this; DIV and INTERP (0x060..=0x0FC) are intercepted on
-    /// `CortexM33` into `sio_local` and never reach here (Phase 3
-    /// Stage 3, LLD V7 §6).
+    /// The bus handles GPIO inputs. The core handles INTERP and TMDS reads.
     pub fn read32(&mut self, offset: u32, core: usize) -> u32 {
         match offset {
             0x000 => core as u32,   // CPUID
@@ -177,12 +191,10 @@ impl Sio {
             0x058 => self.fifo_rd(core),
             // Spinlocks
             0x05C => self.spinlock_bits, // SPINLOCK_ST
-            // DIV (0x060..0x078) and INTERP (0x080..0x0FC) are per-core
-            // state on `PerCoreSio`; intercepted by `CortexM33::bus_read32`
-            // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
             0x100..=0x17F => self.spinlock_read(offset),
             // Doorbells
-            0x188 => self.doorbell_pending[core] as u32, // DOORBELL_IN_SET read
+            0x180 | 0x184 => self.doorbell_pending[1 - core] as u32,
+            0x188 | 0x18C => self.doorbell_pending[core] as u32,
             // RISCV_SOFTIRQ (0x1A0, §3.1): per-core RISC-V SW interrupt flags.
             // Bits [1:0] = {CORE1_SET, CORE0_SET}. Write sets; read returns state.
             0x1A0 => self.riscv_softirq & 0x3,
@@ -197,10 +209,12 @@ impl Sio {
     }
 
     /// 32-bit register write. `offset` is already masked to 12 bits by Bus.
-    /// DIV and INTERP (0x060..=0x0FC) are intercepted on `CortexM33` and
-    /// never reach here — see [`Self::read32`] for the Phase 3 Stage 3
-    /// split.
+    /// The core also forwards TMDS writes here for the RP2350-E2 spinlock release.
     pub fn write32(&mut self, offset: u32, val: u32, core: usize) {
+        if let Some(id) = released_spinlock(offset) {
+            self.spinlock_bits &= !(1u32 << id);
+            trace!(lock_id = id, "spinlock released");
+        }
         match offset {
             // GPIO_OUT: RP2350 offsets (8-byte spacing)
             0x010 => self.gpio_out = val,
@@ -224,29 +238,12 @@ impl Sio {
             // FIFO
             0x050 => self.fifo_st_write(val, core),
             0x054 => self.fifo_wr(val, core),
-            // DIV (0x060..0x078) and INTERP (0x080..0x0FC) are per-core
-            // state on `PerCoreSio`; intercepted by `CortexM33::bus_write32`
-            // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
-            // Spinlocks
-            0x100..=0x17F => self.spinlock_write(offset),
-            // Doorbells
-            0x180 => self.doorbell_pending[1 - core] |= (val & 0xF) as u8, // DOORBELL_OUT_SET
-            0x184 => self.doorbell_pending[1 - core] &= !((val & 0xF) as u8), // DOORBELL_OUT_CLR
-            0x18C => self.doorbell_pending[core] &= !((val & 0xF) as u8),  // DOORBELL_IN_CLR
-            // RISCV_SOFTIRQ (0x1A0, §3.1, Table 79): split SET/CLR register.
-            // Bits [1:0]  = CORE0_SET/CORE1_SET: write 1 sets the IRQ flag.
-            // Bits [9:8]  = CORE0_CLR/CORE1_CLR: write 1 clears the IRQ flag.
-            // Per datasheet: if a flag is both set and cleared on the same cycle,
-            // only the set takes effect (apply clear first, then set).
-            // Bits [9:8] are write-only control; they always read as 0.
-            0x1A0 => {
-                let set_bits = val & 0x3;
-                let clr_bits = (val >> 8) & 0x3;
-                self.riscv_softirq &= !clr_bits;
-                self.riscv_softirq |= set_bits;
-            }
-            // MTIME registers (0x1A4–0x1BC, §2.6)
-            0x1A4 => self.mtime_ctrl = val,
+            0x180 => self.doorbell_pending[1 - core] |= val as u8,
+            0x184 => self.doorbell_pending[1 - core] &= !(val as u8),
+            0x188 => self.doorbell_pending[core] |= val as u8,
+            0x18C => self.doorbell_pending[core] &= !(val as u8),
+            0x1A0 => self.riscv_softirq = update_softirq(self.riscv_softirq, val),
+            0x1A4 => self.mtime_ctrl = val & MTIME_CTRL_MASK,
             0x1B0 => self.mtime = (self.mtime & 0xFFFF_FFFF_0000_0000) | val as u64,
             0x1B4 => self.mtime = (self.mtime & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32),
             0x1B8 => {
@@ -257,6 +254,9 @@ impl Sio {
                     (self.mtimecmp[core] & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32)
             }
             _ => {}
+        }
+        if (0x1b0..=0x1bc).contains(&offset) {
+            self.update_timer_matches();
         }
     }
 
@@ -513,61 +513,16 @@ impl Sio {
         }
     }
 
-    /// Write SPINLOCK<N>: release (clear bit N, any value).
-    fn spinlock_write(&mut self, offset: u32) {
-        let n = (offset - 0x100) >> 2;
-        debug_assert!(n < 32);
-        self.spinlock_bits &= !(1u32 << n);
-        trace!(lock_id = n, "spinlock released");
+    pub fn tick_mtime_from_ticks(&mut self, riscv_edges: u32, sys_clks: u32) {
+        let n = mtime_increment(self.mtime_ctrl, riscv_edges, sys_clks);
+        if n != 0 {
+            self.mtime = self.mtime.wrapping_add(u64::from(n));
+            self.update_timer_matches();
+        }
     }
 
-    // Integer divider helpers moved to `core::PerCoreSio` in Phase 3
-    // Stage 3 (LLD V7 §6). See `crates/rp2350_emu/src/core/mod.rs`.
-
-    // --- MTIME helpers (§2.6 / §3.1.8) ---
-
-    /// Advance MTIME using tick-generator edges and/or sys_clks.
-    ///
-    /// Called once per quantum from `Bus::tick_peripherals` after
-    /// `TicksRegs::advance_all` has populated `TICKS.RISCV` edges.
-    ///
-    /// Semantics (RP2350 datasheet §3.1.8 and Table 80):
-    /// - `MTIME_CTRL.EN` = 0 → counter frozen, no-op.
-    /// - `MTIME_CTRL.FULLSPEED` = 1 → increment by `sys_clks` (bypass TICKS).
-    /// - `MTIME_CTRL.FULLSPEED` = 0 → increment by `riscv_edges`.
-    ///
-    /// Exactly one source is consumed per call: `sys_clks` is ignored when
-    /// FULLSPEED=0, and `riscv_edges` is ignored when FULLSPEED=1. Callers
-    /// should still pass the real quantum values for both — the mode
-    /// selection happens here, not at the call site.
-    ///
-    /// Match-asserted flags are updated once against the final post-advance
-    /// value — interrupt edges that land mid-quantum are still observed,
-    /// but with up-to-one-quantum latency, consistent with the quantum
-    /// execution model.
-    pub fn tick_mtime_from_ticks(&mut self, riscv_edges: u32, sys_clks: u32) {
-        if self.mtime_ctrl & MTIME_CTRL_EN == 0 {
-            return;
-        }
-        let n = if self.mtime_ctrl & MTIME_CTRL_FULLSPEED != 0 {
-            sys_clks
-        } else {
-            riscv_edges
-        };
-        if n == 0 {
-            return;
-        }
-        let new_mtime = self.mtime.wrapping_add(n as u64);
-        self.mtime = new_mtime;
-        for core in 0..2 {
-            let match_now = new_mtime >= self.mtimecmp[core];
-            if match_now && !self.mtime_match_asserted[core] {
-                self.mtime_match_asserted[core] = true;
-            }
-            if !match_now {
-                self.mtime_match_asserted[core] = false;
-            }
-        }
+    fn update_timer_matches(&mut self) {
+        self.mtime_match_asserted = self.mtimecmp.map(|cmp| self.mtime >= cmp);
     }
 }
 
@@ -580,14 +535,6 @@ impl Default for Sio {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- Integer divider tests (RP2350 RAZ/WI — §3.1.7) ----
-    //
-    // Per-core divider state lives on `PerCoreSio` (Phase 3 Stage 3 —
-    // LLD V7 §6). `CortexM33::bus_read32`/`bus_write32` intercepts the
-    // 0x060..=0x078 window, so writes/reads direct to `Sio` fall through
-    // to the catch-all `_ => 0` / `_ => {}` arms: the tests below
-    // exercise that Sio itself never stores anything at divider offsets.
 
     /// All divider-range offsets read as 0 regardless of prior writes.
     #[test]
@@ -683,10 +630,10 @@ mod tests {
     }
 
     #[test]
-    fn doorbell_masks_to_4_bits() {
+    fn doorbells_keep_only_the_low_byte() {
         let mut sio = Sio::new();
-        sio.write32(0x180, 0xFF, 0);
-        assert_eq!(sio.read32(0x188, 1), 0xF); // Only lower 4 bits
+        sio.write32(0x180, 0x1ff, 0);
+        assert_eq!(sio.read32(0x188, 1), 0xff);
     }
 
     // ---- MTIME tests (Stage C2) ----
