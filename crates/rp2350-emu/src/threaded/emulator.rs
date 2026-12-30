@@ -253,6 +253,7 @@ impl ThreadedEmulator {
             reservation: _,
             psram: _,
             xip_cache: _,
+            xip_stream: _,
         } = bus;
 
         let shared_mem = Arc::new(SharedMemory::from_memory(

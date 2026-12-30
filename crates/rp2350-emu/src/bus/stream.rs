@@ -12,7 +12,7 @@ const FIFO_EMPTY: u32 = 1 << 1;
 const FIFO_FULL: u32 = 1 << 2;
 
 #[derive(Default)]
-pub(super) struct XipStream {
+pub(crate) struct XipStream {
     address: u32,
     remaining: u32,
     cycles_left: u32,
