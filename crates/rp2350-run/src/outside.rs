@@ -11,16 +11,13 @@ use picoem_devices::ps2::Lines;
 use picoem_devices::{Keyboard, Link, Monitor, Mouse, NesPad, Picture};
 use rp2350_emu::{Emulator, HstxSent};
 
-use crate::keys::{Keys, Screen, Sound};
+use crate::keys::{Keys, PadPins, Screen, Sound};
 use crate::serial::Wire;
 use crate::usb::Port;
 
 /// CLK; DATA is the next one.
 const KEYBOARD_CLK: u32 = 2;
 const MOUSE_CLK: u32 = 0;
-const PAD_CLK: u32 = 20;
-const PAD_LATCH: u32 = 21;
-const PAD_DATA: u32 = 26;
 const I2S_DATA: u8 = 9;
 const I2S_BCLK: u8 = 10;
 const I2S_LRCLK: u8 = 11;
@@ -100,7 +97,7 @@ pub struct Outside {
     listener: Option<Listener>,
     pub keyboard: Option<Keyboard>,
     pub mouse: Option<Mouse>,
-    pub pad: Option<NesPad>,
+    pub pad: Option<(PadPins, NesPad)>,
     pub usb: Port,
     pub serial: Option<Wire>,
     now: u64,
@@ -151,7 +148,7 @@ impl Outside {
             listener,
             keyboard: keys.keyboard.then(Keyboard::new),
             mouse: keys.mouse.then(Mouse::new),
-            pad: keys.pad.then(NesPad::new),
+            pad: keys.pad.map(|pins| (pins, NesPad::new())),
             usb: Port::new(keys.usb, keys.stick.clone(), keys.usb_serial, emu)?,
             serial: match keys.serial {
                 Some((tx, port)) => Some(Wire::new(tx, port, emu)?),
@@ -159,7 +156,10 @@ impl Outside {
             },
             now: 0,
             low,
-            busy: keys.keyboard || keys.mouse || keys.pad || keys.sound == Some(Sound::I2s),
+            busy: keys.keyboard
+                || keys.mouse
+                || keys.pad.is_some()
+                || keys.sound == Some(Sound::I2s),
         })
     }
 
@@ -210,9 +210,9 @@ impl Outside {
             mouse.tick(now, at(MOUSE_CLK));
             hold(MOUSE_CLK, mouse.lines());
         }
-        if let Some(pad) = &mut self.pad {
-            wired |= 1 << PAD_DATA;
-            high |= u64::from(pad.tick(level(PAD_LATCH), level(PAD_CLK))) << PAD_DATA;
+        if let Some((pins, pad)) = &mut self.pad {
+            wired |= 1 << pins.data;
+            high |= u64::from(pad.tick(level(pins.latch), level(pins.clock))) << pins.data;
         }
         emu.gpio_wire(wired, high);
     }

@@ -30,7 +30,7 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
 | `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |
 | `MOUSE=1` | a PS/2 mouse with a wheel, CLK on GPIO 0, DAT on 1. A console on UART0 has the same pins |
-| `PAD=1` | an NES pad: CLK on GPIO 20, LATCH 21, DATA 26 |
+| `PAD=1` | NES pad with the Murr M2 wiring, equivalent to `PAD=20,21,26`. Use `PAD=CLK,LATCH,DATA` for other GPIOs, such as `PAD=20,26,21` for Pico PlayStation or `PAD=14,15,16` for M1. |
 | `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK`, `COMPUTER`, or a serial adapter, `ACM` or `CH340`. A script can change it |
 | `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
 | `USB_SERIAL=PORT` | what is at the other end of the serial adapter in the USB port: a program at that TCP port of this computer |

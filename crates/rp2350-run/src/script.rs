@@ -169,7 +169,7 @@ fn line(line: &str, keys: &Keys, plugged: Option<Usb>) -> Result<Vec<Step>, Stri
         Step::Move(..) | Step::Wheel(_) | Step::ButtonDown(_) | Step::ButtonUp(_) => {
             ("MOUSE=1", keys.mouse || usb(Usb::Mouse))
         }
-        Step::Pad(_) => ("PAD=1", keys.pad),
+        Step::Pad(_) => ("PAD=1", keys.pad.is_some()),
         Step::Picture(_) => ("SCREEN=", keys.screen.is_some()),
     };
     if !there {
@@ -290,7 +290,7 @@ impl Script {
                     Some(mut adapter) => adapter.noise = *n,
                     None => return Err("noise without a serial adapter".into()),
                 },
-                Step::Pad(held) => outside.pad.iter_mut().for_each(|p| p.set(*held)),
+                Step::Pad(held) => outside.pad.iter_mut().for_each(|(_, pad)| pad.set(*held)),
                 Step::Picture(path) => {
                     outside.collect(emu);
                     outside.save_picture(path)?;

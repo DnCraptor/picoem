@@ -19,7 +19,7 @@ outside the chip, off if not given or 0:
   SOUND=PWM    a listener at the sound (PWM: GPIO 10 and 11; I2S: 9 to 11)
   KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
   MOUSE=1      a PS/2 mouse on GPIO 0 and 1, where the console's UART is too
-  PAD=1        an NES pad on GPIO 20, 21 and 26
+  PAD=1        an NES pad on GPIO 20, 21 and 26, or PAD=CLK,LATCH,DATA
   USB=KEYBOARD what is in the USB port at the start (KEYBOARD, MOUSE, STICK,
                COMPUTER, and the serial adapters ACM and CH340); a script can
                change it
@@ -79,6 +79,34 @@ pub enum SdBus {
     Pio,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadPins {
+    pub clock: u32,
+    pub latch: u32,
+    pub data: u32,
+}
+
+impl PadPins {
+    fn parse(value: &str) -> Result<Option<Self>, String> {
+        let pins = match value {
+            "0" => return Ok(None),
+            "1" => "20,21,26",
+            pins => pins,
+        };
+        let invalid =
+            || format!("PAD={value} needs 0, 1 or three distinct GPIOs CLK,LATCH,DATA (0..47)");
+        let mut values = pins.split(',');
+        let mut pin = || values.next()?.parse::<u32>().ok().filter(|n| *n < 48);
+        let clock = pin().ok_or_else(invalid)?;
+        let latch = pin().ok_or_else(invalid)?;
+        let data = pin().ok_or_else(invalid)?;
+        if values.next().is_some() || clock == latch || latch == data || clock == data {
+            return Err(invalid());
+        }
+        Ok(Some(Self { clock, latch, data }))
+    }
+}
+
 #[derive(Debug)]
 pub struct Keys {
     pub image: String,
@@ -97,7 +125,7 @@ pub struct Keys {
     pub sound: Option<Sound>,
     pub keyboard: bool,
     pub mouse: bool,
-    pub pad: bool,
+    pub pad: Option<PadPins>,
     pub usb: Option<Usb>,
     pub stick: Option<String>,
     pub usb_serial: Option<u16>,
@@ -175,7 +203,7 @@ impl Keys {
             sound: None,
             keyboard: false,
             mouse: false,
-            pad: false,
+            pad: None,
             usb: None,
             stick: None,
             usb_serial: None,
@@ -239,7 +267,7 @@ impl Keys {
                 }
                 "KEYBOARD" => keys.keyboard = on(key, value)?,
                 "MOUSE" => keys.mouse = on(key, value)?,
-                "PAD" => keys.pad = on(key, value)?,
+                "PAD" => keys.pad = PadPins::parse(value)?,
                 "USB" => keys.usb = one_of(key, value, &USB)?,
                 "STICK" => keys.stick = (!matches!(value, "" | "0")).then(|| value.into()),
                 "USB_SERIAL" => keys.usb_serial = tcp(key, value)?,
@@ -303,7 +331,7 @@ mod tests {
         let k = parse(&["a.uf2"]).unwrap();
         assert_eq!((k.flash, k.psram, k.sd), (0, 0, None));
         assert_eq!((k.screen, k.sound), (None, None));
-        assert!(!k.keyboard && !k.mouse && !k.pad);
+        assert!(!k.keyboard && !k.mouse && k.pad.is_none());
         let k = parse(&["a.uf2", "FLASH=16", "PSRAM=0", "SD=0"]).unwrap();
         assert_eq!((k.flash, k.psram, k.sd), (16, 0, None));
         assert_eq!(
@@ -332,6 +360,18 @@ mod tests {
         );
         assert!(parse(&["a.bin", "PSRAM_CS=47"]).is_err());
         assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=256"]).is_err());
+    }
+
+    #[test]
+    fn pad_wiring_uses_clock_latch_data_order() {
+        assert_eq!(PadPins::parse("0").unwrap(), None);
+        assert_eq!(PadPins::parse("1"), PadPins::parse("20,21,26"));
+        let pad = parse(&["test.uf2", "PAD=20,26,21"]).unwrap().pad.unwrap();
+        assert_eq!((pad.clock, pad.latch, pad.data), (20, 26, 21));
+        assert!(PadPins::parse("32,45,47").is_ok());
+        for pins in ["20,21", "20,21,22,23", "20,20,21", "0,48,1", "clk,1,2"] {
+            assert!(PadPins::parse(pins).is_err());
+        }
     }
 
     #[test]
