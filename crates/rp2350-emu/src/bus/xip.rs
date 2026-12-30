@@ -9,6 +9,8 @@
 //! existing single-cycle oracle tests keep identical cycle counts until a caller
 //! enables external-memory latency modeling.
 
+use std::sync::OnceLock;
+
 /// XIP_CTRL peripheral base address (RP2350 datasheet §4.4.5).
 pub const XIP_CTRL_BASE: u32 = 0x400C_8000;
 
@@ -19,6 +21,8 @@ const XIP_CACHE_SETS: usize = 1024;
 const XIP_LINE_SHIFT: u32 = 3; // 8-byte cache lines
 const XIP_SET_MASK: usize = XIP_CACHE_SETS - 1;
 const INVALID_TAG: u32 = u32::MAX;
+const CS1: u32 = 1 << 24;
+const WRITABLE_M1: u32 = 1 << 11;
 
 // Calibrated against RP2350 A2 at 504 MHz (flash CLKDIV=11 with 0xEB QSPI
 // m0_rfmt=0x000492A8, and QPI PSRAM CLKDIV=4 and 6 with 0xEB/0x38, 6 dummy cycles).
@@ -157,14 +161,28 @@ impl XipTimingConfig {
 #[derive(Clone, Copy, Debug)]
 struct CacheWay {
     tag: u32,
+    data: [u8; 8],
+    /// Byte offset on the CS1 chip after QMI translation and address wrapping.
+    psram_base: Option<usize>,
     dirty: bool,
+    pinned: bool,
 }
 
 impl CacheWay {
     const EMPTY: Self = Self {
         tag: INVALID_TAG,
+        data: [0; 8],
+        psram_base: None,
         dirty: false,
+        pinned: false,
     };
+
+    fn copy_to(&self, memory: &mut [u8]) {
+        if let Some(base) = self.psram_base {
+            let len = (memory.len() - base).min(8);
+            memory[base..base + len].copy_from_slice(&self.data[..len]);
+        }
+    }
 }
 
 /// Decoded sub-region inside the `0x1000_0000..0x1FFF_FFFF` XIP address space.
@@ -229,7 +247,9 @@ pub fn decode_xip_region(addr: u32) -> Option<XipRegion> {
 /// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
 pub struct XipCache {
     ways: Box<[[CacheWay; 2]]>,
-    next_way: Box<[u8]>,
+    replacement: u32,
+    /// Host snapshots include dirty writes without changing what the QMI sees.
+    host_view: OnceLock<Vec<u8>>,
     /// `XIP_CTRL.CTRL` register (bits 0..1 enable caching, bit 11 enables CS1 writes).
     ctrl: u32,
     ctr_hit: u32,
@@ -244,7 +264,8 @@ impl XipCache {
     pub fn new() -> Self {
         Self {
             ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS].into_boxed_slice(),
-            next_way: vec![0u8; XIP_CACHE_SETS].into_boxed_slice(),
+            replacement: 1,
+            host_view: OnceLock::new(),
             // Default post-bootrom: EN_SECURE | EN_NONSECURE | WRITABLE_M1.
             ctrl: (1 << 0) | (1 << 1) | (1 << 11),
             ctr_hit: 0,
@@ -285,138 +306,301 @@ impl XipCache {
         for set in self.ways.iter_mut() {
             *set = [CacheWay::EMPTY; 2];
         }
-        self.next_way.fill(0);
+        self.replacement = 1;
+        self.host_view.take();
         self.last_read_line = None;
     }
 
-    /// Account for a read access and return extra wait states beyond 1 cycle.
+    pub(super) fn cs1_writable(&self) -> bool {
+        self.ctrl & WRITABLE_M1 != 0
+    }
+
+    pub(super) fn psram_view<'a>(&'a self, psram: &'a [u8]) -> &'a [u8] {
+        if let Some(view) = self.host_view.get() {
+            return view;
+        }
+        if !self.ways.iter().flatten().any(|line| line.dirty) {
+            return psram;
+        }
+        // Materialise the host view once. Subsequent writes update it in place.
+        self.host_view.get_or_init(|| {
+            let mut view = psram.to_vec();
+            for line in self.ways.iter().flatten().filter(|line| line.dirty) {
+                line.copy_to(&mut view);
+            }
+            view
+        })
+    }
+
+    fn refresh_host_line(&mut self, base: usize, psram: &[u8]) {
+        let Some(view) = self.host_view.get_mut() else {
+            return;
+        };
+        let end = (base + 8).min(psram.len());
+        view[base..end].copy_from_slice(&psram[base..end]);
+        // ATRANS preserves the offset within a 4 KiB page. Only two sets can
+        // contain this chip line unless a smaller attached chip wraps earlier.
+        let page = if psram.len().is_power_of_two() {
+            psram.len().min(4096)
+        } else {
+            4096
+        };
+        let stride = (page / 8).max(1);
+        for set in self.ways[(base / 8) % stride..].iter().step_by(stride) {
+            for line in set {
+                if line.dirty && line.psram_base == Some(base) {
+                    line.copy_to(view);
+                }
+            }
+        }
+    }
+
+    /// Host writes can change any byte, so preserve dirty data and retire the CS1 lines.
+    pub(super) fn prepare_host_write(&mut self, psram: &mut [u8]) {
+        for line in self.ways.iter_mut().flatten() {
+            if line.psram_base.is_some() {
+                if line.dirty {
+                    line.copy_to(psram);
+                }
+                *line = CacheWay::EMPTY;
+            }
+        }
+        self.host_view.take();
+        self.last_read_line = None;
+    }
+
+    /// Account for a read access without an attached memory.
     pub fn access_read(&mut self, offset: u32, is_cs1: bool, cached: bool) -> u32 {
-        if !self.timing.enabled {
-            return 0;
-        }
-        if !cached || !self.cache_enabled() {
-            self.last_read_line = None;
-            return if is_cs1 {
-                self.timing.cs1_uncached_read_cycles
-            } else {
-                self.timing.cs0_uncached_read_cycles
-            };
-        }
-        self.lookup_or_fill(offset, is_cs1, false)
+        let address = offset | if is_cs1 { CS1 } else { 0 };
+        self.access(address, offset as usize, cached, false, &mut [])
+            .0
     }
 
-    /// Account for a CS1 PSRAM write access and return extra wait states beyond 1 cycle.
+    /// Account for a CS1 write without an attached memory.
     pub fn access_write_cs1(&mut self, offset: u32, cached: bool) -> u32 {
+        self.access(offset | CS1, offset as usize, cached, true, &mut [])
+            .0
+    }
+
+    /// Return an optional cached payload. Ordinary CS0 reads still use the flash model.
+    pub(super) fn read(
+        &mut self,
+        address: u32,
+        physical: usize,
+        cached: bool,
+        psram: &mut [u8],
+    ) -> (u32, Option<[u8; 8]>) {
+        let (wait, slot) = self.access(address, physical, cached, false, psram);
+        let data = slot.and_then(|(set, way)| {
+            let line = &self.ways[set][way];
+            (line.psram_base.is_some() || line.pinned).then_some(line.data)
+        });
+        (wait, data)
+    }
+
+    pub(super) fn write_cs1(
+        &mut self,
+        address: u32,
+        physical: usize,
+        cached: bool,
+        bytes: &[u8],
+        psram: &mut [u8],
+    ) -> u32 {
+        let (wait, slot) = self.access(address, physical, cached, true, psram);
+        if let Some((set, way)) = slot {
+            let line = &mut self.ways[set][way];
+            let start = physical & 7;
+            line.data[start..start + bytes.len()].copy_from_slice(bytes);
+            if !line.pinned {
+                line.psram_base = Some(physical & !7);
+            }
+        } else {
+            psram[physical..physical + bytes.len()].copy_from_slice(bytes);
+        }
+        self.refresh_host_line(physical & !7, psram);
+        wait
+    }
+
+    fn direct_wait(&mut self, cs1: bool, write: bool) -> u32 {
+        self.last_read_line = None;
         if !self.timing.enabled {
-            return 0;
+            0
+        } else if !cs1 {
+            self.timing.cs0_uncached_read_cycles
+        } else if write {
+            self.timing.cs1_uncached_write_cycles
+        } else {
+            self.timing.cs1_uncached_read_cycles
         }
+    }
+
+    fn access(
+        &mut self,
+        address: u32,
+        physical: usize,
+        cached: bool,
+        write: bool,
+        psram: &mut [u8],
+    ) -> (u32, Option<(usize, usize)>) {
+        let cs1 = address & CS1 != 0;
         if !cached || !self.cache_enabled() {
-            self.last_read_line = None;
-            return self.timing.cs1_uncached_write_cycles;
+            return (self.direct_wait(cs1, write), None);
         }
-        self.lookup_or_fill(offset, true, true)
-    }
+        if !self.timing.enabled && psram.is_empty() {
+            return (0, None);
+        }
 
-    fn lookup_or_fill(&mut self, offset: u32, is_cs1: bool, is_write: bool) -> u32 {
-        self.ctr_acc = self.ctr_acc.wrapping_add(1);
-        let (set_idx, tag) = Self::index_and_tag(offset, is_cs1);
-        let set = &mut self.ways[set_idx];
+        let set = Self::set_index(address);
+        let tag = address & !7;
+        if self.timing.enabled {
+            self.ctr_acc = self.ctr_acc.saturating_add(1);
+        }
         for way in 0..2 {
-            if set[way].tag == tag {
-                self.ctr_hit = self.ctr_hit.wrapping_add(1);
-                if is_write {
-                    set[way].dirty = true;
+            let line = &mut self.ways[set][way];
+            if line.tag == tag {
+                if self.timing.enabled {
+                    self.ctr_hit = self.ctr_hit.saturating_add(1);
                 }
-                self.next_way[set_idx] = (1 - way) as u8;
-                return 0;
+                line.dirty |= write && !line.pinned;
+                return (0, Some((set, way)));
             }
         }
-        let victim = self.next_way[set_idx] as usize;
-        let dirty_evict = set[victim].tag != INVALID_TAG && set[victim].dirty;
-        let line_base = offset & !7;
-        let pagebreak = if is_cs1 {
-            self.timing.cs1_pagebreak_bytes
-        } else {
-            self.timing.cs0_pagebreak_bytes
-        };
-        let is_seq_burst = !dirty_evict
-            && matches!(self.last_read_line, Some((prev_cs1, prev_line))
-                if prev_cs1 == is_cs1
-                    && line_base == prev_line.wrapping_add(8)
-                    && (pagebreak == 0 || (line_base / pagebreak) == (prev_line / pagebreak)));
-        let (cold_wait, seq_wait) = if is_cs1 {
-            (
-                self.timing.cs1_read_miss_cycles,
-                self.timing.cs1_seq_read_miss_cycles,
-            )
-        } else {
-            (
-                self.timing.cs0_read_miss_cycles,
-                self.timing.cs0_seq_read_miss_cycles,
-            )
-        };
-        let mut wait = if is_seq_burst && seq_wait != 0 {
-            seq_wait
-        } else {
-            cold_wait
-        };
-        if dirty_evict {
-            wait += self.timing.cs1_writeback_cycles;
-            self.dirty_evictions += 1;
+
+        let way = self.victim(set);
+        if self.ways[set][way].pinned {
+            return (self.direct_wait(cs1, write), None);
         }
-        set[victim] = CacheWay {
+        let dirty = self.ways[set][way].dirty;
+        let mut wait = self.clean(set, way, psram);
+        let mut line = CacheWay {
             tag,
-            dirty: is_write,
+            dirty: write,
+            ..CacheWay::EMPTY
         };
-        self.next_way[set_idx] = (1 - victim) as u8;
-        self.last_read_line = Some((is_cs1, line_base));
-        wait
+        if cs1 && !psram.is_empty() {
+            let base = physical & !7;
+            let len = (psram.len() - base).min(8);
+            line.data[..len].copy_from_slice(&psram[base..base + len]);
+            line.psram_base = Some(base);
+        }
+        self.ways[set][way] = line;
+
+        if self.timing.enabled {
+            let line_base = (physical as u32) & !7;
+            let (cold, sequential, page) = if cs1 {
+                (
+                    self.timing.cs1_read_miss_cycles,
+                    self.timing.cs1_seq_read_miss_cycles,
+                    self.timing.cs1_pagebreak_bytes,
+                )
+            } else {
+                (
+                    self.timing.cs0_read_miss_cycles,
+                    self.timing.cs0_seq_read_miss_cycles,
+                    self.timing.cs0_pagebreak_bytes,
+                )
+            };
+            let continues = !dirty
+                && self.last_read_line.is_some_and(|(chip, prev)| {
+                    chip == cs1
+                        && line_base == prev + 8
+                        && (page == 0 || line_base / page == prev / page)
+                });
+            wait += if continues && sequential != 0 {
+                sequential
+            } else {
+                cold
+            };
+            self.last_read_line = Some((cs1, line_base));
+        }
+        (wait, Some((set, way)))
     }
 
-    fn clean_or_invalidate_way(&mut self, set_idx: usize, way: usize, clean: bool) -> u32 {
-        let entry = &mut self.ways[set_idx][way];
-        if entry.tag == INVALID_TAG {
+    fn victim(&mut self, set: usize) -> usize {
+        if let Some(invalid) = self.ways[set]
+            .iter()
+            .position(|line| line.tag == INVALID_TAG)
+        {
+            return invalid;
+        }
+        // DS-4 section 4.4.1.3 specifies random replacement. The seed and victim
+        // sequence approximate the hardware and keep emulation reproducible.
+        self.replacement ^= self.replacement << 13;
+        self.replacement ^= self.replacement >> 17;
+        self.replacement ^= self.replacement << 5;
+        (self.replacement >> 31) as usize
+    }
+
+    fn clean(&mut self, set: usize, way: usize, psram: &mut [u8]) -> u32 {
+        let line = &mut self.ways[set][way];
+        if !line.dirty {
             return 0;
         }
-        let mut wait = 0;
-        if clean && entry.dirty && self.timing.enabled {
-            wait = self.timing.cs1_writeback_cycles;
+        line.copy_to(psram);
+        line.dirty = false;
+        if let Some(base) = line.psram_base {
+            self.refresh_host_line(base, psram);
+        }
+        self.last_read_line = None;
+        if self.timing.enabled {
             self.dirty_evictions += 1;
-            self.last_read_line = None;
-        }
-        if clean {
-            entry.dirty = false;
+            self.timing.cs1_writeback_cycles
         } else {
-            *entry = CacheWay::EMPTY;
+            0
         }
-        wait
     }
 
-    /// Handle writes to the `0x1800_0000..0x1BFF_FFFF` XIP maintenance aperture.
-    /// Returns any dirty write-back latency incurred by a clean operation.
-    pub fn maintenance_write(&mut self, maint_offset: u32) -> u32 {
-        let op = maint_offset & 0x7;
-        let set_idx = ((maint_offset >> XIP_LINE_SHIFT) as usize) & XIP_SET_MASK;
-        match op {
-            // 0 = invalidate by set/way, 1 = clean by set/way
-            0 | 1 => {
-                let way = ((maint_offset >> 13) & 1) as usize;
-                self.clean_or_invalidate_way(set_idx, way, op == 1)
-            }
-            // 2 = invalidate by address, 3 = clean by address
-            2 | 3 => {
-                let is_cs1 = ((maint_offset >> 24) & 1) != 0;
-                let tag = Self::make_tag(maint_offset & 0x00FF_FFFF, is_cs1);
-                let mut wait = 0;
-                for way in 0..2 {
-                    if self.ways[set_idx][way].tag == tag {
-                        wait += self.clean_or_invalidate_way(set_idx, way, op == 3);
-                    }
-                }
-                wait
-            }
-            _ => 0,
+    fn invalidate(&mut self, set: usize, way: usize, psram: &[u8]) {
+        let line = &mut self.ways[set][way];
+        let old = *line;
+        *line = CacheWay {
+            data: old.data,
+            ..CacheWay::EMPTY
+        };
+        if old.dirty
+            && let Some(base) = old.psram_base
+        {
+            self.refresh_host_line(base, psram);
         }
+    }
+
+    /// Account for a maintenance operation without an attached memory.
+    pub fn maintenance_write(&mut self, maint_offset: u32) -> u32 {
+        self.maintain(maint_offset, &mut [])
+    }
+
+    pub(super) fn maintain(&mut self, offset: u32, psram: &mut [u8]) -> u32 {
+        let op = offset & 7;
+        let set = Self::set_index(offset);
+        let way = ((offset >> 13) & 1) as usize;
+        let tag = offset & !7;
+        if matches!(op, 2 | 3 | 7) {
+            for i in 0..2 {
+                if self.ways[set][i].tag == tag {
+                    if op == 3 {
+                        return self.clean(set, i, psram);
+                    }
+                    self.invalidate(set, i, psram);
+                }
+            }
+        }
+        match op {
+            0 => self.invalidate(set, way, psram),
+            1 if self.ways[set][way].dirty => {
+                let wait = self.clean(set, way, psram);
+                // RP2350-E11 retags a dirty line with the set/way clean address.
+                self.ways[set][way].tag = tag;
+                return wait;
+            }
+            7 => {
+                // Pinning changes only the tag. It does not copy from downstream memory.
+                self.invalidate(set, way, psram);
+                self.ways[set][way].tag = tag;
+                self.ways[set][way].pinned = true;
+            }
+            _ => {}
+        }
+        0
     }
 
     /// Read `XIP_CTRL` register at `offset` (relative to `0x400C_8000`).
@@ -432,7 +616,13 @@ impl XipCache {
     /// Write `XIP_CTRL` register at `offset` (relative to `0x400C_8000`).
     pub fn write_ctrl(&mut self, offset: u32, val: u32, alias: u32) {
         match offset {
-            0x00 => super::super::peripherals::apply_alias_rmw(&mut self.ctrl, val, alias),
+            0x00 => {
+                super::super::peripherals::apply_alias_rmw(&mut self.ctrl, val, alias);
+                self.ctrl &= 0xffb;
+                if self.ctrl & (1 << 3) != 0 {
+                    self.ctrl &= !3;
+                }
+            }
             // Writing any value clears CTR_HIT / CTR_ACC (RP2350 §4.4.5).
             0x0C => self.ctr_hit = 0,
             0x10 => self.ctr_acc = 0,
@@ -441,14 +631,8 @@ impl XipCache {
     }
 
     #[inline]
-    fn make_tag(offset: u32, is_cs1: bool) -> u32 {
-        (offset >> 13) | ((is_cs1 as u32) << 12)
-    }
-
-    #[inline]
-    fn index_and_tag(offset: u32, is_cs1: bool) -> (usize, u32) {
-        let set_idx = ((offset >> XIP_LINE_SHIFT) as usize) & XIP_SET_MASK;
-        (set_idx, Self::make_tag(offset, is_cs1))
+    fn set_index(address: u32) -> usize {
+        (address >> XIP_LINE_SHIFT) as usize & XIP_SET_MASK
     }
 }
 
@@ -497,10 +681,14 @@ mod tests {
         assert_eq!(cache.access_read(0x0004, true, true), 0);
         // Second line in same set 0 (stride 8 KiB = 0x2000): fills way 1 -> 30 cycles.
         assert_eq!(cache.access_read(0x2000, true, true), 30);
-        // Third line in same set 0 (0x4000): evicts dirty way 0 -> miss + writeback.
-        assert_eq!(cache.access_read(0x4000, true, true), 30 + 24);
+        // Replacement is pseudo-random. Only the dirty eviction pays a writeback.
+        let mut waits = 0;
+        for i in 2..34 {
+            waits += cache.access_read(i * 0x2000, true, true);
+        }
+        assert_eq!(waits, 32 * 30 + 24);
         assert_eq!(cache.dirty_evictions(), 1);
-        assert_eq!(cache.ctr_acc(), 4);
+        assert_eq!(cache.ctr_acc(), 35);
         assert_eq!(cache.ctr_hit(), 1);
     }
 
@@ -537,6 +725,233 @@ mod tests {
         assert_eq!(cache.maintenance_write(maint), 0);
     }
 
+    fn profiles() -> [XipTimingConfig; 2] {
+        [
+            XipTimingConfig::default(),
+            XipTimingConfig::from_qmi_timing(0x6381_970b, 0x607e_8604),
+        ]
+    }
+
+    #[test]
+    fn cached_and_uncached_aliases_match_rp2350_a2() {
+        let cached = 0x1108_0000;
+        let bypass = 0x1508_0000;
+        for profile in profiles() {
+            let mut bus = crate::Bus::new();
+            bus.attach_psram(1 << 20);
+            bus.set_xip_timing(profile);
+            bus.write32(bypass, 0x1234_5678, 0);
+            assert_eq!(bus.read32(cached, 0), 0x1234_5678);
+            bus.write32(cached, 0xabcd_ef17, 0);
+            assert_eq!(bus.read32(bypass, 0), 0x1234_5678);
+            bus.write8(0x1908_0003, 0, 0);
+            assert_eq!(bus.read32(bypass, 0), 0xabcd_ef17);
+            bus.write32(bypass, 0x5f6e_9988, 0);
+            assert_eq!(bus.read32(cached, 0), 0xabcd_ef17);
+            bus.write8(0x1908_0002, 0, 0);
+            assert_eq!(bus.read32(cached, 0), 0x5f6e_9988);
+            if !profile.enabled {
+                assert_eq!(bus.extra_wait_states(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_line_writeback_and_discard_match_rp2350_a2() {
+        let cached = 0x1108_0000;
+        let bypass = 0x1508_0000;
+        for profile in profiles() {
+            for mode in 0..5 {
+                let mut bus = crate::Bus::new();
+                bus.attach_psram(1 << 20);
+                bus.set_xip_timing(profile);
+                bus.write32(bypass, 0x1111_1111, 0);
+                bus.write32(bypass + 4, 0x2222_2222, 0);
+                assert_eq!(bus.read32(cached, 0), 0x1111_1111);
+                if mode != 3 {
+                    bus.write32(cached, 0xdead_beef, 0);
+                }
+                if mode == 4 {
+                    bus.write8(cached, 0x55, 0);
+                }
+                bus.write32(bypass + 4, 0x3333_3333, 0);
+                let local = match mode {
+                    3 => 0x1111_1111,
+                    4 => 0xdead_be55,
+                    _ => 0xdead_beef,
+                };
+                assert_eq!(bus.read32(cached, 0), local);
+                assert_eq!(bus.read32(cached + 4, 0), 0x2222_2222);
+                assert_eq!(bus.read32(bypass, 0), 0x1111_1111);
+                assert_eq!(bus.read32(bypass + 4, 0), 0x3333_3333);
+                bus.reset_extra_wait_states();
+                match mode {
+                    1 => bus.write8(0x1908_0002, 0, 0),
+                    2 => {
+                        for j in 1..=32 {
+                            bus.read32(cached + j * 8192, 0);
+                        }
+                    }
+                    _ => bus.write8(0x1908_0003, 0, 0),
+                }
+                if mode != 2 {
+                    let writeback = matches!(mode, 0 | 4);
+                    assert_eq!(
+                        bus.extra_wait_states(),
+                        u32::from(writeback) * profile.cs1_writeback_cycles
+                    );
+                }
+                let low = if mode == 1 { 0x1111_1111 } else { local };
+                let high = if matches!(mode, 1 | 3) {
+                    0x3333_3333
+                } else {
+                    0x2222_2222
+                };
+                assert_eq!(bus.read32(bypass, 0), low);
+                assert_eq!(bus.read32(bypass + 4, 0), high);
+                assert_eq!(bus.read32(cached, 0), low);
+                assert_eq!(
+                    bus.read32(cached + 4, 0),
+                    if mode == 3 { 0x2222_2222 } else { high }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_snapshots_show_writes_without_cleaning_guest_lines() {
+        for profile in profiles() {
+            let mut bus = crate::Bus::new();
+            bus.attach_psram(4096);
+            bus.set_xip_timing(profile);
+            bus.psram_mut()[0] = 1;
+            bus.write8(0x1100_0000, 2, 0);
+            let view = bus.psram().as_ptr();
+            assert_eq!(bus.psram()[0], 2);
+            assert_eq!(bus.read8(0x1500_0000, 0), 1);
+            bus.write16(0x1100_0002, 0x1234, 0);
+            bus.write8(0x1500_0010, 7, 0);
+            bus.write8(0x1500_0004, 9, 0);
+            assert_eq!(bus.psram()[4], 0);
+            assert_eq!(bus.psram().as_ptr(), view);
+            assert_eq!(&bus.psram()[..4], &[2, 0, 0x34, 0x12]);
+            assert_eq!(bus.psram()[16], 7);
+            bus.write8(0x1900_0002, 0, 0);
+            assert_eq!(&bus.psram()[..5], &[1, 0, 0, 0, 9]);
+            bus.write8(0x1100_0000, 3, 0);
+            bus.psram_mut()[1] = 4;
+            assert_eq!(bus.read16(0x1100_0000, 0), 0x0403);
+            assert_eq!(bus.read16(0x1500_0000, 0), 0x0403);
+        }
+    }
+
+    #[test]
+    fn host_reset_preserves_psram_and_reattaching_replaces_it() {
+        let mut emu = crate::Emulator::new(crate::Config::default());
+        emu.attach_psram(4096);
+        emu.bus.write8(0x1100_0003, 42, 0);
+        assert_eq!(emu.bus.psram()[3], 42);
+        emu.reset();
+        assert_eq!(emu.bus.read8(0x1500_0003, 0), 42);
+        emu.bus.write8(0x1100_0003, 72, 0);
+        assert_eq!(emu.bus.psram()[3], 72);
+        emu.attach_psram(8192);
+        assert_eq!(emu.bus.psram().len(), 8192);
+        assert_eq!(emu.bus.read8(0x1100_0003, 0), 0);
+        assert_eq!(emu.bus.read8(0x1500_0003, 0), 0);
+    }
+
+    #[test]
+    fn clean_by_set_way_retags_dirty_data_as_in_rp2350_e11() {
+        for profile in profiles() {
+            let mut bus = crate::Bus::new();
+            bus.load_flash(&0x1234_5678u32.to_le_bytes());
+            bus.attach_psram(8192);
+            bus.set_xip_timing(profile);
+            bus.write32(0x1100_0000, 0xcafe_babe, 0);
+            for way in [0, 0x2000] {
+                bus.write8(0x1800_0001 + way, 0, 0);
+            }
+            assert_eq!(bus.read32(0x1500_0000, 0), 0xcafe_babe);
+            assert_eq!(bus.read32(0x1000_0000, 0), 0xcafe_babe);
+            bus.write8(0x1800_0002, 0, 0);
+            assert_eq!(bus.read32(0x1000_0000, 0), 0x1234_5678);
+
+            // The SDK cleans both ways through the top 16 KiB of maintenance space.
+            bus.write32(0x1100_0000, 7, 0);
+            for way in [0, 0x2000] {
+                bus.write8(0x1bff_c001 + way, 0, 0);
+            }
+            assert_eq!(bus.read32(0x1500_0000, 0), 7);
+            assert_eq!(bus.read32(0x1000_0000, 0), 0x1234_5678);
+        }
+    }
+
+    #[test]
+    fn cache_tags_use_the_xip_address_and_writeback_uses_the_translated_line() {
+        let mut bus = crate::Bus::new();
+        bus.attach_psram(16384);
+        bus.write32(0x400d_0044, 0x0400_0001, 0); // ATRANS4.BASE = 4096
+        bus.write32(0x1d00_1000, 17, 0);
+        assert_eq!(bus.read32(0x1100_0000, 0), 17);
+        bus.write32(0x1100_0000, 28, 0);
+        assert_eq!(bus.read32(0x1500_0000, 0), 17);
+        bus.write8(0x1900_0003, 0, 0);
+        assert_eq!(bus.read32(0x1d00_1000, 0), 28);
+        assert_eq!(bus.read32(0x1d00_0000, 0), 0);
+    }
+
+    #[test]
+    fn a_cached_store_spanning_two_lines_needs_two_cleans() {
+        let mut bus = crate::Bus::new();
+        bus.attach_psram(4096);
+        bus.write32(0x1100_0007, 0x1122_3344, 0);
+        assert_eq!(bus.read32(0x1100_0007, 0), 0x1122_3344);
+        bus.write8(0x1900_0003, 0, 0);
+        assert_eq!(bus.read32(0x1500_0007, 0), 0x44);
+        bus.write8(0x1900_000b, 0, 0);
+        assert_eq!(bus.read32(0x1500_0007, 0), 0x1122_3344);
+    }
+
+    #[test]
+    fn two_pinned_ways_force_conflicts_to_the_chip() {
+        let mut bus = crate::Bus::new();
+        bus.attach_psram(32768);
+        for way in [0, 0x2000] {
+            bus.write8(0x1900_0007 + way, 0, 0);
+            bus.write32(0x1100_0000 + way, 11, 0);
+            bus.write8(0x1900_0003 + way, 0, 0);
+            assert_eq!(bus.read32(0x1500_0000 + way, 0), 0);
+        }
+        bus.write32(0x1100_4000, 22, 0);
+        assert_eq!(bus.read32(0x1500_4000, 0), 22);
+        for way in [0, 0x2000] {
+            assert_eq!(bus.read32(0x1100_0000 + way, 0), 11);
+            bus.write8(0x1800_0000 + way, 0, 0);
+            assert_eq!(bus.read32(0x1100_0000 + way, 0), 0);
+        }
+    }
+
+    #[test]
+    fn disabling_cache_and_changing_timing_do_not_clean_dirty_data() {
+        let mut bus = crate::Bus::new();
+        bus.attach_psram(4096);
+        bus.write32(0x1100_0000, 10, 0);
+        bus.set_xip_timing(profiles()[1]);
+        assert_eq!(bus.read32(0x1100_0000, 0), 10);
+        assert_eq!(bus.extra_wait_states(), 0);
+        bus.write32(XIP_CTRL_BASE, WRITABLE_M1, 0);
+        assert_eq!(bus.read32(0x1100_0000, 0), 0);
+        bus.write32(0x1100_0000, 20, 0);
+        bus.write32(XIP_CTRL_BASE, 3, 0);
+        bus.write32(0x1100_0000, 30, 0); // WRITABLE_M1 is clear.
+        assert_eq!(bus.read32(0x1100_0000, 0), 10);
+        assert_eq!(bus.read32(0x1500_0000, 0), 20);
+        bus.set_xip_timing(XipTimingConfig::default());
+        bus.write8(0x1900_0002, 0, 0);
+        assert_eq!(bus.read32(0x1100_0000, 0), 20);
+    }
+
     #[test]
     fn bus_psram_cached_and_uncached_round_trip_with_timing() {
         let mut bus = crate::Bus::new();
@@ -555,10 +970,11 @@ mod tests {
         assert_eq!(bus.read8(0x1100_0103, 0), 0xCA);
         assert_eq!(bus.extra_wait_states(), 0);
 
-        // Uncached CS1 read (0x1500_0100) observes the same PSRAM bytes and charges uncached wait.
         bus.reset_extra_wait_states();
-        assert_eq!(bus.read32(0x1500_0100, 0), 0xCAFE_BABE);
+        assert_eq!(bus.read32(0x1500_0100, 0), 0);
         assert_eq!(bus.extra_wait_states(), cfg.cs1_uncached_read_cycles);
+        bus.write8(0x1900_0103, 0, 0);
+        assert_eq!(bus.read32(0x1500_0100, 0), 0xcafe_babe);
 
         // XIP_CTRL CTR_ACC = 3 (1 write + 2 reads), CTR_HIT = 2; writing clears counters.
         assert_eq!(bus.read32(XIP_CTRL_BASE + 0x0C, 0), 2);
@@ -615,9 +1031,10 @@ mod tests {
         let c2 = step_cycles(&mut cpu, &mut bus); // subs r0, #1 (decoded-op cache hit + XIP hit)
         assert!(c1 < 10 && c2 < 10, "expected XIP hits, got c1={c1}, c2={c2}");
 
-        // Evict set 0 (both ways) using two CS1 PSRAM lines at set 0 (0x1100_0000, 0x1100_2000).
-        let _ = bus.read32(0x1100_0000, 0);
-        let _ = bus.read32(0x1100_2000, 0);
+        // Use enough congruent CS1 reads to evict the flash line.
+        for i in 0..8 {
+            bus.read32(0x1100_0000 + i * 0x2000, 0);
+        }
 
         // Next fetch at 0x1000_0002 hits decoded-op cache but misses live XIP cache (+40 cycles).
         let c3 = step_cycles(&mut cpu, &mut bus);

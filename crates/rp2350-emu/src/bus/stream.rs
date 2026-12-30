@@ -71,7 +71,13 @@ impl Bus {
                 self.xip_stream.remaining &= 0x003f_ffff;
                 self.xip_stream.cycles_left = self.stream_word_cycles(false);
             }
-            _ => self.xip_cache.write_ctrl(offset, val, alias),
+            _ => {
+                let enabled = self.xip_cache.cache_enabled();
+                self.xip_cache.write_ctrl(offset, val, alias);
+                if enabled != self.xip_cache.cache_enabled() {
+                    self.pending_invalidation_regions |= super::invalidation_regions::XIP;
+                }
+            }
         }
     }
 
@@ -107,7 +113,7 @@ impl Bus {
         }
     }
 
-    // The QMI supplies the FIFO in the background. A DMA pop must not incur a second XIP access.
+    // The stream always reads the chip, even when STREAM_ADDR uses the cached alias.
     fn stream_word(&self) -> Option<u32> {
         let region = xip::decode_xip_region(self.xip_stream.address)?;
         let (offset, cs1, _) = region.access()?;
@@ -186,6 +192,26 @@ mod tests {
     }
 
     #[test]
+    fn stream_reads_the_physical_chip_even_for_a_cached_stream_address() {
+        let mut bus = Bus::new();
+        bus.attach_psram(4096);
+        bus.write32(0x1500_0000, 11, 0);
+        bus.write32(0x1100_0000, 22, 0);
+        start(&mut bus, 0x1100_0000, 1);
+        bus.tick_peripherals(1);
+        assert_eq!(bus.read32(XIP_AUX_BASE, 0), 11);
+        bus.write8(0x1900_0003, 0, 0);
+        start(&mut bus, 0x1100_0000, 1);
+        bus.tick_peripherals(1);
+        assert_eq!(bus.read32(XIP_AUX_BASE, 0), 22);
+        bus.write32(0x1500_0000, 33, 0);
+        start(&mut bus, 0x1100_0000, 1);
+        bus.tick_peripherals(1);
+        assert_eq!(bus.read32(XIP_AUX_BASE, 0), 33);
+        assert_eq!(bus.read32(0x1100_0000, 0), 22);
+    }
+
+    #[test]
     fn stopping_preserves_only_completed_words() {
         let mut bus = Bus::new();
         bus.attach_psram(4096);
@@ -219,7 +245,7 @@ mod tests {
         bus.attach_psram(8192);
         bus.write32(0x4002_3000, 1u32 << RESET_DMA, 0);
         for i in 0..WORDS {
-            bus.write32(SRC + i * 4, 0xcafe_0000 + i, 0);
+            bus.write32((SRC | 0x0400_0000) + i * 4, 0xcafe_0000 + i, 0);
         }
         let timing = XipTimingConfig::from_qmi_timing(0x6381_970b, 0x607e_8604);
         bus.set_xip_timing(timing);

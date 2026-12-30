@@ -570,7 +570,7 @@ impl Emulator {
         // carrying so it doesn't leak into the next step.
         self.bus.pending_cache_invalidations.clear();
         self.bus.pending_invalidation_regions = 0;
-        self.bus.xip_cache.flush_all();
+        self.bus.reset_xip_cache();
         self.bus.xip_cache.reset_counters();
 
         // Reset clock. The authoritative sys_clk_hz lives on Bus's

@@ -127,7 +127,7 @@ fn a_small_psram_repeats() {
     const MB: u32 = 1 << 20;
     let (_, mut bus) = core_and_bus();
     bus.attach_psram(2 * MB as usize);
-    bus.write32(0x400C_8000, 0b11 << 8 | 0b11, 0); // XIP_CTRL.WRITABLE_M0, _M1
+    bus.write32(0x400C_8000, 0b11 << 10 | 0b11, 0); // XIP_CTRL.WRITABLE_M0, _M1
     bus.write32(0x1500_0000, 0x1234_5678, 0);
     for at in [0x1500_0000 + 2 * MB, 0x1500_0000 + 6 * MB] {
         assert_eq!(bus.read32(at, 0), 0x1234_5678, "{at:x}");
