@@ -12,6 +12,9 @@ cargo run --release -p rp2350-run -- firmware.uf2 FLASH=4 PSRAM=8 SD=card
 
 The image is a `.uf2`, an `.elf` or a `.bin` for the start of the flash.
 
+See [tested Murr configurations](../../docs/murr.md) for peripheral examples and
+[RP2350B A2 measurements](../../docs/rp2350-a2.md) for timing limits.
+
 ## Keys
 
 What a board has outside the chip is off if its key is not given, or 0:
