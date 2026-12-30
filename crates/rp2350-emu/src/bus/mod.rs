@@ -3745,8 +3745,7 @@ impl Bus {
             DREQ_HSTX => self.hstx.dreq() && !self.is_held_in_reset_bit(RESET_HSTX),
             DREQ_FORCE => true,
             // The PWM wraps (32..43) are no levels: `Dma::pwm_wrapped`.
-            // XIP stream/QMI (49..51), CORESIGHT (53) and SHA256 (54) are
-            // not modelled in V1.
+            // Direct QMI (50..51), CORESIGHT (53) and SHA256 (54) lack DREQ signals.
             _ => false,
         }
     }
