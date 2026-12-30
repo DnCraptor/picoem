@@ -26,7 +26,7 @@ use crate::irq::{
     IRQ_SPI0_IRQ, IRQ_SPI1_IRQ, IRQ_TIMER0_IRQ_0, IRQ_TIMER1_IRQ_0, IRQ_UART0_IRQ, IRQ_UART1_IRQ,
     PERIPH_IRQ_MASK,
 };
-use crate::memory::{Memory, SRAM_SIZE, bank_for_address};
+use crate::memory::{Memory, ROM_SIZE, SRAM_SIZE, bank_for_address};
 use crate::peripherals::adc::{ADC_BASE, AdcRegs};
 use crate::peripherals::bootram::{BOOTRAM_BASE, BootRam};
 use crate::peripherals::coresight_trace::{CORESIGHT_TRACE_BASE, CoresightTraceRegs};
@@ -1907,7 +1907,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset < 0x8000 => self.memory.rom_read8(offset),
+            0x0 if offset < ROM_SIZE as u32 => self.memory.rom_read8(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read8(addr),
             0x1 => match self.xip_read_word(addr, 1, core) {
                 Some(v) => v as u8,
@@ -2684,7 +2684,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset + 1 < 0x8000 => self.memory.rom_read16(offset),
+            0x0 if offset + 1 < ROM_SIZE as u32 => self.memory.rom_read16(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read16(addr),
             0x1 => match self.xip_read_word(addr, 2, core) {
                 Some(v) => v as u16,
@@ -3383,7 +3383,7 @@ impl Bus {
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
-            0x0 if offset + 3 < 0x8000 => self.memory.rom_read32(offset),
+            0x0 if offset + 3 < ROM_SIZE as u32 => self.memory.rom_read32(offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read32(addr),
             0x1 => match self.xip_read_word(addr, 4, core) {
                 Some(v) => v,
@@ -3526,6 +3526,8 @@ impl Bus {
 
         let offset = addr & 0x00FF_FFFF;
         match region {
+            // TinyUSB writes through a null endpoint-control pointer on EP0.
+            0x0 if addr + 3 < ROM_SIZE as u32 => {}
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write32(addr, val);
                 self.invalidate_pc_range(addr, 4);

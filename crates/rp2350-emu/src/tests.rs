@@ -5229,12 +5229,20 @@ fn bus_writes_to_rom_are_silently_ignored() {
     let (_, mut bus) = core_and_bus();
     let rom_data = vec![0x42; 16];
     bus.memory.load_rom(&rom_data);
-    // Attempt to write to ROM address — should be ignored
-    bus.write8(0x0000_0000, 0xFF, 0);
-    bus.write32(0x0000_0004, 0xFFFF_FFFF, 0);
-    // Original data preserved
-    assert_eq!(bus.read8(0x0000_0000, 0), 0x42);
-    assert_eq!(bus.read32(0x0000_0004, 0), 0x42424242);
+    let end = crate::memory::ROM_SIZE as u32;
+    bus.write8(0, 0xff, 0);
+    bus.write16(2, 0xffff, 0);
+    bus.write32(0, 0x2000_0000, 0);
+    bus.write32(end - 4, u32::MAX, 0);
+    assert!(!bus.bus_fault(0));
+    assert_eq!(bus.read32(0, 0), 0x4242_4242);
+
+    for addr in [end, 0x0100_0000] {
+        bus.write32(addr, 0, 0);
+        assert!(bus.bus_fault(0));
+        assert_eq!(bus.bus_fault_addr(0), addr);
+        bus.clear_bus_fault(0);
+    }
 }
 
 #[test]
