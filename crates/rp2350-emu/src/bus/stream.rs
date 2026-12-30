@@ -1,5 +1,5 @@
 //! RP2350 XIP streaming reads (datasheet §4.4.3 and §4.4.5).
-//! Timed streams use the QMI transfer cost. Contention with foreground misses is not modeled.
+//! Timed reads respect the cooldown after a foreground miss. A transfer in progress cannot be preempted.
 use super::{Bus, xip};
 use crate::peripherals::apply_alias_rmw;
 
@@ -88,8 +88,14 @@ impl Bus {
     fn stream_word_cycles(&mut self, sequential: bool) -> u32 {
         if let Some(qmi) = &mut self.xip_cache.qmi {
             let address = self.xip_stream.address;
-            qmi.cycle = self.master_cycle;
-            return qmi.stream_word(address & 0x0100_0000 != 0, address & 0x00ff_ffff);
+            // The first word cannot start until STREAM_CTR crosses the APB bridge.
+            let setup = if sequential {
+                0
+            } else {
+                self.last_access_cycles
+            };
+            qmi.cycle = self.master_cycle + u64::from(setup);
+            return setup + qmi.stream_word(address & 0x0100_0000 != 0, address & 0x00ff_ffff);
         }
         let timing = &self.xip_cache.timing;
         if !timing.enabled {
@@ -262,7 +268,9 @@ mod tests {
         for (reg, next) in [(0x4000_8604, 36), (0x6002_8604, 102)] {
             bus.write32(0x400d_0020, reg, 0);
             start(&mut bus, 0x1100_0000, 2);
-            bus.tick_peripherals(92);
+            bus.tick_peripherals(95);
+            assert!(!bus.dreq(DREQ_XIP_STREAM));
+            bus.tick_peripherals(1);
             assert!(bus.dreq(DREQ_XIP_STREAM));
             bus.read32(XIP_AUX_BASE, 0);
             bus.tick_peripherals(next - 1);

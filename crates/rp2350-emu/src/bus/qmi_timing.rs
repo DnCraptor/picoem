@@ -7,6 +7,8 @@ const LINE_BYTES: u32 = 8;
 const WORD_BYTES: u32 = 4;
 const SELECT_UNIT: u32 = 64;
 const CPU_ACCESS_CYCLES: u32 = 2;
+// DS-4 §4.4.3 includes the foreground completion clock in the nine-clock interval.
+const STREAM_COOLDOWN: u64 = 9;
 
 #[derive(Clone, Copy)]
 struct TransferFormat {
@@ -82,11 +84,11 @@ impl Window {
             self.write.byte * bytes + 3u32.saturating_sub(self.write.byte / 2).max(1)
         } else {
             let tail = (self.sample + 3).saturating_sub(self.divider);
-            let data = self.read.byte * bytes + tail;
+            let data = self.read.byte * bytes;
             match master {
-                Master::Cpu => data - 1,
-                Master::Stream => data,
-                Master::Dma => data + 1,
+                Master::Cpu => data + tail - 1,
+                Master::Stream => data + tail.max(1),
+                Master::Dma => data + tail + 1,
             }
         }
     }
@@ -132,6 +134,14 @@ enum Master {
 }
 
 impl Master {
+    fn read_pipeline(self) -> u32 {
+        match self {
+            Self::Cpu => 0,
+            Self::Stream => 1,
+            Self::Dma => 2,
+        }
+    }
+
     fn access_cycles(self) -> u32 {
         if self == Self::Cpu {
             CPU_ACCESS_CYCLES
@@ -142,6 +152,7 @@ impl Master {
 }
 
 struct Burst {
+    master: Master,
     chip: usize,
     write: bool,
     next: u32,
@@ -222,12 +233,19 @@ impl QmiTiming {
         write: bool,
     ) -> u32 {
         let chip = usize::from(cs1);
-        let window = self.windows[chip];
+        let mut window = self.windows[chip];
         let mut start = self.cycle;
         let mut issue = start;
         let mut cost = window.cold(write, bytes);
+        let mut arbitration = 0;
         if let Some(prev) = &self.previous {
-            issue = issue.max(prev.ready);
+            let resume = master == Master::Stream && prev.master != Master::Stream;
+            if resume {
+                issue = issue.max(prev.ready + STREAM_COOLDOWN - 1);
+                arbitration = (issue - self.cycle) as u32;
+            } else {
+                issue = issue.max(prev.ready);
+            }
             let idle = issue - prev.ready;
             let held = idle < u64::from(prev.hold_open);
             let overlap = idle.min(u64::from(prev.tail.saturating_sub(1))) as u32;
@@ -236,7 +254,8 @@ impl QmiTiming {
                 cost = window.continued(write, bytes, master) - overlap;
             } else {
                 let slack = idle.saturating_sub(u64::from(prev.hold_open));
-                let recovery = u64::from(prev.release - overlap).saturating_sub(slack) as u32;
+                let recovery = u64::from(prev.release - overlap).saturating_sub(slack) as u32
+                    + u32::from(resume && held);
                 start = issue + u64::from(recovery);
                 cost += recovery;
             }
@@ -248,17 +267,23 @@ impl QmiTiming {
         if window.page != 0 && next.is_multiple_of(window.page) {
             hold_open = 0;
         }
-        if window.max_select != 0 {
-            let deadline =
-                start + u64::from(window.max_select) + u64::from(!write && master == Master::Cpu);
-            let end = if write && master == Master::Dma {
-                ready + u64::from(tail)
+        if window.max_select != 0 && hold_open != 0 {
+            let deadline = start + u64::from(window.max_select) + u64::from(!write);
+            let pipeline = if write {
+                if master == Master::Dma { tail } else { 0 }
             } else {
-                ready
+                master.read_pipeline()
             };
+            let end = ready + u64::from(pipeline);
+            // On A2, a read that ends exactly at MAX_SELECT keeps CS active
+            // until both the shifter and the read pipeline finish.
+            if end == deadline && !write {
+                window.hold = window.hold.max(pipeline.saturating_sub(tail));
+            }
             hold_open = hold_open.min(deadline.saturating_sub(end) as u32);
         }
         self.previous = Some(Burst {
+            master,
             chip,
             write,
             next,
@@ -269,7 +294,7 @@ impl QmiTiming {
             release: window.recovery(write, hold_open != 0, master, tail),
         });
         // The DMA scheduler already accounts for the issue cycle.
-        cost.saturating_sub(u32::from(master == Master::Dma))
+        arbitration + cost.saturating_sub(u32::from(master == Master::Dma))
     }
 }
 
@@ -384,6 +409,38 @@ mod tests {
             assert!(second_access(cutoff - 1, 4) < second_access(cutoff - 1, 0));
             assert_eq!(second_access(cutoff, 4), second_access(cutoff, 0));
         }
+    }
+
+    #[test]
+    fn stream_resumes_after_foreground_xip() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + 0x24, M1_READ, 0);
+        bus.write32(QMI + M1_TIMING, 0x601e_2201, 0);
+        let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+        for (idle, next, cycles) in [(4, 4, 15), (8, 4, 11), (4, 0, 33), (8, 0, 29)] {
+            qmi.end_burst();
+            qmi.cycle = 0;
+            assert_eq!(qmi.wait(true, 0, 4, false), 25);
+            qmi.cycle = 27 + idle;
+            assert_eq!(qmi.stream_word(true, next), cycles);
+        }
+    }
+
+    #[test]
+    fn max_select_at_the_end_of_a_read_preserves_the_bus_hold() {
+        let mut bus = timed_bus();
+        bus.write32(QMI + 0x24, M1_READ, 0);
+        bus.write32(QMI + M1_TIMING, 0x6004_8604, 0);
+        let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+        assert_eq!(qmi.stream_word(true, 0), 92);
+        assert_eq!(qmi.stream_word(true, 4), 36);
+        assert_eq!(qmi.stream_word(true, 8), 103);
+        bus.write32(QMI + M1_TIMING, 0x6004_8404, 0);
+        let qmi = bus.xip_cache.qmi.as_mut().unwrap();
+        qmi.dma = true;
+        assert_eq!(qmi.wait(true, 0, 4, false), 90);
+        assert_eq!(qmi.wait(true, 4, 4, false), 35);
+        assert_eq!(qmi.wait(true, 8, 4, false), 102);
     }
 
     #[test]
