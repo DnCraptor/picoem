@@ -486,6 +486,9 @@ impl Bus {
         if self.xip_cache.cs1 != route {
             self.qmi.end_psram_command();
             self.xip_cache.cs1 = route;
+            if let Some(qmi) = &mut self.xip_cache.qmi {
+                qmi.end_burst();
+            }
             self.dma_cs1_run = None;
             // A decoded opcode can bypass the next external read. Hardware cache lines survive.
             self.pending_invalidation_regions |= super::invalidation_regions::XIP;
@@ -519,6 +522,9 @@ impl Bus {
             self.update_psram_cs();
         }
         if effects.contents {
+            if let Some(qmi) = &mut self.xip_cache.qmi {
+                qmi.end_burst();
+            }
             self.pending_invalidation_regions |= super::invalidation_regions::XIP;
         }
         if effects.timing && self.xip_cache.timing.auto_qmi_timing {

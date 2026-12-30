@@ -20,7 +20,14 @@ const DIRECT_CSR: u32 = 0x00;
 const DIRECT_TX: u32 = 0x04;
 const DIRECT_RX: u32 = 0x08;
 pub const M0_TIMING: u32 = 0x0C;
+const M0_RFMT: u32 = 0x10;
+const M0_RCMD: u32 = 0x14;
+const M0_WFMT: u32 = 0x18;
+const M0_WCMD: u32 = 0x1c;
 pub const M1_TIMING: u32 = 0x20;
+const M1_RCMD: u32 = 0x28;
+const M1_WFMT: u32 = 0x2c;
+const M1_WCMD: u32 = 0x30;
 pub(crate) const M1_RFMT: u32 = 0x24;
 const ATRANS0: u32 = 0x34;
 const ATRANS7: u32 = 0x50;
@@ -49,7 +56,7 @@ pub struct Effects {
     /// The memory behind 0x10000000..0x1FFFFFFF is another: decoded
     /// instructions from there are stale.
     pub contents: bool,
-    /// M0_TIMING or M1_TIMING is new.
+    /// A window's clock or transfer format changed.
     pub timing: bool,
 }
 
@@ -205,7 +212,18 @@ impl Qmi {
             _ => {
                 if let Some(r) = self.regs.get_mut(offset as usize / 4) {
                     super::apply_alias_rmw(r, value, alias);
-                    effects.timing = matches!(offset, M0_TIMING | M1_TIMING);
+                    match offset {
+                        M0_TIMING | M1_TIMING => {
+                            *r &= 0xf3ff_f7ff;
+                            effects.timing = true;
+                        }
+                        M0_RFMT | M0_WFMT | M1_RFMT | M1_WFMT => {
+                            *r &= 0x1007_d3ff;
+                            effects.timing = true;
+                        }
+                        M0_RCMD | M0_WCMD | M1_RCMD | M1_WCMD => *r &= 0xffff,
+                        _ => {}
+                    }
                     effects.contents = (ATRANS0..=ATRANS7).contains(&offset);
                 }
             }

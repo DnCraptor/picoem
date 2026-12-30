@@ -69,7 +69,11 @@ impl Bus {
                 // Stopping cancels the pending read. Previously buffered words remain available.
                 apply_alias_rmw(&mut self.xip_stream.remaining, val, alias);
                 self.xip_stream.remaining &= 0x003f_ffff;
-                self.xip_stream.cycles_left = self.stream_word_cycles(false);
+                self.xip_stream.cycles_left = if self.xip_stream.can_fill() {
+                    self.stream_word_cycles(false)
+                } else {
+                    0
+                };
             }
             _ => {
                 let enabled = self.xip_cache.cache_enabled();
@@ -81,7 +85,12 @@ impl Bus {
         }
     }
 
-    fn stream_word_cycles(&self, sequential: bool) -> u32 {
+    fn stream_word_cycles(&mut self, sequential: bool) -> u32 {
+        if let Some(qmi) = &mut self.xip_cache.qmi {
+            let address = self.xip_stream.address;
+            qmi.cycle = self.master_cycle;
+            return qmi.stream_word(address & 0x0100_0000 != 0, address & 0x00ff_ffff);
+        }
         let timing = &self.xip_cache.timing;
         if !timing.enabled {
             return 1;
@@ -135,7 +144,7 @@ impl Bus {
 
     pub(crate) fn clocks_before_stream_word(&self) -> u32 {
         if self.xip_stream.can_fill() && !self.qmi.is_direct() {
-            self.xip_stream.cycles_left - 1
+            self.xip_stream.cycles_left.saturating_sub(1)
         } else {
             u32::MAX
         }
@@ -144,6 +153,9 @@ impl Bus {
     #[inline]
     pub(crate) fn advance_xip_stream(&mut self, mut clocks: u32) {
         while self.xip_stream.can_fill() && !self.qmi.is_direct() {
+            if self.xip_stream.cycles_left == 0 {
+                self.xip_stream.cycles_left = self.stream_word_cycles(true);
+            }
             if clocks < self.xip_stream.cycles_left {
                 self.xip_stream.cycles_left -= clocks;
                 break;
@@ -155,7 +167,7 @@ impl Bus {
             stream.level += 1;
             stream.remaining -= 1;
             stream.address = stream.address.wrapping_add(4);
-            self.xip_stream.cycles_left = self.stream_word_cycles(true);
+            stream.cycles_left = 0;
         }
     }
 }
@@ -236,6 +248,29 @@ mod tests {
         assert!(!bus.dreq(DREQ_XIP_STREAM));
         bus.tick_peripherals(1);
         assert_eq!(bus.read32(XIP_AUX_BASE, 0), 22);
+    }
+
+    #[test]
+    fn stream_chains_only_while_the_qmi_keeps_cs_asserted() {
+        let mut bus = Bus::new();
+        bus.attach_psram(4096);
+        bus.set_xip_timing(XipTimingConfig {
+            auto_qmi_timing: true,
+            ..Default::default()
+        });
+        bus.write32(0x400d_0024, 0x612aa, 0);
+        for (reg, next) in [(0x4000_8604, 36), (0x6002_8604, 102)] {
+            bus.write32(0x400d_0020, reg, 0);
+            start(&mut bus, 0x1100_0000, 2);
+            bus.tick_peripherals(92);
+            assert!(bus.dreq(DREQ_XIP_STREAM));
+            bus.read32(XIP_AUX_BASE, 0);
+            bus.tick_peripherals(next - 1);
+            assert!(!bus.dreq(DREQ_XIP_STREAM));
+            bus.tick_peripherals(1);
+            assert!(bus.dreq(DREQ_XIP_STREAM));
+            bus.read32(XIP_AUX_BASE, 0);
+        }
     }
 
     #[test]

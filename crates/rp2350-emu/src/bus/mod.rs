@@ -1,6 +1,7 @@
 pub mod clocks;
 pub mod peripherals;
 pub mod ppb;
+mod qmi_timing;
 mod stream;
 pub mod xip;
 use stream::{XIP_AUX_BASE, XipStream};
@@ -41,7 +42,7 @@ use crate::peripherals::pads_bank0::{PADS_BANK0_BASE, PadsBank0Regs};
 use crate::peripherals::powman::{POWMAN_BASE, PowmanRegs};
 use crate::peripherals::psm::{PSM_BASE, Psm};
 use crate::peripherals::pwm::{PWM_BASE, PwmRegs};
-use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
+use crate::peripherals::qmi::Qmi;
 use crate::peripherals::sha256::{SHA256_BASE, Sha256Regs};
 use crate::peripherals::spi::{SPI0_BASE, SPI1_BASE, SpiRegs};
 use crate::peripherals::ticks::{TICKS_BASE, TicksRegs};
@@ -1529,6 +1530,11 @@ impl Bus {
     /// Configure opt-in XIP/CS1 wait-state timing model.
     pub fn set_xip_timing(&mut self, cfg: XipTimingConfig) {
         self.xip_cache.timing = cfg;
+        self.xip_cache.qmi = None;
+        self.dma_cs1_run = None;
+        if cfg.auto_qmi_timing {
+            self.sync_xip_timing_from_qmi();
+        }
     }
 
     /// Read-only access to XIP cache state and hit/miss counters.
@@ -1536,13 +1542,11 @@ impl Bus {
         &self.xip_cache
     }
 
-    /// Recompute `XipTimingConfig` wait states from the current QMI
-    /// `M0_TIMING` (`0x00C`) and `M1_TIMING` (`0x020`) registers.
+    /// Sample the current QMI timing and transfer formats for both windows.
     pub fn sync_xip_timing_from_qmi(&mut self) {
-        let auto = self.xip_cache.timing.auto_qmi_timing;
-        let mut cfg = XipTimingConfig::from_qmi_timing(self.qmi.read32(M0_TIMING), self.qmi.read32(M1_TIMING));
-        cfg.auto_qmi_timing = auto;
-        self.xip_cache.timing = cfg;
+        let live = qmi_timing::QmiTiming::new(&self.qmi, self.master_cycle);
+        self.xip_cache.timing = live.profile(self.xip_cache.timing.auto_qmi_timing);
+        self.xip_cache.qmi = Some(live);
     }
 
     /// Override `clk_sys` (and `clk_peri`) frequency directly for overclocked
@@ -1579,8 +1583,8 @@ impl Bus {
         }
         let (mut wait, _) =
             self.xip_cache
-                .read(pc & 0x03ff_ffff, physical, cached, &mut self.psram);
-        if is_wide && (off & 7) == 6 {
+                .read(pc & 0x03ff_ffff, physical, cached, 2, &mut self.psram);
+        if is_wide && (!cached || !self.xip_cache.cache_enabled() || (off & 7) == 6) {
             wait += self.xip_fetch_wait(pc.wrapping_add(2), false);
         }
         wait
@@ -1637,6 +1641,9 @@ impl Bus {
         if !self.xip_cache.timing.enabled {
             return 0;
         }
+        if self.xip_cache.qmi.is_some() {
+            return command;
+        }
         if !self.dma_active || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
@@ -1681,7 +1688,7 @@ impl Bus {
             }
             let (command, line) =
                 self.xip_cache
-                    .read(addr & 0x03ff_ffff, p, cached, &mut self.psram);
+                    .read(addr & 0x03ff_ffff, p, cached, width, &mut self.psram);
             let wait = if is_cs1 {
                 self.cs1_wait(off, width, false, line.is_some(), command)
             } else {
@@ -2229,14 +2236,11 @@ impl Bus {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
                         }
                         0x400D_0000 => {
-                            // QMI: do RMW on the word
-                            let word_addr = canonical & !3;
-                            let byte_idx = (canonical & 3) as usize;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
-                            let mut bytes = old_word.to_le_bytes();
-                            bytes[byte_idx] = val;
-                            self.qmi_write(reg_offset, u32::from_le_bytes(bytes), alias);
+                            self.qmi_write(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
                         }
                         0x4001_0000 | 0x4005_0000 | 0x4005_8000 | 0x4004_8000 | 0x400E_8000 => {
                             // CLOCKS / PLL_SYS / PLL_USB / XOSC / ROSC:
@@ -3014,16 +3018,9 @@ impl Bus {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
                         }
                         0x400D_0000 => {
-                            // QMI: do RMW on the word
-                            let word_addr = canonical & !3;
-                            let half_idx = ((canonical >> 1) & 1) as usize;
-                            let reg_offset = word_addr & 0x0000_0FFF;
-                            let old_word = if alias == 0 { self.qmi.read32(reg_offset) } else { 0 };
-                            let mut halves: [u16; 2] = [old_word as u16, (old_word >> 16) as u16];
-                            halves[half_idx] = val;
                             self.qmi_write(
-                                reg_offset,
-                                (halves[0] as u32) | ((halves[1] as u32) << 16),
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
                                 alias,
                             );
                         }
@@ -3789,8 +3786,15 @@ impl Bus {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
         self.dma_active = true;
+        if let Some(qmi) = &mut self.xip_cache.qmi {
+            qmi.cycle = self.master_cycle;
+            qmi.dma = true;
+        }
         dma.tick_n(clocks, self);
         self.dma_active = false;
+        if let Some(qmi) = &mut self.xip_cache.qmi {
+            qmi.dma = false;
+        }
         dma.route_irqs(&self.atomics);
         self.dma = dma;
         // The cores keep running during these waits, so the clock takes them, not the current instruction.

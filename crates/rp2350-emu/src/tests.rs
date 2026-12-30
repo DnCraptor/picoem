@@ -7602,10 +7602,10 @@ fn bootrom_diagnostic_run() {
 #[test]
 fn test_qmi_registers_on_the_bus() {
     let (_, mut bus) = core_and_bus();
-    // M0_RFMT and the atomic aliases
+    // M0_RCMD and the atomic aliases
     bus.write32(0x400D_0014, 0x0001_02A0, 0);
     bus.write32(0x400D_2014, 0x0000_0003, 0);
-    assert_eq!(bus.read32(0x400D_0014, 0), 0x0001_02A3);
+    assert_eq!(bus.read32(0x400D_0014, 0), 0x0000_02A3);
     // DIRECT_CSR: nothing in the FIFOs (TXEMPTY, RXEMPTY), not busy
     assert_eq!(bus.read32(0x400D_0000, 0) & 0x0003_0C02, 0x0001_0800);
 }

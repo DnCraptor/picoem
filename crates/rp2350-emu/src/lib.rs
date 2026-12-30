@@ -1661,6 +1661,9 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
             // value. Staleness is bounded by one instruction.
             let cyc = cs[core_id].cycles;
             cs[core_id].ppb.update_latest_cycles(cyc);
+            if let Some(qmi) = &mut bus.xip_cache.qmi {
+                qmi.cycle = cyc;
+            }
             cs[core_id].step(bus);
 
             // (c) Drain per-instruction cache-invalidation queue into
@@ -1719,6 +1722,9 @@ fn step_pair_riscv(cs: &mut [Hazard3; 2], bus: &mut Bus, target: u64) {
         // own `hart_id` into `bus.read*` / `write*` / `bus_fault(core)`
         // for MMIO-trace attribution and per-core bus-fault routing.
         while !cs[core_id].is_halted() && cs[core_id].cycles() < target {
+            if let Some(qmi) = &mut bus.xip_cache.qmi {
+                qmi.cycle = cs[core_id].cycles();
+            }
             cs[core_id].step(bus);
         }
     }

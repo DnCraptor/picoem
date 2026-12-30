@@ -24,7 +24,7 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
 | `SD=PATH` | an SD card on SPI0. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
 | `SD_BUS=PIO` | the card is at SCK 6, MOSI 7, MISO 4 for a firmware that drives it by a PIO program; `SPI0` if not given |
-| `TIMING=1` | wait states of the flash and the PSRAM, by the QMI registers. Without it each access of theirs costs what one of SRAM does |
+| `TIMING=1` | Model flash and PSRAM wait states from the QMI registers. The default omits these wait states. |
 | `SD_CS=5` | the GPIO of the card's chip select, 5 if not given |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
@@ -41,6 +41,14 @@ WeAct RP2350B board wired as in RP8086. The firmware must route function 9
 to the selected pad and enable its output. A disconnected chip does not
 answer the ID command or receive writes. Cached reads can still hit, so
 verify the wiring through the uncached window at `0x15000000`.
+
+With `TIMING=1`, firmware writes to either window's TIMING, RFMT and
+WFMT registers change the cost of later transfers. The model uses the
+divider, command and address widths, suffix, dummy clocks, data width,
+DTR and the actual transfer size. It accounts for receive delay, chip
+select setup, hold, deselect, cooldown, maximum select and page breaks.
+Cache hits do not start a transfer. This estimates digital timing and
+does not predict whether a board can operate at a given clock rate.
 
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,

@@ -127,7 +127,6 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
             auto_qmi_timing: true,
             ..Default::default()
         });
-        emu.bus.sync_xip_timing_from_qmi();
     }
     Ok(emu)
 }
