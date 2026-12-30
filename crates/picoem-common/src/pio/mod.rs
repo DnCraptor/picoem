@@ -365,16 +365,27 @@ impl PioBlock {
         self.step_with_pins(gpio_in as u64);
     }
 
-    /// Advance PIO block by one system clock with a physical GPIO sample.
-    pub fn step_with_pins(&mut self, gpio_pins: u64) {
+    fn advance_if_idle(&mut self, gpio_pins: u64, clocks: u32) -> bool {
         self.gpio_pins = gpio_pins;
-        if self.sm_enabled_mask | self.forced_stalls == 0 {
+        if self.sm_enabled_mask | self.forced_stalls != 0 {
+            return false;
+        }
+        // The dividers keep their phase while SM_ENABLE is clear.
+        for sm in &mut self.sm {
+            sm.pass(clocks);
+        }
+        true
+    }
+
+    /// Advance the block one clock with the current GPIO levels.
+    pub fn step_with_pins(&mut self, gpio_pins: u64) {
+        if self.advance_if_idle(gpio_pins, 1) {
             return;
         }
         let gpio_in = self.local_gpio_window(gpio_pins);
         for i in 0..4 {
             let forced = self.forced_stalls & (1 << i) != 0;
-            if forced || self.sm[i].clock_tick() {
+            if self.sm[i].clock_tick() || forced {
                 self.sm[i].execute_cycle(
                     &self.instr_mem,
                     &mut self.irq_flags,
@@ -404,8 +415,7 @@ impl PioBlock {
 
     /// Advance PIO block by `n` system clocks with a physical GPIO sample.
     pub fn step_n_with_pins(&mut self, n: u32, gpio_pins: u64) {
-        self.gpio_pins = gpio_pins;
-        if self.sm_enabled_mask | self.forced_stalls == 0 {
+        if self.advance_if_idle(gpio_pins, n) {
             return;
         }
         // The diagnostic looks at the pads in every clock
@@ -466,8 +476,7 @@ impl PioBlock {
         mut gpio_pins: u64,
         mut outside: impl FnMut(u32, u32) -> u64,
     ) {
-        self.gpio_pins = gpio_pins;
-        if self.sm_enabled_mask | self.forced_stalls == 0 {
+        if self.advance_if_idle(gpio_pins, n) {
             return;
         }
         let mut left = n;
@@ -1183,10 +1192,9 @@ impl PioBlock {
             }
         }
 
-        // CLKDIV_RESTART: self-clearing action (reset clock divider accumulator)
         for i in 0..4 {
             if (clkdiv_restart_bits >> i) & 1 != 0 {
-                self.sm[i].clkdiv_acc = 0;
+                self.sm[i].restart_divider();
             }
         }
     }
@@ -3611,22 +3619,32 @@ mod tests {
         assert_eq!(ticks, 2560, "frac=255 averages 256/511 ticks per cycle");
     }
 
-    /// CLKDIV at the int=0 (treated as 256) boundary: every cycle ticks
-    /// because acc += 256 and threshold == 256. Independently verified at
-    /// the SM level by `clock_tick_treats_int_zero_as_256`; this variant
-    /// drives the divider through `PioBlock` to exercise the full path.
     #[test]
-    fn clkdiv_int_zero_through_block_ticks_every_cycle() {
-        let mut pio = PioBlock::new();
-        pio.write32(0x0C8, 0, 0); // SM0 CLKDIV: int=0, frac=0 → divisor 256
-        pio.set_sm_enabled(0, true);
-        let mut ticks = 0;
-        for _ in 0..1000 {
-            if pio.sm[0].clock_tick() {
-                ticks += 1;
-            }
+    fn zero_divider_through_block_delays_the_second_instruction() {
+        let mut pio = PioBlock::new_rp2350();
+        pio.write32(0x0c8, 0, 0);
+        pio.write32(0x048, 0xe021, 0);
+        pio.write32(0x04c, 0xe022, 0);
+        pio.write32(0, 0x101, 0);
+        pio.step_n(65536, 0);
+        assert_eq!(pio.sm[0].x, 1);
+        pio.step(0);
+        assert_eq!(pio.sm[0].x, 2);
+    }
+
+    #[test]
+    fn clock_dividers_remain_in_phase_while_one_machine_is_disabled() {
+        let mut pio = PioBlock::new_rp2350();
+        for i in 0..2 {
+            pio.write32(0xc8 + i * 0x18, 0x48000, 0);
         }
-        assert_eq!(ticks, 1000, "int=0 must mean divide-by-256 → 1.0 effective");
+        pio.write32(0, 0x301, 0);
+        pio.step_n(20, 0);
+        assert_eq!(pio.sm[0].clkdiv_acc, pio.sm[1].clkdiv_acc);
+        pio.set_sm_enabled(1, true);
+        for _ in 0..32 {
+            assert_eq!(pio.sm[0].clock_tick(), pio.sm[1].clock_tick());
+        }
     }
 
     /// CLKDIV maximum integer divisor (int=0xFFFF, frac=0). Verify the
@@ -3741,26 +3759,15 @@ mod tests {
         );
     }
 
-    /// CLKDIV write sequence: setting integer alone (frac=0) yields exact
-    /// 1/N ticks; restart via CTRL.CLKDIV_RESTART zeroes the accumulator
-    /// so the next tick fires on schedule.
     #[test]
-    fn clkdiv_restart_resets_phase() {
+    fn clkdiv_restart_issues_the_first_instruction_without_waiting_a_period() {
         let mut pio = PioBlock::new();
-        pio.set_sm_enabled(0, true);
-        pio.sm[0].clkdiv_int = 4;
-        pio.sm[0].clkdiv_frac = 0;
-        // Run one tick, draining the accumulator.
-        for _ in 0..4 {
-            let _ = pio.sm[0].clock_tick();
-        }
-        // Acc lands on 0 after the threshold-cross subtraction; advance
-        // by 1 to leave acc=256.
-        let _ = pio.sm[0].clock_tick();
-        assert_eq!(pio.sm[0].clkdiv_acc, 256);
-        // CTRL CLKDIV_RESTART for SM0 (bit 8).
-        pio.write32(0x000, 1 << 8, 0);
-        assert_eq!(pio.sm[0].clkdiv_acc, 0, "CLKDIV_RESTART zeros acc");
+        pio.write32(0xc8, 4 << 16, 0);
+        pio.write32(0, 0x101, 0);
+        assert!(pio.sm[0].clock_tick());
+        assert!(!pio.sm[0].clock_tick());
+        pio.write32(0, 0x100, 2);
+        assert!(pio.sm[0].clock_tick());
     }
 
     // ====================================================================

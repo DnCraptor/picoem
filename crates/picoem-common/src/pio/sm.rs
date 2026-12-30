@@ -308,10 +308,15 @@ impl StateMachine {
     #[inline]
     fn clock_threshold(&self) -> u32 {
         if self.clkdiv_int == 0 {
-            256u32
+            65536 * 256
         } else {
             (self.clkdiv_int as u32) * 256 + self.clkdiv_frac as u32
         }
+    }
+
+    pub(super) fn restart_divider(&mut self) {
+        // The first clock after CLKDIV_RESTART is an execution edge.
+        self.clkdiv_acc = self.clock_threshold() - 256;
     }
 
     /// For how many system clocks from now this SM does nothing but count
@@ -334,18 +339,22 @@ impl StateMachine {
     /// number of a SM that [`Self::rests`]. Returns the PIO cycles in them.
     #[inline]
     pub(super) fn pass(&mut self, clocks: u32) -> u32 {
+        let threshold = self.clock_threshold();
+        if !self.enabled && threshold == 256 {
+            self.clkdiv_acc = 0;
+            return 0;
+        }
+        let sum = u64::from(self.clkdiv_acc) + u64::from(clocks) * 256;
+        if sum < u64::from(threshold) {
+            self.clkdiv_acc = sum as u32;
+            return 0;
+        }
+        self.clkdiv_acc = (sum % u64::from(threshold)) as u32;
         if !self.enabled {
             return 0;
         }
-        let threshold = self.clock_threshold();
-        let sum = self.clkdiv_acc + 256 * clocks;
-        if sum < threshold {
-            self.clkdiv_acc = sum;
-            return 0;
-        }
-        self.clkdiv_acc = sum % threshold;
-        let cycles = sum / threshold;
-        self.delay_count -= self.delay_count.min(cycles as u8);
+        let cycles = (sum / u64::from(threshold)) as u32;
+        self.delay_count = u32::from(self.delay_count).saturating_sub(cycles) as u8;
         cycles
     }
 
@@ -386,16 +395,11 @@ impl StateMachine {
 
     /// Returns true if this SM should execute a PIO cycle this system clock.
     pub fn clock_tick(&mut self) -> bool {
-        if !self.enabled {
-            return false;
-        }
-
         let threshold = self.clock_threshold();
-
         self.clkdiv_acc += 256;
         if self.clkdiv_acc >= threshold {
             self.clkdiv_acc -= threshold;
-            true
+            self.enabled
         } else {
             false
         }
@@ -1343,19 +1347,17 @@ mod tests {
     // listed in `2026.04.23 - CC - Coverage Improvement Plan.md` Stage 4.
     // ====================================================================
 
-    /// Covers `clock_tick` with `clkdiv_int == 0` (threshold=256): this is
-    /// the documented "divide-by-256" fast-path used by firmware that
-    /// programs a zero integer divisor.
     #[test]
-    fn clock_tick_treats_int_zero_as_256() {
+    fn zero_divisor_is_65536() {
         let mut sm = StateMachine::new();
         sm.enabled = true;
-        sm.clkdiv_int = 0;
-        sm.clkdiv_frac = 0;
-        // With threshold=256 and +256 per tick, every call returns true.
-        for _ in 0..4 {
-            assert!(sm.clock_tick());
+        sm.write_clkdiv(0);
+        sm.restart_divider();
+        assert!(sm.clock_tick());
+        for _ in 0..65_535 {
+            assert!(!sm.clock_tick());
         }
+        assert!(sm.clock_tick());
     }
 
     /// Covers the `enabled = false` short-circuit in `clock_tick`.
