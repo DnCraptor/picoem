@@ -3620,7 +3620,8 @@ impl Bus {
             0xD => {
                 let reg_offset = addr & 0xFFF;
                 debug_assert!(
-                    !crate::core::PerCoreSio::owns_offset(reg_offset),
+                    !crate::core::PerCoreSio::owns_offset(reg_offset)
+                        || crate::sio::released_spinlock(reg_offset).is_some(),
                     "DIV/INTERP addr 0x{:08X} reached Bus::write32 — use CortexM33::bus_write32 wrapper",
                     addr
                 );

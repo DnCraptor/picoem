@@ -9,6 +9,7 @@
 
 use crate::Bus;
 use crate::bus::canon_oracle_addr;
+use crate::core::PerCoreSio;
 
 use super::Hazard3;
 use super::csr::{CsrAccess, csr_access};
@@ -126,20 +127,25 @@ impl Hazard3 {
                     self.enter_trap(cause::LOAD_ADDR_MISALIGNED, addr, epc, bus);
                     return;
                 }
-                // Issue the access.
-                let val: u32 = match kind {
-                    LoadKind::Lb => bus.read8(addr, self.hart_id) as i8 as i32 as u32,
-                    LoadKind::Lbu => bus.read8(addr, self.hart_id) as u32,
-                    LoadKind::Lh => bus.read16(addr, self.hart_id) as i16 as i32 as u32,
-                    LoadKind::Lhu => bus.read16(addr, self.hart_id) as u32,
-                    LoadKind::Lw => bus.read32(addr, self.hart_id),
+                let raw = if PerCoreSio::owns_address(addr) {
+                    self.sio_local.read_mmio(addr, size, self.hart_id, bus)
+                } else {
+                    match size {
+                        1 => u32::from(bus.read8(addr, self.hart_id)),
+                        2 => u32::from(bus.read16(addr, self.hart_id)),
+                        _ => bus.read32(addr, self.hart_id),
+                    }
+                };
+                let val = match kind {
+                    LoadKind::Lb => raw as i8 as i32 as u32,
+                    LoadKind::Lh => raw as i16 as i32 as u32,
+                    _ => raw,
                 };
                 if bus.bus_fault(self.hart_id as usize) {
                     bus.clear_bus_fault(self.hart_id as usize);
                     self.enter_trap(cause::LOAD_ACCESS_FAULT, addr, epc, bus);
                     return;
                 }
-                let _ = size;
                 self.wr(rd, val);
             }
 
@@ -151,19 +157,24 @@ impl Hazard3 {
             } => {
                 let addr = self.rd_x(rs1).wrapping_add(imm as u32);
                 let val = self.rd_x(rs2);
-                let aligned = match kind {
-                    StoreKind::Sb => true,
-                    StoreKind::Sh => addr & 1 == 0,
-                    StoreKind::Sw => addr & 3 == 0,
+                let (size, aligned) = match kind {
+                    StoreKind::Sb => (1, true),
+                    StoreKind::Sh => (2, addr & 1 == 0),
+                    StoreKind::Sw => (4, addr & 3 == 0),
                 };
                 if !aligned {
                     self.enter_trap(cause::STORE_ADDR_MISALIGNED, addr, epc, bus);
                     return;
                 }
-                match kind {
-                    StoreKind::Sb => bus.write8(addr, val as u8, self.hart_id),
-                    StoreKind::Sh => bus.write16(addr, val as u16, self.hart_id),
-                    StoreKind::Sw => bus.write32(addr, val, self.hart_id),
+                if PerCoreSio::owns_address(addr) {
+                    self.sio_local
+                        .write_mmio(addr, val, size, self.hart_id, bus);
+                } else {
+                    match size {
+                        1 => bus.write8(addr, val as u8, self.hart_id),
+                        2 => bus.write16(addr, val as u16, self.hart_id),
+                        _ => bus.write32(addr, val, self.hart_id),
+                    }
                 }
                 if bus.bus_fault(self.hart_id as usize) {
                     bus.clear_bus_fault(self.hart_id as usize);

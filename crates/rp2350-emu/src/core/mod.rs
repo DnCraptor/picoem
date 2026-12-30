@@ -36,25 +36,19 @@ pub use registers::Registers;
 // through `sio::interp::Interp`.
 pub use crate::sio::Interp;
 
-/// Per-core SIO state that cannot be shared across cores — DIV and INTERP
-/// register files. Lives on `CortexM33` so each core has its own copy;
-/// the shared `Sio` owns only truly cross-core state (FIFO, spinlocks,
-/// doorbells, MTIME, GPIO). Phase 3 Stage 3 (LLD V7 §6).
+/// The divider, interpolators and TMDS encoder are local to each core.
 #[derive(Default)]
 pub struct PerCoreSio {
     pub divider: Divider,
     pub interp: [Interp; 2],
+    tmds: crate::sio::tmds::Tmds,
 }
 
 impl PerCoreSio {
-    /// Read a DIV/INTERP SIO register (offsets 0x060..=0x0FC).
-    /// Caller must pre-mask the SIO offset to 12 bits.
-    ///
-    /// Matches the pre-Stage-3 semantics of `Sio::read32` for the
-    /// DIV/INTERP arms. Non-DIV/INTERP offsets return 0 — the caller
-    /// should have routed them to `Sio` / `Bus` before getting here.
+    /// Read a core-local SIO register at its 12-bit offset.
     pub fn read32(&mut self, offset: u32) -> u32 {
         match offset {
+            0x1C0..=0x1E4 => self.tmds.read(offset),
             // Integer divider (0x060–0x078)
             0x060 | 0x068 => self.divider.dividend,
             0x064 | 0x06C => self.divider.divisor,
@@ -77,9 +71,10 @@ impl PerCoreSio {
         }
     }
 
-    /// Write a DIV/INTERP SIO register.
+    /// Write a core-local SIO register at its 12-bit offset.
     pub fn write32(&mut self, offset: u32, val: u32) {
         match offset {
+            0x1C0..=0x1E4 => self.tmds.write(offset, val),
             0x060..=0x078 => self.divider_write(offset, val),
             0x080..=0x0BC => {
                 let off = offset - 0x080;
@@ -95,10 +90,62 @@ impl PerCoreSio {
         }
     }
 
-    /// True if `offset` (pre-masked to 12 bits) addresses DIV or INTERP.
+    /// True if the core handles this SIO offset locally.
     #[inline]
     pub fn owns_offset(offset: u32) -> bool {
-        (0x060..=0x0FC).contains(&offset)
+        matches!(offset & !3, 0x060..=0x0FC | 0x1C0..=0x1E4)
+    }
+
+    #[inline]
+    pub(crate) fn owns_address(addr: u32) -> bool {
+        addr >> 28 == 0xD && Self::owns_offset(addr & 0xfff)
+    }
+
+    pub(crate) fn read_mmio<B: CoreBus>(
+        &mut self,
+        addr: u32,
+        size: u32,
+        core: u8,
+        bus: &mut B,
+    ) -> u32 {
+        let word = self.read32(addr & 0xffc);
+        let val = match size {
+            1 => (word >> ((addr & 3) * 8)) & 0xff,
+            2 => (word >> ((addr & 2) * 8)) & 0xffff,
+            _ => word,
+        };
+        if bus.mmio_trace_enabled() {
+            bus.emit_mmio_trace('R', size, addr, val, core);
+        }
+        val
+    }
+
+    pub(crate) fn write_mmio<B: CoreBus>(
+        &mut self,
+        addr: u32,
+        val: u32,
+        size: u32,
+        core: u8,
+        bus: &mut B,
+    ) {
+        let offset = addr & 0xffc;
+        // INTERP and TMDS latch the full bus on narrow writes (section 2.1.5).
+        if offset >= 0x080 || size == 4 {
+            let word = match size {
+                1 => (val & 0xff) * 0x0101_0101,
+                2 => (val & 0xffff) * 0x0001_0001,
+                _ => val,
+            };
+            self.write32(offset, word);
+            if offset >= 0x1c0 {
+                // The shared SIO handles the RP2350-E2 lock release and the trace.
+                bus.write32(addr & !3, word, core);
+                return;
+            }
+        }
+        if bus.mmio_trace_enabled() {
+            bus.emit_mmio_trace('W', size, addr, val, core);
+        }
     }
 
     /// Read quotient or remainder, advancing the `reads_pending` counter.
@@ -321,12 +368,7 @@ pub struct CortexM33 {
     /// writes do NOT invalidate the local monitor (per ARM semantics).
     /// Phase 0b.2 of the Threaded Dual-Core Emulation plan.
     pub(crate) did_write_this_quantum: bool,
-    /// Per-core SIO state — DIV and INTERP register files. Phase 3
-    /// Stage 3 (LLD V7 §6): moved off `Sio` because each core sees
-    /// its own divider and interpolator state. DIV/INTERP MMIO
-    /// addresses (SIO 0x060..=0x0FC) are intercepted in the
-    /// [`Self::bus_read32`] / [`Self::bus_write32`] wrappers and
-    /// routed here rather than reaching `Bus::read32`/`write32`.
+    /// Cortex-M33 data accesses to core-local SIO registers stop here.
     pub sio_local: PerCoreSio,
     /// PC-keyed decoded-op cache. Direct-mapped,
     /// [`crate::bus::DECODE_CACHE_SIZE`] entries × 12 B = 192 KB per
@@ -821,23 +863,13 @@ impl CortexM33 {
     //
     // Data-side bus accesses route through these: PPB addresses
     // (`0xE000_0000..=0xEFFF_FFFF`) resolve against `self.ppb` directly;
-    // SIO DIV/INTERP addresses (`0xD000_0060..=0xD000_00FC`) resolve
-    // against `self.sio_local` — see [`PerCoreSio`] (Phase 3 Stage 3,
-    // LLD V7 §6). Everything else (including the boot-RAM carve-out at
-    // `0xEFFF_F000..0xF000_0000`) falls through to `Bus::readN/writeN`.
+    // Core-local SIO accesses resolve against `self.sio_local`.
+    // Other data accesses use the bus.
     //
     // Instruction-fetch path in `decode.rs` bypasses these — opcodes are
     // never fetched from PPB or SIO, so the extra branches are pure
     // overhead there.
     // -------------------------------------------------------------------
-
-    /// True when `addr` targets a DIV or INTERP register (SIO
-    /// 0x060..=0x0FC, any 12-KB alias). Helper for the `bus_{read,write}*`
-    /// intercepts.
-    #[inline]
-    fn is_sio_local(addr: u32) -> bool {
-        addr >> 28 == 0xD && PerCoreSio::owns_offset(addr & 0xFFF)
-    }
 
     pub(crate) fn bus_read32<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u32 {
         self.counters.classify_access(addr, false);
@@ -849,12 +881,8 @@ impl CortexM33 {
             val
         } else if !self.mpu_allows(addr, 4, Access::Read) {
             0
-        } else if Self::is_sio_local(addr) {
-            let val = self.sio_local.read32(addr & 0xFFF);
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('R', 4, addr, val, self.core_id);
-            }
-            val
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local.read_mmio(addr, 4, self.core_id, bus)
         } else {
             bus.read32(addr, self.core_id)
         }
@@ -873,11 +901,8 @@ impl CortexM33 {
                 bus.emit_mmio_trace('W', 4, addr, val, self.core_id);
             }
         } else if !self.mpu_allows(addr, 4, Access::Write) {
-        } else if Self::is_sio_local(addr) {
-            self.sio_local.write32(addr & 0xFFF, val);
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('W', 4, addr, val, self.core_id);
-            }
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local.write_mmio(addr, val, 4, self.core_id, bus);
         } else {
             bus.write32(addr, val, self.core_id);
         }
@@ -904,19 +929,8 @@ impl CortexM33 {
             val
         } else if !self.mpu_allows(addr, 2, Access::Read) {
             0
-        } else if Self::is_sio_local(addr) {
-            // Matches the pre-Stage-3 `Bus::read16` 0xD path: read the
-            // containing 32-bit SIO register and slice the halfword.
-            let word = self.sio_local.read32(addr & 0xFFF & !3);
-            let val = if addr & 2 != 0 {
-                (word >> 16) as u16
-            } else {
-                word as u16
-            };
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('R', 2, addr, val as u32, self.core_id);
-            }
-            val
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local.read_mmio(addr, 2, self.core_id, bus) as u16
         } else {
             bus.read16(addr, self.core_id)
         }
@@ -943,14 +957,9 @@ impl CortexM33 {
                 bus.emit_mmio_trace('W', 2, addr, val as u32, self.core_id);
             }
         } else if !self.mpu_allows(addr, 2, Access::Write) {
-        } else if Self::is_sio_local(addr) {
-            // Pre-Stage-3 `Bus::write16` dropped SIO writes silently
-            // (region 0xD had no write16 arm). Preserve that here: drop
-            // the write, but still emit the trace line so observability
-            // is unchanged.
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('W', 2, addr, val as u32, self.core_id);
-            }
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local
+                .write_mmio(addr, u32::from(val), 2, self.core_id, bus);
         } else {
             bus.write16(addr, val, self.core_id);
         }
@@ -966,16 +975,8 @@ impl CortexM33 {
             0
         } else if !self.mpu_allows(addr, 1, Access::Read) {
             0
-        } else if Self::is_sio_local(addr) {
-            // Matches the pre-Stage-3 `Bus::read8` 0xD path: read the
-            // containing 32-bit SIO register and slice the byte.
-            let word = self.sio_local.read32(addr & 0xFFF & !3);
-            let byte_idx = (addr & 3) as usize;
-            let val = word.to_le_bytes()[byte_idx];
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('R', 1, addr, val as u32, self.core_id);
-            }
-            val
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local.read_mmio(addr, 1, self.core_id, bus) as u8
         } else {
             bus.read8(addr, self.core_id)
         }
@@ -991,13 +992,9 @@ impl CortexM33 {
                 bus.emit_mmio_trace('W', 1, addr, val as u32, self.core_id);
             }
         } else if !self.mpu_allows(addr, 1, Access::Write) {
-        } else if Self::is_sio_local(addr) {
-            // Pre-Stage-3 `Bus::write8` dropped SIO writes silently
-            // (region 0xD had no write8 arm). Preserve that; see the
-            // matching note in `bus_write16`.
-            if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('W', 1, addr, val as u32, self.core_id);
-            }
+        } else if PerCoreSio::owns_address(addr) {
+            self.sio_local
+                .write_mmio(addr, u32::from(val), 1, self.core_id, bus);
         } else {
             bus.write8(addr, val, self.core_id);
         }
@@ -1292,6 +1289,55 @@ mod tests {
         assert_eq!(s.read32(0x0C0), 0x2222_2222);
     }
 
+    #[test]
+    fn tmds_mmio_is_local_but_writes_release_the_shared_locks() {
+        let atomics = Arc::new(CoreAtomics::default());
+        let mut a = CortexM33::new(0, Arc::clone(&atomics));
+        let mut b = CortexM33::new(1, Arc::clone(&atomics));
+        let mut bus = Bus::with_atomics(atomics);
+        let ctrl = 0xd000_01c0;
+        for lock in [16, 17, 18] {
+            assert_eq!(b.bus_read32(0xd000_0100 + 4 * lock, &mut bus), 1 << lock);
+        }
+        a.bus_write32(ctrl, (1 << 28) | (7 << 12), &mut bus);
+        assert_eq!(b.bus_read32(ctrl, &mut bus), 0);
+        assert_eq!(a.bus_read32(ctrl, &mut bus), 7 << 12);
+        assert_eq!(b.bus_read32(ctrl - 0x80, &mut bus), 1 << 16);
+        assert_eq!(b.bus_read32(ctrl - 0x7c, &mut bus), 0);
+        a.bus_write32(ctrl + 4, 0xff, &mut bus);
+        assert_eq!(b.bus_read32(ctrl - 0x7c, &mut bus), 1 << 17);
+        assert_eq!(a.bus_read32(ctrl + 8, &mut bus) & 1023, 0x200);
+        assert_eq!(b.bus_read32(ctrl + 8, &mut bus) & 1023, 0x100);
+        assert_eq!(b.bus_read32(ctrl - 0x78, &mut bus), 0);
+    }
+
+    #[test]
+    fn threaded_tmds_replicates_narrow_writes_and_shares_only_the_locks() {
+        use crate::threaded::{SharedState, WorkerBus};
+
+        let shared = SharedState::new_default();
+        let mut a = CortexM33::new(0, Arc::clone(&shared.atomics));
+        let mut b = CortexM33::new(1, Arc::clone(&shared.atomics));
+        let mut bus0 = WorkerBus::new(0, shared.clone());
+        let mut bus1 = WorkerBus::new(1, shared);
+        let ctrl = 0xd000_01c0;
+        let lock17 = 0xd000_0144;
+        a.bus_write32(ctrl, 0x151f_f000, &mut bus0);
+        assert_eq!(b.bus_read32(ctrl, &mut bus1), 0);
+        assert_eq!(b.bus_read32(lock17, &mut bus1), 1 << 17);
+        a.bus_write8(ctrl + 4, 0x53, &mut bus0);
+        assert_eq!(b.bus_read32(lock17, &mut bus1), 1 << 17);
+        assert_eq!(a.bus_read32(ctrl + 12, &mut bus0), 0x1314_c531);
+        assert_eq!(a.bus_read32(ctrl + 12, &mut bus0), 0x3cef_3bce);
+        assert_eq!(b.bus_read32(ctrl + 12, &mut bus1), 0x1004_0100);
+
+        a.bus_write32(ctrl, 0x151f_f000, &mut bus0);
+        a.bus_write16(ctrl + 4, 0x8591, &mut bus0);
+        assert_eq!(b.bus_read32(lock17, &mut bus1), 1 << 17);
+        assert_eq!(a.bus_read32(ctrl + 12, &mut bus0), 0x18f6_3d8f);
+        assert_eq!(a.bus_read32(ctrl + 12, &mut bus0), 0x370d_c370);
+    }
+
     // ---- DIV/INTERP per-core isolation on CortexM33 ----
 
     /// New Stage-3 regression test. Replaces the pre-Stage-3
@@ -1351,9 +1397,7 @@ mod tests {
     /// pre-Stage-3 `Bus` semantics for narrow accesses:
     ///   - read16 / read8 synthesize bytes from the containing 32-bit
     ///     register (same as `Bus::read16/read8` 0xD arm used to do).
-    ///   - write16 / write8 are silently dropped (matches the pre-Stage-3
-    ///     `Bus` — no 0xD arm existed in `write8`, and `write16`'s 0xD
-    ///     case fell through to `_ => {}`).
+    ///   - narrow writes replicate on the interpolators. The divider ignores them.
     #[test]
     fn per_core_sio_width_intercept() {
         let atomics = Arc::new(CoreAtomics::default());
@@ -1401,8 +1445,11 @@ mod tests {
         assert_eq!(core.bus_read16(0xD000_0080, &mut bus), 0xF00D);
         assert_eq!(core.bus_read16(0xD000_0082, &mut bus), 0xCAFE);
         assert_eq!(core.bus_read8(0xD000_0083, &mut bus), 0xCA);
-        core.bus_write16(0xD000_0080, 0xBEEF, &mut bus);
-        core.bus_write8(0xD000_0080, 0x77, &mut bus);
-        assert_eq!(core.bus_read32(0xD000_0080, &mut bus), 0xCAFE_F00D);
+        for addr in [0xd000_0088, 0xd000_00c8] {
+            core.bus_write8(addr, 0x53, &mut bus);
+            assert_eq!(core.bus_read32(addr, &mut bus), 0x5353_5353);
+            core.bus_write16(addr, 0x8591, &mut bus);
+            assert_eq!(core.bus_read32(addr, &mut bus), 0x8591_8591);
+        }
     }
 }

@@ -342,7 +342,7 @@ fn count(field: u32) -> u32 {
 
 /// The TMDS encoder of DVI 1.0, §3.2.2: a symbol of ten bits, the lowest
 /// first on the line.
-fn tmds(data: u8, disparity: &mut i32) -> u32 {
+pub(crate) fn tmds(data: u8, disparity: &mut i32) -> u32 {
     let ones = data.count_ones();
     let xnor = ones > 4 || ones == 4 && data & 1 == 0;
     let mut q = data & 1;

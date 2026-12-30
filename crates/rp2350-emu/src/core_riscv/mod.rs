@@ -24,6 +24,7 @@ mod tests_p4;
 mod tests_p5;
 
 use crate::Bus;
+use crate::core::PerCoreSio;
 use irq::Xh3Irq;
 use regs::CsrFile;
 use trap::cause;
@@ -49,6 +50,7 @@ pub struct Hazard3 {
     pub(crate) cycles: u64,
     /// Hart ID (0 or 1). Exposed as `mhartid`.
     hart_id: u8,
+    sio_local: PerCoreSio,
     /// Halt flag — observed by `step_pair_riscv`. P2/P4 populate this.
     pub(crate) halted: bool,
     /// `wfi`-parked flag. P4 wake logic clears this when
@@ -77,6 +79,7 @@ impl Hazard3 {
             pc: RESET_PC,
             cycles: 0,
             hart_id,
+            sio_local: PerCoreSio::default(),
             halted: false,
             wfi_parked: false,
             csrs: CsrFile::new(),
@@ -423,6 +426,34 @@ mod tests {
         assert_eq!(c.pc, 0x2000_0000);
         assert_eq!(c.csrs.mtvec, 0x0000_1FFD);
         assert_eq!(c.csrs.mcountinhibit, 0b101);
+    }
+
+    #[test]
+    fn tmds_loads_and_stores_select_the_issuing_hart() {
+        let mut bus = Bus::new();
+        let mut a = Hazard3::new(0);
+        let mut b = Hazard3::new(1);
+        a.x[1] = 0xd000_01c0;
+        b.x[1] = a.x[1];
+        a.x[2] = 0x151f_f000;
+        a.x[3] = 0x53;
+        tests_common::write_insn(&mut bus, 0, 0x0020_a023); // sw x2, 0(x1)
+        tests_common::write_insn(&mut bus, 4, 0x0030_8223); // sb x3, 4(x1)
+        tests_common::write_insn(&mut bus, 8, 0x00c0_a203); // lw x4, 12(x1)
+        tests_common::write_insn(&mut bus, 12, 0x00c0_a283); // lw x5, 12(x1)
+        assert_eq!(bus.read32(0xd000_0144, 1), 1 << 17);
+        for _ in 0..4 {
+            a.step(&mut bus);
+        }
+        assert_eq!(a.x[4], 0x1314_c531);
+        assert_eq!(a.x[5], 0x3cef_3bce);
+        assert_eq!(bus.read32(0xd000_0144, 1), 1 << 17);
+
+        b.pc = RESET_PC + 8;
+        b.step(&mut bus);
+        assert_eq!(b.x[4], 0x1004_0100);
+        a.reset();
+        assert_eq!(a.sio_local.read32(0x1c0), 0);
     }
 
     #[test]

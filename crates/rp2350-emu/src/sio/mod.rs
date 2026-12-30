@@ -3,6 +3,7 @@ use tracing::trace;
 use picoem_common::Fifo;
 
 mod interp;
+pub(crate) mod tmds;
 pub use interp::Interp;
 
 /// RP2350-E2 ignores address bit 7 when a write releases a spinlock.
@@ -47,12 +48,8 @@ pub(crate) fn update_softirq(pending: u32, value: u32) -> u32 {
 
 /// Single-cycle IO block.
 ///
-/// GPIO output/OE/input registers + CPUID dispatch, FIFOs, spinlocks,
-/// doorbells, MTIME. Phase 3 Stage 3 (LLD V7 §6): the **per-core**
-/// DIV and INTERP register files have moved off `Sio` onto each
-/// `CortexM33` as `PerCoreSio`, because cores see distinct register
-/// state there. Intercept lives in `CortexM33::bus_read32/write32` at
-/// SIO offsets 0x060..=0x0FC — those offsets never reach `Sio`.
+/// The cores share GPIO, FIFOs, spinlocks, doorbells and MTIME.
+/// Each core keeps its own interpolators and TMDS encoder in `PerCoreSio`.
 pub struct Sio {
     /// SIO GPIO output register (offset 0x010).
     pub gpio_out: u32,
