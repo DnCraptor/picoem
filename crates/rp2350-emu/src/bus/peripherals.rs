@@ -123,6 +123,9 @@ impl Bus {
                 3 => self.resets_state & !val,
                 _ => unreachable!(),
             };
+            if self.is_held_in_reset_bit(super::RESET_DMA) {
+                self.dma.reset();
+            }
             if self.is_held_in_reset_bit(super::RESET_IO_BANK0) {
                 self.io_bank0.reset();
             }

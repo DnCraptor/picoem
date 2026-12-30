@@ -42,7 +42,11 @@ to the selected pad and enable its output. A disconnected chip does not
 answer the ID command or receive writes. Cached reads can still hit, so
 verify the wiring through the uncached window at `0x15000000`.
 
-With `TIMING=1`, firmware writes to either window's TIMING, RFMT and
+With `TIMING=1`, the runner advances peripherals every system clock.
+This costs more host time. DMA reads can remain in flight while the CPU
+continues to run. The model tracks one outstanding beat at a time.
+
+Firmware writes to either window's TIMING, RFMT and
 WFMT registers change the cost of later transfers. The model uses the
 divider, command and address widths, suffix, dummy clocks, data width,
 DTR and the actual transfer size. It accounts for receive delay, chip

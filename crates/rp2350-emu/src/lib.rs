@@ -544,6 +544,9 @@ impl Emulator {
         self.bus.timer0.reset();
         self.bus.timer1.reset();
         self.bus.sio.reset();
+        self.bus.dma.reset();
+        self.bus.dma_wait_cycles = 0;
+        self.bus.dma_cs1_run = None;
         self.bus.io_bank0.reset();
         self.bus.pads_bank0.reset();
         self.bus.update_psram_cs();
