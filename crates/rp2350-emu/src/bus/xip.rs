@@ -423,7 +423,6 @@ impl XipCache {
     pub fn read_ctrl(&self, offset: u32) -> u32 {
         match offset {
             0x00 => self.ctrl,
-            0x04 => 0x03, // FLUSH_READY | FIFO_EMPTY
             0x0C => self.ctr_hit,
             0x10 => self.ctr_acc,
             _ => 0,

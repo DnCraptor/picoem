@@ -811,16 +811,19 @@ impl Dma {
         }
     }
 
-    /// `clocks` system clocks. Within them only the DMA itself changes a
-    /// DREQ, so after a clock without a transfer the next one is where one
-    /// of its own timers fires for a channel that waits for that, if at all.
+    /// A timer or a newly buffered XIP word can end an idle interval.
     pub(crate) fn tick_n(&mut self, clocks: u32, bus: &mut Bus) {
         let mut left = clocks;
         while left > 0 {
+            bus.advance_xip_stream(1);
             left -= 1;
             if !self.tick(bus) {
-                let idle = self.clocks_to_timer().min(left);
+                let idle = self
+                    .clocks_to_timer()
+                    .min(bus.clocks_before_stream_word())
+                    .min(left);
                 self.advance_timers(idle);
+                bus.advance_xip_stream(idle);
                 left -= idle;
             }
         }

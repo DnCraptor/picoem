@@ -1,7 +1,9 @@
 pub mod clocks;
 pub mod peripherals;
 pub mod ppb;
+mod stream;
 pub mod xip;
+use stream::{XIP_AUX_BASE, XipStream};
 
 pub use self::xip::{XIP_CTRL_BASE, XipCache, XipTimingConfig};
 
@@ -17,7 +19,7 @@ use crate::dma::{DMA_BASE, Dma};
 use crate::dreq::{
     DREQ_ADC, DREQ_FORCE, DREQ_HSTX, DREQ_I2C0_RX, DREQ_I2C0_TX, DREQ_I2C1_RX, DREQ_I2C1_TX,
     DREQ_SPI0_RX, DREQ_SPI0_TX, DREQ_SPI1_RX, DREQ_SPI1_TX, DREQ_UART0_RX, DREQ_UART0_TX,
-    DREQ_UART1_RX, DREQ_UART1_TX,
+    DREQ_UART1_RX, DREQ_UART1_TX, DREQ_XIP_STREAM,
 };
 use crate::irq::{
     IRQ_ADC_IRQ_FIFO, IRQ_I2C0_IRQ, IRQ_I2C1_IRQ, IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1,
@@ -304,6 +306,7 @@ pub struct Bus {
     pub(crate) psram: Vec<u8>,
     /// 16 KiB 2-way set-associative XIP cache and opt-in CS0/CS1 latency model.
     pub(crate) xip_cache: XipCache,
+    xip_stream: XipStream,
     /// Total cycles of the most recent bus access (for testing/debug).
     pub(crate) last_access_cycles: u32,
     /// Accumulated extra wait states beyond 1-cycle baseline during current instruction.
@@ -633,6 +636,7 @@ impl Bus {
             memory: Memory::new(),
             psram: Vec::new(),
             xip_cache: XipCache::new(),
+            xip_stream: XipStream::default(),
             last_access_cycles: 0,
             extra_wait_states: 0,
             dma_active: false,
@@ -1271,10 +1275,13 @@ impl Bus {
 
     pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
         self.tick_devices(sys_clks);
-        if !self.is_held_in_reset_bit(RESET_DMA) {
-            if self.dma.needs_tick() {
-                self.tick_dma_n(sys_clks);
-            }
+        let dma_enabled = !self.is_held_in_reset_bit(RESET_DMA);
+        if dma_enabled && self.dma.needs_tick() {
+            self.tick_dma_n(sys_clks);
+        } else {
+            self.advance_xip_stream(sys_clks);
+        }
+        if dma_enabled {
             // Forced and previously latched IRQs can fire even with no active channels.
             self.dma.route_irqs(&self.atomics);
         }
@@ -1925,7 +1932,8 @@ impl Bus {
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
-                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
+                        XIP_CTRL_BASE => self.read_xip_control(offset),
+                        XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -2701,7 +2709,8 @@ impl Bus {
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
-                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
+                        XIP_CTRL_BASE => self.read_xip_control(offset),
+                        XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -3346,7 +3355,8 @@ impl Bus {
                         0x4005_8000 => self.pll_usb_read(offset),
                         0x400D_0000 => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
-                        XIP_CTRL_BASE => self.xip_cache.read_ctrl(offset),
+                        XIP_CTRL_BASE => self.read_xip_control(offset),
+                        XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
                         TICKS_BASE => self.ticks.read32(offset),
@@ -3489,7 +3499,7 @@ impl Bus {
                         0x4002_0000 => self.resets_write(offset, val, alias),
                         0x400D_0000 => self.qmi_write(offset, val, alias),
                         BOOTRAM_BASE => self.bootram.write32(offset, val, alias),
-                        XIP_CTRL_BASE => self.xip_cache.write_ctrl(offset, val, alias),
+                        XIP_CTRL_BASE => self.write_xip_control(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),
                         0x4005_8000 => self.pll_usb_write(offset, val, alias),
@@ -3673,6 +3683,7 @@ impl Bus {
             DREQ_I2C1_TX => self.i2c[1].tx_dreq(),
             DREQ_I2C1_RX => self.i2c[1].rx_dreq(),
             DREQ_ADC => self.adc.dreq(),
+            DREQ_XIP_STREAM => self.xip_stream.ready(),
             DREQ_HSTX => self.hstx.dreq() && !self.is_held_in_reset_bit(RESET_HSTX),
             DREQ_FORCE => true,
             // The PWM wraps (32..43) are no levels: `Dma::pwm_wrapped`.
