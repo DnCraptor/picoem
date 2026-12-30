@@ -784,9 +784,13 @@ fn core_worker_body(
         // `take_irq_pending` is an `AcqRel` swap-to-zero — the non-zero
         // return is the consume-and-merge trigger (LLD V7 §2).
         let mut pending = shared.atomics.take_irq_pending(idx);
-        // The FIFO's line, as `Emulator::route_fifo_irqs` has it
-        if shared.sio.fifo_irq(idx) && !core.ppb.is_irq_active(crate::irq::IRQ_SIO_IRQ_FIFO) {
-            pending |= 1 << crate::irq::IRQ_SIO_IRQ_FIFO;
+        for (irq, level) in [
+            (crate::irq::IRQ_SIO_IRQ_FIFO, shared.sio.fifo_irq(idx)),
+            (crate::irq::IRQ_SIO_IRQ_BELL, shared.sio.doorbell_read(idx) != 0),
+        ] {
+            if level && !core.ppb.is_irq_active(irq) {
+                pending |= 1 << irq;
+            }
         }
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
@@ -1481,40 +1485,28 @@ mod tests {
         assert_eq!(third, 1u32 << 7, "core 1 must claim after release");
     }
 
-    // ----- §11 item 18: doorbell state roundtrip (no IRQ) ---------------
-
-    /// §6 scope: doorbell writes mutate bits without asserting IRQ
-    /// (parity with single-threaded `sio/mod.rs:152-154`). Verify the
-    /// state roundtrips and the shared NVIC pending bits stay clear.
     #[test]
-    fn doorbell_state_roundtrips_without_irq() {
-        let threaded = ThreadedEmulator::from_emulator(Emulator::new(Config::default()));
-        let sio = &threaded.shared.sio;
-        let atomics = &threaded.shared.atomics;
-
-        // Pre-condition: no pending IRQ bits on either core.
-        assert_eq!(atomics.irq_pending_load(0), 0);
-        assert_eq!(atomics.irq_pending_load(1), 0);
-
-        // Core 0 rings core 1's doorbell.
-        sio.doorbell_set(1, 0b0101);
-        assert_eq!(sio.doorbell_read(1), 0b0101);
-
-        // Clear two bits; verify read-back.
-        sio.doorbell_clear(1, 0b0100);
-        assert_eq!(sio.doorbell_read(1), 0b0001);
-
-        // IRQ pending must not be asserted — §6 scope parity.
-        assert_eq!(
-            atomics.irq_pending_load(0),
-            0,
-            "doorbell must not raise IRQ on sender"
-        );
-        assert_eq!(
-            atomics.irq_pending_load(1),
-            0,
-            "doorbell must not raise IRQ on receiver (§6 scope parity)"
-        );
+    fn doorbell_interrupt_reaches_the_other_core_and_can_be_acknowledged() {
+        use crate::irq::IRQ_SIO_IRQ_BELL;
+        use crate::tests::{FIFO_TAKEN, fifo_irq_emu};
+        let mut emu = fifo_irq_emu(false);
+        let handler = 0x2000_1400;
+        emu.poke(0x2000_1000 + (16 + IRQ_SIO_IRQ_BELL) * 4, handler + 1);
+        for (i, word) in [
+            0x6801_4802, // ldr r0, =DOORBELL_IN_CLR, ldr r1, [r0]
+            0x4a02_6001, // str r1, [r0], ldr r2, =FIFO_TAKEN
+            0x4770_6011, // str r1, [r2], bx lr
+            0xd000_018c,
+            FIFO_TAKEN,
+        ].into_iter().enumerate() {
+            emu.poke(handler + 4 * i as u32, word);
+        }
+        emu.core_mut(1).ppb.write32(0xe000_e100, 1 << IRQ_SIO_IRQ_BELL);
+        emu.bus.write32(0xd000_0180, 0x81, 0);
+        let mut threaded = ThreadedEmulator::from_emulator(emu);
+        threaded.run_quanta(30);
+        assert_eq!(threaded.shared.memory.read32(FIFO_TAKEN), 0x81);
+        assert_eq!(threaded.shared.sio.doorbell_read(1), 0);
     }
 
     // ----- §11 item 19: cross-core SMC → decode-cache invalidation ------

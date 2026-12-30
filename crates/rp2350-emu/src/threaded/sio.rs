@@ -37,8 +37,8 @@ const FIFO_ST_RDY: u32 = 1 << 1; // TX FIFO has room
 const FIFO_ST_WOF: u32 = 1 << 2; // sticky: TX write when full
 const FIFO_ST_ROE: u32 = 1 << 3; // sticky: RX read when empty
 
-/// Doorbell register is 4 bits wide (one bit per doorbell, 4 per core).
-const DOORBELL_MASK: u32 = 0xF;
+/// One bit for each of the eight doorbells on a core.
+const DOORBELL_MASK: u32 = 0xFF;
 
 /// Shared SIO state for the two CPU cores.
 ///
@@ -56,7 +56,7 @@ pub struct ThreadedSio {
     // Spinlocks: single 32-bit bitmask, one bit per lock.
     spinlocks: AtomicU32,
 
-    // Doorbells: 4-bit pending field per core.
+    // Doorbells: 8-bit pending field per core.
     doorbells: [AtomicU32; 2],
 
     // Machine timer (coordinator advances, cores read via MMIO).
@@ -214,7 +214,7 @@ impl ThreadedSio {
 
     /// Set one or more doorbell bits for `core`.
     ///
-    /// Bits outside the 4-bit doorbell field are silently dropped.
+    /// Bits outside the 8-bit doorbell field are silently dropped.
     pub fn doorbell_set(&self, core: usize, bits: u32) {
         debug_assert!(core < 2);
         self.doorbells[core].fetch_or(bits & DOORBELL_MASK, Relaxed);
@@ -226,7 +226,7 @@ impl ThreadedSio {
         self.doorbells[core].fetch_and(!(bits & DOORBELL_MASK), Relaxed);
     }
 
-    /// Read the 4-bit doorbell field for `core`.
+    /// Read the 8-bit doorbell field for `core`.
     pub fn doorbell_read(&self, core: usize) -> u32 {
         debug_assert!(core < 2);
         self.doorbells[core].load(Relaxed) & DOORBELL_MASK
@@ -481,19 +481,13 @@ mod tests {
     fn doorbell_set_read_clear() {
         let sio = ThreadedSio::new();
 
-        // Bits outside the 4-bit mask are dropped.
-        sio.doorbell_set(0, 0xFF);
-        assert_eq!(sio.doorbell_read(0), 0xF);
-        // Core 1 untouched.
+        sio.doorbell_set(0, 0x1ff);
+        assert_eq!(sio.doorbell_read(0), 0xff);
         assert_eq!(sio.doorbell_read(1), 0);
-
-        // Partial clear.
         sio.doorbell_clear(0, 0x5);
-        assert_eq!(sio.doorbell_read(0), 0xA);
-
-        // Clearing upper bits is a no-op on the 4-bit field.
-        sio.doorbell_clear(0, 0xF0);
-        assert_eq!(sio.doorbell_read(0), 0xA);
+        assert_eq!(sio.doorbell_read(0), 0xfa);
+        sio.doorbell_clear(0, 0xf0);
+        assert_eq!(sio.doorbell_read(0), 0xa);
 
         // Full clear.
         sio.doorbell_clear(0, 0xF);

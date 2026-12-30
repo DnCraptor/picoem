@@ -1186,25 +1186,24 @@ impl Emulator {
     fn tick_peripherals(&mut self, cycles: u32) {
         self.tick_pio(cycles);
         self.bus.tick_peripherals(cycles);
-        self.route_fifo_irqs();
+        self.route_sio_irqs();
     }
 
-    /// The FIFO between the cores has a line to each core's own interrupt
-    /// controller. It is a level: an M33 pends it again when the handler has
-    /// left something there, but not while the handler is at it; a Hazard3
-    /// follows it.
-    fn route_fifo_irqs(&mut self) {
-        use crate::irq::IRQ_SIO_IRQ_FIFO;
+    fn route_sio_irqs(&mut self) {
+        use crate::irq::{IRQ_SIO_IRQ_BELL, IRQ_SIO_IRQ_FIFO};
         for core in 0..2 {
-            let level = self.bus.sio.fifo_irq(core);
-            match &self.cores {
-                Cores::Arm(cs) => {
-                    if level && !cs[core].ppb.is_irq_active(IRQ_SIO_IRQ_FIFO) {
-                        self.bus.assert_irq_core(core, IRQ_SIO_IRQ_FIFO);
+            for (irq, level) in [
+                (IRQ_SIO_IRQ_FIFO, self.bus.sio.fifo_irq(core)),
+                (IRQ_SIO_IRQ_BELL, self.bus.sio.doorbell_pending[core] != 0),
+            ] {
+                match &self.cores {
+                    Cores::Arm(cs) if level && !cs[core].ppb.is_irq_active(irq) => {
+                        self.bus.assert_irq_core(core, irq);
                     }
+                    Cores::Arm(_) => {}
+                    Cores::RiscV(_) if level => self.bus.assert_irq_core(core, irq),
+                    Cores::RiscV(_) => self.bus.clear_irq_core(core, irq),
                 }
-                Cores::RiscV(_) if level => self.bus.assert_irq_core(core, IRQ_SIO_IRQ_FIFO),
-                Cores::RiscV(_) => self.bus.clear_irq_core(core, IRQ_SIO_IRQ_FIFO),
             }
         }
     }

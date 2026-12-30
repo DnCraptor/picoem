@@ -35177,6 +35177,21 @@ fn fifo_interrupt_comes_for_each_word() {
 }
 
 /// A write to NVIC_ICPR0 by core 1's firmware.
+#[test]
+fn doorbells_reassert_only_while_a_bit_remains_on_the_receiving_core() {
+    let mut emu = fifo_irq_emu(false);
+    let irq = 1 << crate::irq::IRQ_SIO_IRQ_BELL;
+    emu.bus.write32(0xd000_0180, 0x181, 0);
+    for (clear, level) in [(0, true), (1, true), (0x80, false)] {
+        emu.bus.write32(0xd000_018c, clear, 1);
+        let Cores::Arm(cores) = &mut emu.cores else { unreachable!() };
+        cores[1].bus_write32(0xe000_e280, irq, &mut emu.bus);
+        emu.run(100).unwrap();
+        assert_eq!(emu.core_mut(1).ppb.read32(0xe000_e200) & irq != 0, level);
+        assert_eq!(emu.core_mut(0).ppb.read32(0xe000_e200) & irq, 0);
+    }
+}
+
 fn clear_pending_fifo_irq(emu: &mut Emulator) {
     emu.core_mut(1).ppb.write32(0xE000_E280, 1 << 25);
     emu.bus.atomics.clear_irq(1, 25);

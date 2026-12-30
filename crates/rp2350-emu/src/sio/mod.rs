@@ -5,6 +5,11 @@ use picoem_common::Fifo;
 mod interp;
 pub use interp::Interp;
 
+/// RP2350-E2 ignores address bit 7 when a write releases a spinlock.
+pub(crate) fn released_spinlock(offset: u32) -> Option<usize> {
+    (0x100..=0x1fc).contains(&offset).then_some(((offset >> 2) & 31) as usize)
+}
+
 /// `MTIME_CTRL.EN` bit mask (datasheet §3.1 Table 80, bit 0).
 /// When 0, the MTIME counter is frozen regardless of tick source.
 pub(crate) const MTIME_CTRL_EN: u32 = 1 << 0;
@@ -54,7 +59,7 @@ pub struct Sio {
     /// set `event_flag[other_core]`. Value is the receiver core index,
     /// or `None` if no event pending.
     pub pending_fifo_event: Option<usize>,
-    /// Doorbell pending bits — 4 bits per core (§2.5).
+    /// Eight doorbell bits per core (RP2350 DS-4, 3.1.6).
     pub doorbell_pending: [u8; 2],
     /// RISCV_SOFTIRQ register (offset 0x1A0, §3.1, Table 79). Split SET/CLR
     /// register: bits [1:0] (CORE0_SET/CORE1_SET) write-1-to-set; bits [9:8]
@@ -182,7 +187,8 @@ impl Sio {
             // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
             0x100..=0x17F => self.spinlock_read(offset),
             // Doorbells
-            0x188 => self.doorbell_pending[core] as u32, // DOORBELL_IN_SET read
+            0x180 | 0x184 => self.doorbell_pending[1 - core] as u32,
+            0x188 | 0x18C => self.doorbell_pending[core] as u32,
             // RISCV_SOFTIRQ (0x1A0, §3.1): per-core RISC-V SW interrupt flags.
             // Bits [1:0] = {CORE1_SET, CORE0_SET}. Write sets; read returns state.
             0x1A0 => self.riscv_softirq & 0x3,
@@ -201,6 +207,10 @@ impl Sio {
     /// never reach here — see [`Self::read32`] for the Phase 3 Stage 3
     /// split.
     pub fn write32(&mut self, offset: u32, val: u32, core: usize) {
+        if let Some(id) = released_spinlock(offset) {
+            self.spinlock_bits &= !(1u32 << id);
+            trace!(lock_id = id, "spinlock released");
+        }
         match offset {
             // GPIO_OUT: RP2350 offsets (8-byte spacing)
             0x010 => self.gpio_out = val,
@@ -227,12 +237,10 @@ impl Sio {
             // DIV (0x060..0x078) and INTERP (0x080..0x0FC) are per-core
             // state on `PerCoreSio`; intercepted by `CortexM33::bus_write32`
             // and never reach here. (Phase 3 Stage 3 — LLD V7 §6.)
-            // Spinlocks
-            0x100..=0x17F => self.spinlock_write(offset),
-            // Doorbells
-            0x180 => self.doorbell_pending[1 - core] |= (val & 0xF) as u8, // DOORBELL_OUT_SET
-            0x184 => self.doorbell_pending[1 - core] &= !((val & 0xF) as u8), // DOORBELL_OUT_CLR
-            0x18C => self.doorbell_pending[core] &= !((val & 0xF) as u8),  // DOORBELL_IN_CLR
+            0x180 => self.doorbell_pending[1 - core] |= val as u8,
+            0x184 => self.doorbell_pending[1 - core] &= !(val as u8),
+            0x188 => self.doorbell_pending[core] |= val as u8,
+            0x18C => self.doorbell_pending[core] &= !(val as u8),
             // RISCV_SOFTIRQ (0x1A0, §3.1, Table 79): split SET/CLR register.
             // Bits [1:0]  = CORE0_SET/CORE1_SET: write 1 sets the IRQ flag.
             // Bits [9:8]  = CORE0_CLR/CORE1_CLR: write 1 clears the IRQ flag.
@@ -513,14 +521,6 @@ impl Sio {
         }
     }
 
-    /// Write SPINLOCK<N>: release (clear bit N, any value).
-    fn spinlock_write(&mut self, offset: u32) {
-        let n = (offset - 0x100) >> 2;
-        debug_assert!(n < 32);
-        self.spinlock_bits &= !(1u32 << n);
-        trace!(lock_id = n, "spinlock released");
-    }
-
     // Integer divider helpers moved to `core::PerCoreSio` in Phase 3
     // Stage 3 (LLD V7 §6). See `crates/rp2350_emu/src/core/mod.rs`.
 
@@ -683,10 +683,10 @@ mod tests {
     }
 
     #[test]
-    fn doorbell_masks_to_4_bits() {
+    fn doorbells_keep_only_the_low_byte() {
         let mut sio = Sio::new();
-        sio.write32(0x180, 0xFF, 0);
-        assert_eq!(sio.read32(0x188, 1), 0xF); // Only lower 4 bits
+        sio.write32(0x180, 0x1ff, 0);
+        assert_eq!(sio.read32(0x188, 1), 0xff);
     }
 
     // ---- MTIME tests (Stage C2) ----

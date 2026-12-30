@@ -792,8 +792,8 @@ impl WorkerBus {
                 let id = ((reg_offset - 0x100) >> 2) as usize;
                 self.shared.sio.spinlock_claim(id)
             }
-            // DOORBELL_IN_SET read (0x188): current 4-bit doorbell.
-            0x188 => self.shared.sio.doorbell_read(core as usize),
+            0x180 | 0x184 => self.shared.sio.doorbell_read(1 - core as usize),
+            0x188 | 0x18C => self.shared.sio.doorbell_read(core as usize),
             // MTIME registers (0x1A0–0x1BC).
             0x1A0 => self.shared.sio.mtime_ctrl_read(),
             0x1A8 => self.shared.sio.mtime_read() as u32,
@@ -819,6 +819,9 @@ impl WorkerBus {
             addr
         );
 
+        if let Some(id) = crate::sio::released_spinlock(reg_offset) {
+            self.shared.sio.spinlock_release(id);
+        }
         match reg_offset {
             // GPIO_OUT family — 0x010/0x018/0x020/0x028.
             0x010 => self.shared.gpio.write_out(0, val),
@@ -849,25 +852,10 @@ impl WorkerBus {
                     self.shared.atomics.set_event_flag(peer);
                 }
             }
-            // Spinlock release (0x100..=0x17F): any write clears.
-            0x100..=0x17F => {
-                let id = ((reg_offset - 0x100) >> 2) as usize;
-                self.shared.sio.spinlock_release(id);
-            }
-            // DOORBELL_OUT_SET (0x180): set bits on peer.
-            0x180 => {
-                let peer = 1 - (core as usize);
-                self.shared.sio.doorbell_set(peer, val & 0xF);
-            }
-            // DOORBELL_OUT_CLR (0x184): clear bits on peer.
-            0x184 => {
-                let peer = 1 - (core as usize);
-                self.shared.sio.doorbell_clear(peer, val & 0xF);
-            }
-            // DOORBELL_IN_CLR (0x18C): clear bits on self.
-            0x18C => {
-                self.shared.sio.doorbell_clear(core as usize, val & 0xF);
-            }
+            0x180 => self.shared.sio.doorbell_set(1 - core as usize, val),
+            0x184 => self.shared.sio.doorbell_clear(1 - core as usize, val),
+            0x188 => self.shared.sio.doorbell_set(core as usize, val),
+            0x18C => self.shared.sio.doorbell_clear(core as usize, val),
             // MTIME registers (0x1A0–0x1BC).
             0x1A0 => self.shared.sio.mtime_ctrl_write(val),
             0x1A8 => {
@@ -2421,6 +2409,34 @@ mod tests {
             let mut bus = WorkerBus::new(0, shared);
             // FIFO_ST write (W1C).
             bus.write32(0xD000_0050, 0xF, 0);
+        }
+
+        #[test]
+        fn high_sio_writes_match_the_serial_bus() {
+            let mut bus = WorkerBus::new(0, fresh_shared());
+            let mut serial = crate::bus::Bus::new();
+            let base = 0xd000_0000;
+            for (core, offset, value, expected) in [
+                (0, 0x180, 0x183, 0x83),
+                (1, 0x188, 0x40, 0xc3),
+                (1, 0x18c, 3, 0xc0),
+                (0, 0x184, 0x80, 0x40),
+            ] {
+                let lock = base + offset - 0x80;
+                let claim = 1 << ((offset & 0x7f) >> 2);
+                assert_eq!(bus.read32(lock, core), claim);
+                assert_eq!(serial.read32(lock, core), claim);
+                bus.write32(base + offset, value, core);
+                serial.write32(base + offset, value, core);
+                for register in [0x180, 0x184] {
+                    assert_eq!(bus.read32(base + register, 0), expected);
+                    assert_eq!(serial.read32(base + register, 0), expected);
+                    assert_eq!(bus.read32(base + register + 8, 1), expected);
+                    assert_eq!(serial.read32(base + register + 8, 1), expected);
+                }
+                assert_eq!(bus.read32(lock, core), claim);
+                assert_eq!(serial.read32(lock, core), claim);
+            }
         }
 
         #[test]
