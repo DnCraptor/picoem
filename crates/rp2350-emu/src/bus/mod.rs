@@ -307,6 +307,7 @@ pub struct Bus {
     pub(crate) psram_cs: Option<u8>,
     /// 16 KiB 2-way set-associative XIP cache and opt-in CS0/CS1 latency model.
     pub(crate) xip_cache: XipCache,
+    /// XIP streaming reads. Not modelled by the threaded runtime.
     pub(crate) xip_stream: XipStream,
     /// Total cycles of the most recent bus access (for testing/debug).
     pub(crate) last_access_cycles: u32,
