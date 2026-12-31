@@ -1,7 +1,9 @@
 //! QMI memory transfers, RP2350 DS-4 §12.14.2–3. Times are in clk_sys cycles.
 
 use super::xip::XipTimingConfig;
-use crate::peripherals::qmi::{M0_TIMING, M1_TIMING, Qmi};
+use crate::peripherals::qmi::{
+    M0_RFMT, M0_TIMING, M0_WFMT, M1_RFMT, M1_TIMING, M1_WFMT, Qmi, clock_divider, page_break_bytes,
+};
 
 const LINE_BYTES: u32 = 8;
 const WORD_BYTES: u32 = 4;
@@ -48,10 +50,7 @@ struct Window {
 
 impl Window {
     fn decode(reg: u32, read: u32, write: u32) -> Self {
-        let divider = match reg & 255 {
-            0 => 256,
-            d => d,
-        };
+        let divider = clock_divider(reg);
         let half = divider.div_ceil(2);
         let rx_delay = (reg >> 8) & 7;
         Self {
@@ -64,7 +63,7 @@ impl Window {
             deselect: half + (reg >> 12 & 31),
             cooldown: (reg >> 30) * SELECT_UNIT,
             max_select: (reg >> 17 & 63) * SELECT_UNIT,
-            page: [0, 256, 1024, 4096][(reg >> 28 & 3) as usize],
+            page: page_break_bytes(reg),
         }
     }
 
@@ -172,12 +171,12 @@ pub(crate) struct QmiTiming {
 impl QmiTiming {
     pub(super) fn new(qmi: &Qmi, cycle: u64) -> Self {
         let regs = qmi.regs();
-        let windows = [M0_TIMING, M1_TIMING].map(|base| {
-            let i = base as usize / 4;
-            Window::decode(regs[i], regs[i + 1], regs[i + 3])
-        });
+        let reg = |offset: u32| regs[offset as usize / 4];
         Self {
-            windows,
+            windows: [
+                Window::decode(reg(M0_TIMING), reg(M0_RFMT), reg(M0_WFMT)),
+                Window::decode(reg(M1_TIMING), reg(M1_RFMT), reg(M1_WFMT)),
+            ],
             previous: None,
             cycle,
         }
@@ -295,8 +294,8 @@ impl QmiTiming {
 mod tests {
     use super::*;
     use crate::Bus;
+    use crate::peripherals::qmi::QMI_BASE;
 
-    const QMI: u32 = 0x400d_0000;
     const M1_READ: u32 = 0x612aa;
     const M1_WRITE: u32 = 0x12aa;
 
@@ -320,8 +319,8 @@ mod tests {
             (0x492a8, 4, [89, 97, 113, 145]),
             (0x492a8, 11, [239, 261, 305, 393]),
         ] {
-            bus.write32(QMI + M0_TIMING, divider, 0);
-            bus.write32(QMI + 0x10, format, 0);
+            bus.write32(QMI_BASE + M0_TIMING, divider, 0);
+            bus.write32(QMI_BASE + M0_RFMT, format, 0);
             bus.write8(0x1800_0002, 0, 0);
             bus.reset_extra_wait_states();
             bus.read8(0x1400_0000, 0);
@@ -344,8 +343,8 @@ mod tests {
     #[test]
     fn chip_select_recovery_and_transfer_chaining_on_a2() {
         let mut bus = timed_bus();
-        bus.write32(QMI + 0x24, M1_READ, 0);
-        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
+        bus.write32(QMI_BASE + M1_WFMT, M1_WRITE, 0);
         // DWT deltas for isolated, adjacent and repeated word reads and adjacent stores.
         for (reg, cold, adjacent, repeat, stores) in [
             (0x201e_2201, 25, 51, 51, 35),
@@ -355,7 +354,7 @@ mod tests {
             (0x221e_2204, 91, 184, 184, 131),
             (0x219e_2204, 90, 185, 185, 132),
         ] {
-            bus.write32(QMI + M1_TIMING, reg, 0);
+            bus.write32(QMI_BASE + M1_TIMING, reg, 0);
             let timing = bus.xip_cache.qmi.as_mut().unwrap();
             assert_eq!(timing.transfer(Master::Cpu, true, 0, 4, false), cold);
             assert_eq!(
@@ -380,8 +379,8 @@ mod tests {
     #[test]
     fn a2_chaining_stops_at_the_earlier_of_cooldown_and_max_select() {
         let mut bus = timed_bus();
-        bus.write32(QMI + 0x24, M1_READ, 0);
-        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
+        bus.write32(QMI_BASE + M1_WFMT, M1_WRITE, 0);
         // A2 DWT pairs with one independent ADD.W per idle cycle.
         for (reg, write, cutoff) in [
             (0x6000_8004, false, 62),
@@ -396,7 +395,7 @@ mod tests {
             (0xa004_8004, true, 66),
             (0xa002_8002, true, 32),
         ] {
-            bus.write32(QMI + M1_TIMING, reg, 0);
+            bus.write32(QMI_BASE + M1_TIMING, reg, 0);
             let qmi = bus.xip_cache.qmi.as_mut().unwrap();
             let mut second_access = |idle: u32, address| {
                 qmi.end_burst();
@@ -412,8 +411,8 @@ mod tests {
     #[test]
     fn stream_resumes_after_foreground_xip() {
         let mut bus = timed_bus();
-        bus.write32(QMI + 0x24, M1_READ, 0);
-        bus.write32(QMI + M1_TIMING, 0x601e_2201, 0);
+        bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x601e_2201, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         for (idle, next, cycles) in [(4, 4, 15), (8, 4, 11), (4, 0, 33), (8, 0, 29)] {
             qmi.end_burst();
@@ -427,13 +426,13 @@ mod tests {
     #[test]
     fn max_select_at_the_end_of_a_read_preserves_the_bus_hold() {
         let mut bus = timed_bus();
-        bus.write32(QMI + 0x24, M1_READ, 0);
-        bus.write32(QMI + M1_TIMING, 0x6004_8604, 0);
+        bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x6004_8604, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         assert_eq!(qmi.stream_word(true, 0), 92);
         assert_eq!(qmi.stream_word(true, 4), 36);
         assert_eq!(qmi.stream_word(true, 8), 103);
-        bus.write32(QMI + M1_TIMING, 0x6004_8404, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x6004_8404, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         assert_eq!(qmi.transfer(Master::Dma, true, 0, 4, false), 90);
         assert_eq!(qmi.transfer(Master::Dma, true, 4, 4, false), 35);
@@ -443,15 +442,15 @@ mod tests {
     #[test]
     fn adjacent_addresses_need_a_live_burst() {
         let mut bus = timed_bus();
-        bus.write32(QMI + 0x24, M1_READ, 0);
-        bus.write32(QMI + M1_TIMING, 0x601e_2204, 0);
+        bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x601e_2204, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         assert_eq!(qmi.transfer(Master::Cpu, true, 0x3f8, 4, false), 90);
         assert_eq!(qmi.transfer(Master::Cpu, true, 0x3fc, 4, false), 33);
         assert!(qmi.transfer(Master::Cpu, true, 0x400, 4, false) >= 90);
         qmi.cycle += 1024;
         assert_eq!(qmi.transfer(Master::Cpu, true, 0x404, 4, false), 90);
-        bus.write32(QMI + M1_TIMING, 0x6002_2204, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x6002_2204, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         assert_eq!(qmi.transfer(Master::Cpu, true, 0, 4, false), 90);
         assert!(qmi.transfer(Master::Cpu, true, 4, 4, false) >= 90);
@@ -460,21 +459,21 @@ mod tests {
     #[test]
     fn zero_divider_and_dtr_keep_distinct_phase_lengths() {
         let mut bus = timed_bus();
-        bus.write32(QMI + M1_TIMING, 0, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0, 0);
         assert_eq!(
             bus.xip_cache.timing.cs1_read_miss_cycles,
             96 * 256 - 128 + 3
         );
-        bus.write32(QMI + M1_TIMING, 0x201e_2201, 0);
-        bus.write32(QMI + 0x24, 1 << 28 | M1_READ, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x201e_2201, 0);
+        bus.write32(QMI_BASE + M1_RFMT, 1 << 28 | M1_READ, 0);
         assert_eq!(bus.xip_cache.timing.cs1_uncached_read_cycles, 33);
-        bus.write32(QMI + 0x2c, M1_WRITE, 0);
+        bus.write32(QMI_BASE + M1_WFMT, M1_WRITE, 0);
         assert_eq!(bus.xip_cache.timing.cs1_uncached_write_cycles, 15);
-        bus.write32(QMI + 0x202c, 1 << 28, 0);
+        bus.write32(QMI_BASE + 0x2000 + M1_WFMT, 1 << 28, 0);
         assert_eq!(bus.xip_cache.timing.cs1_uncached_write_cycles, 17);
-        bus.write8(QMI + 0x21, 0x12, 0);
-        assert_eq!(bus.read32(QMI + M1_TIMING, 0), 0x1212_1212);
-        bus.write16(QMI + 0x26, 0x9284, 0);
-        assert_eq!(bus.read32(QMI + 0x24, 0), 0x1004_9284);
+        bus.write8(QMI_BASE + M1_TIMING + 1, 0x12, 0);
+        assert_eq!(bus.read32(QMI_BASE + M1_TIMING, 0), 0x1212_1212);
+        bus.write16(QMI_BASE + M1_RFMT + 2, 0x9284, 0);
+        assert_eq!(bus.read32(QMI_BASE + M1_RFMT, 0), 0x1004_9284);
     }
 }

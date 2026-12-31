@@ -10,6 +10,7 @@
 //! enables external-memory latency modeling.
 
 use super::qmi_timing::{Master, QmiTiming};
+use crate::peripherals::qmi::{clock_divider, page_break_bytes};
 use std::sync::OnceLock;
 
 /// XIP_CTRL peripheral base address (RP2350 datasheet §4.4.5).
@@ -82,18 +83,10 @@ impl XipTimingConfig {
     /// `auto_qmi_timing` to track the actual formats and time between transfers.
     pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
         let decode = |reg: u32| -> (u32, u32, u32, u32, bool) {
-            let clkdiv = match reg & 0xFF {
-                0 => 256,
-                d => d,
-            };
-            let rxdelay_sys = (((reg >> 8) & 0x7) + 1) / 2;
-            let min_deselect_sys = ((reg >> 12) & 0x1F) + 1;
-            let pagebreak = match (reg >> 28) & 0x3 {
-                1 => 256,
-                2 => 1024,
-                3 => 4096,
-                _ => 0,
-            };
+            let clkdiv = clock_divider(reg);
+            let rxdelay_sys = ((reg >> 8) & 7).div_ceil(2);
+            let min_deselect_sys = ((reg >> 12) & 0x1f) + 1;
+            let pagebreak = page_break_bytes(reg);
             let cooldown = ((reg >> 30) & 0x3) != 0;
             (clkdiv, rxdelay_sys, min_deselect_sys, pagebreak, cooldown)
         };

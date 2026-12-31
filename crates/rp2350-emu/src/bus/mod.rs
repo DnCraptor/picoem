@@ -43,7 +43,7 @@ use crate::peripherals::pads_bank0::{PADS_BANK0_BASE, PadsBank0Regs};
 use crate::peripherals::powman::{POWMAN_BASE, PowmanRegs};
 use crate::peripherals::psm::{PSM_BASE, Psm};
 use crate::peripherals::pwm::{PWM_BASE, PwmRegs};
-use crate::peripherals::qmi::Qmi;
+use crate::peripherals::qmi::{QMI_BASE, Qmi};
 use crate::peripherals::sha256::{SHA256_BASE, Sha256Regs};
 use crate::peripherals::spi::{SPI0_BASE, SPI1_BASE, SpiRegs};
 use crate::peripherals::ticks::{TICKS_BASE, TicksRegs};
@@ -2097,7 +2097,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -2327,7 +2327,7 @@ impl Bus {
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
                         }
-                        0x400D_0000 => {
+                        QMI_BASE => {
                             self.qmi_write(
                                 word_offset_for_narrow,
                                 u32::from(val) * 0x0101_0101,
@@ -2837,7 +2837,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -3073,7 +3073,7 @@ impl Bus {
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
                         }
-                        0x400D_0000 => {
+                        QMI_BASE => {
                             self.qmi_write(
                                 word_offset_for_narrow,
                                 u32::from(val) * 0x0001_0001,
@@ -3466,7 +3466,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -3612,7 +3612,7 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
-                        0x400D_0000 => self.qmi_write(offset, val, alias),
+                        QMI_BASE => self.qmi_write(offset, val, alias),
                         BOOTRAM_BASE => self.bootram.write32(offset, val, alias),
                         XIP_CTRL_BASE => self.write_xip_control(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),

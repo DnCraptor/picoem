@@ -181,6 +181,7 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peripherals::qmi::{M1_RFMT, M1_TIMING, QMI_BASE};
     use crate::bus::{RESET_DMA, XIP_CTRL_BASE, XipTimingConfig};
     use crate::dma::DMA_BASE;
     use crate::dreq::DREQ_XIP_STREAM;
@@ -264,9 +265,9 @@ mod tests {
             auto_qmi_timing: true,
             ..Default::default()
         });
-        bus.write32(0x400d_0024, 0x612aa, 0);
+        bus.write32(QMI_BASE + M1_RFMT, 0x612aa, 0);
         for (reg, next) in [(0x4000_8604, 36), (0x6002_8604, 102)] {
-            bus.write32(0x400d_0020, reg, 0);
+            bus.write32(QMI_BASE + M1_TIMING, reg, 0);
             start(&mut bus, 0x1100_0000, 2);
             bus.tick_peripherals(95);
             assert!(!bus.dreq(DREQ_XIP_STREAM));

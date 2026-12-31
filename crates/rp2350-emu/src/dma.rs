@@ -1159,6 +1159,7 @@ mod tests {
     //! Phase 3 DMA tests (HLD V5 §5.6).
 
     use super::*;
+    use crate::peripherals::qmi::{M1_RFMT, M1_TIMING, QMI_BASE};
 
     // ----------------------------------------------------------------
     // Unit tests — field decoding & apply_ring
@@ -1322,8 +1323,8 @@ mod tests {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.attach_psram(4096);
-        bus.write32(0x400d_0020, 0x201e_2201, 0);
-        bus.write32(0x400d_0024, 0x612aa, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x201e_2201, 0);
+        bus.write32(QMI_BASE + M1_RFMT, 0x612aa, 0);
         bus.set_xip_timing(crate::XipTimingConfig {
             auto_qmi_timing: true,
             ..Default::default()
@@ -1430,7 +1431,7 @@ mod tests {
             bus.write32(ch1 + CH_TRANS_COUNT, 1, 0);
             let ctrl = make_ctrl(true, 2, false, false, DREQ_FORCE, 1, 0, false);
             bus.write32(ch1 + CH_AL1_CTRL, ctrl, 0);
-            start_word(&mut bus, SRC, 0x400d_0020, DREQ_FORCE, 1);
+            start_word(&mut bus, SRC, QMI_BASE + M1_TIMING, DREQ_FORCE, 1);
             bus
         };
         let mut stepped = start();

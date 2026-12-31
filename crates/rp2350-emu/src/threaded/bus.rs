@@ -48,6 +48,7 @@ use crate::peripherals::i2c::I2C0_BASE;
 use crate::peripherals::io_bank0::IO_BANK0_BASE;
 use crate::peripherals::pads_bank0::PADS_BANK0_BASE;
 use crate::peripherals::pwm::PWM_BASE;
+use crate::peripherals::qmi::QMI_BASE;
 use crate::peripherals::spi::SPI0_BASE;
 use crate::peripherals::ticks::TICKS_BASE;
 use crate::peripherals::timer::{TIMER0_BASE, TIMER1_BASE};
@@ -206,7 +207,7 @@ impl WorkerBus {
                 .lock()
                 .unwrap()
                 .resets_read(offset),
-            0x400D_0000 => self.shared.peripherals.qmi.lock().unwrap().qmi_read(offset),
+            QMI_BASE => self.shared.peripherals.qmi.lock().unwrap().qmi_read(offset),
             0x4000_0000 => crate::bus::peripherals::sysinfo_read(offset),
 
             TIMER0_BASE => self
@@ -359,7 +360,7 @@ impl WorkerBus {
                     apb.pads_bank0.reset_registers();
                 }
             }
-            0x400D_0000 => self
+            QMI_BASE => self
                 .shared
                 .peripherals
                 .qmi
