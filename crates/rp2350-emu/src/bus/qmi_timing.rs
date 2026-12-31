@@ -127,7 +127,7 @@ impl Window {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Master {
+pub(super) enum Master {
     Cpu,
     Dma,
     Stream,
@@ -167,7 +167,6 @@ pub(crate) struct QmiTiming {
     windows: [Window; 2],
     previous: Option<Burst>,
     pub(crate) cycle: u64,
-    pub(super) dma: bool,
 }
 
 impl QmiTiming {
@@ -181,7 +180,6 @@ impl QmiTiming {
             windows,
             previous: None,
             cycle,
-            dma: false,
         }
     }
 
@@ -215,16 +213,11 @@ impl QmiTiming {
         self.previous = None;
     }
 
-    pub(super) fn wait(&mut self, cs1: bool, address: u32, bytes: u32, write: bool) -> u32 {
-        let master = if self.dma { Master::Dma } else { Master::Cpu };
-        self.transfer(master, cs1, address, bytes, write)
-    }
-
     pub(super) fn stream_word(&mut self, cs1: bool, address: u32) -> u32 {
         self.transfer(Master::Stream, cs1, address, WORD_BYTES, false)
     }
 
-    fn transfer(
+    pub(super) fn transfer(
         &mut self,
         master: Master,
         cs1: bool,
@@ -364,16 +357,21 @@ mod tests {
         ] {
             bus.write32(QMI + M1_TIMING, reg, 0);
             let timing = bus.xip_cache.qmi.as_mut().unwrap();
-            assert_eq!(timing.wait(true, 0, 4, false), cold);
-            assert_eq!(cold + timing.wait(true, 4, 4, false), adjacent);
+            assert_eq!(timing.transfer(Master::Cpu, true, 0, 4, false), cold);
+            assert_eq!(
+                cold + timing.transfer(Master::Cpu, true, 4, 4, false),
+                adjacent
+            );
             timing.end_burst();
             assert_eq!(
-                timing.wait(true, 0, 4, false) + timing.wait(true, 0, 4, false),
+                timing.transfer(Master::Cpu, true, 0, 4, false)
+                    + timing.transfer(Master::Cpu, true, 0, 4, false),
                 repeat
             );
             timing.end_burst();
             assert_eq!(
-                timing.wait(true, 0, 4, true) + timing.wait(true, 4, 4, true),
+                timing.transfer(Master::Cpu, true, 0, 4, true)
+                    + timing.transfer(Master::Cpu, true, 4, 4, true),
                 stores
             );
         }
@@ -402,9 +400,9 @@ mod tests {
             let qmi = bus.xip_cache.qmi.as_mut().unwrap();
             let mut second_access = |idle: u32, address| {
                 qmi.end_burst();
-                let first = qmi.wait(true, 0, 4, write);
+                let first = qmi.transfer(Master::Cpu, true, 0, 4, write);
                 qmi.cycle += u64::from(first + 2 + idle);
-                qmi.wait(true, address, 4, write)
+                qmi.transfer(Master::Cpu, true, address, 4, write)
             };
             assert!(second_access(cutoff - 1, 4) < second_access(cutoff - 1, 0));
             assert_eq!(second_access(cutoff, 4), second_access(cutoff, 0));
@@ -420,7 +418,7 @@ mod tests {
         for (idle, next, cycles) in [(4, 4, 15), (8, 4, 11), (4, 0, 33), (8, 0, 29)] {
             qmi.end_burst();
             qmi.cycle = 0;
-            assert_eq!(qmi.wait(true, 0, 4, false), 25);
+            assert_eq!(qmi.transfer(Master::Cpu, true, 0, 4, false), 25);
             qmi.cycle = 27 + idle;
             assert_eq!(qmi.stream_word(true, next), cycles);
         }
@@ -437,10 +435,9 @@ mod tests {
         assert_eq!(qmi.stream_word(true, 8), 103);
         bus.write32(QMI + M1_TIMING, 0x6004_8404, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
-        qmi.dma = true;
-        assert_eq!(qmi.wait(true, 0, 4, false), 90);
-        assert_eq!(qmi.wait(true, 4, 4, false), 35);
-        assert_eq!(qmi.wait(true, 8, 4, false), 102);
+        assert_eq!(qmi.transfer(Master::Dma, true, 0, 4, false), 90);
+        assert_eq!(qmi.transfer(Master::Dma, true, 4, 4, false), 35);
+        assert_eq!(qmi.transfer(Master::Dma, true, 8, 4, false), 102);
     }
 
     #[test]
@@ -449,15 +446,15 @@ mod tests {
         bus.write32(QMI + 0x24, M1_READ, 0);
         bus.write32(QMI + M1_TIMING, 0x601e_2204, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
-        assert_eq!(qmi.wait(true, 0x3f8, 4, false), 90);
-        assert_eq!(qmi.wait(true, 0x3fc, 4, false), 33);
-        assert!(qmi.wait(true, 0x400, 4, false) >= 90);
+        assert_eq!(qmi.transfer(Master::Cpu, true, 0x3f8, 4, false), 90);
+        assert_eq!(qmi.transfer(Master::Cpu, true, 0x3fc, 4, false), 33);
+        assert!(qmi.transfer(Master::Cpu, true, 0x400, 4, false) >= 90);
         qmi.cycle += 1024;
-        assert_eq!(qmi.wait(true, 0x404, 4, false), 90);
+        assert_eq!(qmi.transfer(Master::Cpu, true, 0x404, 4, false), 90);
         bus.write32(QMI + M1_TIMING, 0x6002_2204, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
-        assert_eq!(qmi.wait(true, 0, 4, false), 90);
-        assert!(qmi.wait(true, 4, 4, false) >= 90);
+        assert_eq!(qmi.transfer(Master::Cpu, true, 0, 4, false), 90);
+        assert!(qmi.transfer(Master::Cpu, true, 4, 4, false) >= 90);
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod ppb;
 mod qmi_timing;
 mod stream;
 pub mod xip;
+use qmi_timing::Master;
 use stream::{XIP_AUX_BASE, XipStream};
 
 pub use self::xip::{XIP_CTRL_BASE, XipCache, XipTimingConfig};
@@ -312,8 +313,6 @@ pub struct Bus {
     /// Accumulated extra wait states beyond 1-cycle baseline during current instruction.
     /// Reset by decode_execute before dispatch, added to cycle count after.
     pub(crate) extra_wait_states: u32,
-    /// Set while the DMA issues transfers through the bus.
-    pub(crate) dma_active: bool,
     /// End offset and direction of the last DMA access to uncached CS1 PSRAM.
     pub(crate) dma_cs1_run: Option<(u32, bool)>,
     /// CS1 cycles the DMA has consumed since the last `take_dma_wait_cycles`.
@@ -633,7 +632,6 @@ impl Bus {
             xip_stream: XipStream::default(),
             last_access_cycles: 0,
             extra_wait_states: 0,
-            dma_active: false,
             dma_cs1_run: None,
             dma_wait_cycles: 0,
             peripheral_regs: HashMap::new(),
@@ -1668,13 +1666,10 @@ impl Bus {
         cached: bool,
         command: u32,
     ) -> u32 {
-        if !self.xip_cache.timing.enabled {
-            return 0;
-        }
-        if self.xip_cache.qmi.is_some() {
+        if !self.xip_cache.timing.enabled || self.xip_cache.qmi.is_some() {
             return command;
         }
-        if !self.dma_active || cached {
+        if self.xip_cache.master != Master::Dma || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
             }
@@ -3769,16 +3764,9 @@ impl Bus {
     pub(crate) fn tick_dma_n(&mut self, clocks: u32) {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
-        self.dma_active = true;
-        if let Some(qmi) = &mut self.xip_cache.qmi {
-            qmi.cycle = self.master_cycle;
-            qmi.dma = true;
-        }
+        self.xip_cache.master = Master::Dma;
         dma.tick_n(clocks, self);
-        self.dma_active = false;
-        if let Some(qmi) = &mut self.xip_cache.qmi {
-            qmi.dma = false;
-        }
+        self.xip_cache.master = Master::Cpu;
         dma.route_irqs(&self.atomics);
         self.dma = dma;
         // The cores keep running during these waits, so the clock takes them, not the current instruction.

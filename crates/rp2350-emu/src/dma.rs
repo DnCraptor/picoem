@@ -1417,6 +1417,41 @@ mod tests {
     }
 
     #[test]
+    fn chained_qmi_update_takes_the_same_clocks_in_a_batch() {
+        const SRC: u32 = 0x2000_0100;
+        const DST: u32 = 0x2000_1000;
+        let start = || {
+            let mut bus = timed_dma();
+            bus.psram_mut()[0] = 42;
+            bus.write32(SRC, 0x601e_2202, 0);
+            let ch1 = DMA_BASE + 0x40;
+            bus.write32(ch1 + CH_READ_ADDR, 0x1500_0000, 0);
+            bus.write32(ch1 + CH_WRITE_ADDR, DST, 0);
+            bus.write32(ch1 + CH_TRANS_COUNT, 1, 0);
+            let ctrl = make_ctrl(true, 2, false, false, DREQ_FORCE, 1, 0, false);
+            bus.write32(ch1 + CH_AL1_CTRL, ctrl, 0);
+            start_word(&mut bus, SRC, 0x400d_0020, DREQ_FORCE, 1);
+            bus
+        };
+        let mut stepped = start();
+        let mut batched = start();
+        let last_clock = (0..128)
+            .find(|&clock| {
+                stepped.master_cycle = clock;
+                stepped.tick_dma();
+                stepped.dma.intr() == 0b11
+            })
+            .expect("chained DMA did not finish");
+        assert_eq!(stepped.read32(DST, 0), 42);
+        batched.tick_dma_n(last_clock as u32);
+        assert_eq!(batched.dma.intr(), 0b01);
+        assert_eq!(batched.read32(DST, 0), 0);
+        batched.tick_dma();
+        assert_eq!(batched.dma.intr(), 0b11);
+        assert_eq!(batched.read32(DST, 0), 42);
+    }
+
+    #[test]
     fn reset_cancels_a_pending_qmi_read() {
         let mut bus = timed_dma();
         bus.psram_mut()[0] = 42;

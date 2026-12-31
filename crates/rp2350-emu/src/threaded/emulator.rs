@@ -223,7 +223,6 @@ impl ThreadedEmulator {
             master_cycle,
             last_access_cycles: _,
             extra_wait_states: _,
-            dma_active: _,
             dma_cs1_run: _,
             dma_wait_cycles: _,
             burst_mode: _,
