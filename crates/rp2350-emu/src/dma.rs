@@ -676,6 +676,12 @@ impl Dma {
         ch.trans_count = ch.trans_count_reload;
         ch.busy = ch.trans_count & TRANS_COUNT_MASK != 0;
         if ch.busy {
+            if ch.treq_sel() <= DREQ_PIO2_RX3 {
+                // The CPU or another channel may have served the requests seen
+                // while this one was idle. Count what the FIFO holds now.
+                self.credits[ch_idx] = 0;
+                self.pio_available[ch_idx] = 0;
+            }
             self.starting |= 1 << ch_idx;
         }
     }
@@ -2724,6 +2730,42 @@ mod tests {
             bus.write32(DMA_BASE + REG_CHAN_ABORT, 1, 0);
             assert_eq!(snapshot(&mut bus), (0, 0, ctrl | CTRL_EN, two));
         }
+    }
+
+    #[test]
+    fn pio_rx_words_read_by_the_cpu_leave_no_credits_for_the_next_start() {
+        let mut bus = Bus::new();
+        release_dma(&mut bus);
+        let ctrl = make_ctrl(true, 2, false, true, 4, 0, 0, false);
+        let start = |bus: &mut Bus, count: u32| {
+            bus.write32(DMA_BASE + CH_READ_ADDR, 0x5020_0020, 0);
+            bus.write32(DMA_BASE + CH_WRITE_ADDR, 0x2000_0200, 0);
+            bus.write32(DMA_BASE + CH_TRANS_COUNT, count, 0);
+            bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+        };
+        start(&mut bus, 1);
+        assert!(bus.pio[0].push_rx(0, 1));
+        bus.tick_peripherals(8);
+        assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+
+        // The channel is idle, and the CPU reads the FIFO.
+        for word in 0..10 {
+            assert!(bus.pio[0].push_rx(0, word));
+            bus.tick_peripherals(8);
+            assert_eq!(bus.read32(0x5020_0020, 0), word);
+            bus.tick_peripherals(8);
+        }
+
+        start(&mut bus, 2);
+        bus.tick_peripherals(8);
+        assert_eq!(bus.read32(DMA_BASE + CH_TRANS_COUNT, 0), 2);
+        for word in [0x55, 0xaa] {
+            assert!(bus.pio[0].push_rx(0, word));
+            bus.tick_peripherals(8);
+        }
+        assert_eq!(bus.read32(DMA_BASE + CH_CTRL_TRIG, 0) & CTRL_BUSY, 0);
+        assert_eq!(bus.read32(0x2000_0200, 0), 0x55);
+        assert_eq!(bus.read32(0x2000_0204, 0), 0xaa);
     }
 
     #[test]
