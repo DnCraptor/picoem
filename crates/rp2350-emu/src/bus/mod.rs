@@ -1348,6 +1348,73 @@ impl Bus {
         self.peripheral_regs.insert(SCB_HFSR_ADDR, value);
     }
 
+    pub(crate) fn reset_devices(&mut self, elapsed_cycles: u64) {
+        self.atomics.reset();
+        self.clear_warned_addrs();
+        self.master_cycle = 0;
+        self.pll_sys_lock_at_cycle = None;
+        self.pll_usb_lock_at_cycle = None;
+        self.seed_post_bootrom_clocks();
+
+        if self.watchdog_reboot_pending() {
+            self.watchdog.watchdog_reset();
+            for uart in &mut self.uart {
+                uart.reset();
+            }
+            for spi in &mut self.spi {
+                spi.reset();
+            }
+            for i2c in &mut self.i2c {
+                i2c.reset();
+            }
+            self.adc.reset();
+            self.pwm.reset();
+            self.psm = Psm::new();
+            self.xip_stream = XipStream::default();
+            self.qmi.reset_controller(elapsed_cycles);
+            self.xip_cache.reset_control();
+            if self.xip_cache.timing.auto_qmi_timing {
+                self.sync_xip_timing_from_qmi();
+            }
+        } else {
+            // Only a host reset releases the external inputs.
+            self.watchdog.post_reset();
+            self.gpio_external_in.store(0, Ordering::Relaxed);
+            self.gpio_external_mask = 0;
+            self.gpio_external_in_hi.store(0, Ordering::Relaxed);
+            self.gpio_external_mask_hi = 0;
+            self.gpio_wired = 0;
+            self.gpio_wired_level = 0;
+        }
+        self.clear_watchdog_reset();
+
+        self.resets_state = RESETS_POST_BOOTROM;
+        self.sha256.reset();
+        self.hstx.reset();
+        self.usbctrl.reset();
+        self.glitch.reset();
+        self.powman.reset();
+        self.ticks.reset();
+        self.timer0.reset();
+        self.timer1.reset();
+        self.dma.reset();
+        self.dma_wait_cycles = 0;
+        self.dma_cs1_run = None;
+        self.sio.reset();
+        for block in &mut self.pio {
+            block.reset();
+        }
+        self.io_bank0.reset();
+        self.pads_bank0.reset();
+        self.update_psram_cs();
+        self.update_gpio();
+
+        self.pending_cache_invalidations.clear();
+        self.pending_invalidation_regions = 0;
+        self.reset_xip_cache();
+        self.xip_cache.reset_counters();
+    }
+
     /// Request a system-wide watchdog reset (HLD V5 §7.D.3). Called by
     /// the watchdog on a timeout or software trigger.
     pub fn set_watchdog_reset(&mut self) {

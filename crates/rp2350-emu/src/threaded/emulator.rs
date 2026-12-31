@@ -2281,7 +2281,7 @@ mod tests {
         emu.bus.pio[1].write32(0x0D0, shiftctrl, 0);
         emu.bus.pio[1].write32(0x000, 0x1, 0);
         emu.bus.set_gpio_external_in_hi(1 << 2, 1 << 2);
-        emu.update_gpio();
+        emu.bus.update_gpio();
 
         let mut threaded = ThreadedEmulator::from_emulator(emu);
         threaded.shared.atomics.set_halted(0);

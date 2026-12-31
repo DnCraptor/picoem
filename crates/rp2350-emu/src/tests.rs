@@ -14137,7 +14137,7 @@ mod stage2_bus_coverage {
         emu.bus.write32(RESETS_CLR, u32::MAX, 0);
         let pad = |pin: u32| PADS_BANK0_BASE + 4 + pin * 4;
         let pin = |emu: &mut crate::Emulator, n: u32| {
-            emu.update_gpio();
+            emu.bus.update_gpio();
             let base = if n < 32 { 0xD000_0004 } else { 0xD000_0008 };
             emu.bus.read32(base, 0) >> (n % 32) & 1
         };
@@ -14721,10 +14721,10 @@ mod stage2_bus_coverage {
         assert_eq!(emu.bus.read32(0x2000_0100, 0), 0x1234_5678);
         assert_eq!(emu.bus.read32(0x400d_0020, 0), 0x4000_0004);
         assert_eq!(emu.bus.psram()[4], 31);
-        emu.update_gpio();
         assert!(emu.gpio_read(46));
         assert_eq!(&emu.flash()[..4], &[1, 2, 3, 4]);
         emu.reset();
+        assert!(!emu.gpio_read(46));
         assert_eq!(emu.bus.read32(WATCHDOG_BASE + 8, 0), 0);
     }
 

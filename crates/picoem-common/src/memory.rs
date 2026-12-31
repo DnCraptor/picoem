@@ -61,6 +61,10 @@ impl Memory {
         self.rom[..len].copy_from_slice(&data[..len]);
     }
 
+    pub fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+
     pub fn rom_read8(&self, offset: u32) -> u8 {
         self.rom.get(offset as usize).copied().unwrap_or(0)
     }

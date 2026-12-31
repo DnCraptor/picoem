@@ -67,13 +67,7 @@ impl Bus {
 
     pub(crate) fn resets_write(&mut self, offset: u32, val: u32, alias: u32) {
         if offset == 0x000 {
-            self.resets_state = match alias {
-                0 => val,
-                1 => self.resets_state ^ val,
-                2 => self.resets_state | val,
-                3 => self.resets_state & !val,
-                _ => unreachable!(),
-            };
+            crate::peripherals::apply_alias_rmw(&mut self.resets_state, val, alias);
             for (index, block) in self.pio.iter_mut().enumerate() {
                 if self.resets_state & (1 << (super::RESET_PIO0 + index as u8)) != 0 {
                     block.reset();

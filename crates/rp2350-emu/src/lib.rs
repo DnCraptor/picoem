@@ -461,154 +461,29 @@ impl Emulator {
         }
     }
 
-    /// Reset the emulator: load SP from ROM word 0, PC from ROM word 1.
-    /// Both cores boot from the reset vector.
+    /// Reset both cores and the peripheral state. Keep the loaded memory.
     pub fn reset(&mut self) {
-        let initial_sp = self.bus.memory.rom_read32(0);
-        let reset_vector = self.bus.memory.rom_read32(4);
-
-        // Boot both cores from reset vector. Phase 3 Stage 1 (Arm arm):
-        // cores share a single `CoreAtomics` with Bus. Rebuilding the
-        // cores must reuse the existing Arc so post-reset asserts land
-        // on the same state the Bus sees.
-        let atomics = Arc::clone(&self.bus.atomics);
-        // Bootrom hook PCs are derived from the loaded ROM bytes.
-        // `CortexM33::new` clears the fields, so re-resolve here from
-        // the live `Memory` so the hook survives `reset`. HLD V5
-        // §"Component 3 — Soft-reboot / reload".
-        let (hook_s, hook_ns) = {
-            // Read the first 32 KB of ROM into a scratch buffer; the
-            // resolver only needs offsets 0x14 and ≥0x7cd4.
-            let mut rom_bytes = vec![0u8; crate::memory::ROM_SIZE];
-            for (i, b) in rom_bytes.iter_mut().enumerate() {
-                *b = self.bus.memory.rom_read8(i as u32);
-            }
-            bootrom_hooks::resolve_bootrom_hooks(&rom_bytes, b"RB")
-        };
         match &mut self.cores {
-            Cores::Arm(arm) => {
-                for i in 0..2 {
-                    arm[i] = CortexM33::new(i as u8, Arc::clone(&atomics));
-                    arm[i].regs.msp = initial_sp;
-                    arm[i].regs.r[13] = initial_sp;
-                    arm[i].regs.set_pc(reset_vector & !1);
-                    arm[i].regs.xpsr = 1 << 24; // Thumb bit (XPSR_T)
-                    arm[i].bootrom_reboot_hook_pc_s = hook_s;
-                    arm[i].bootrom_reboot_hook_pc_ns = hook_ns;
+            Cores::Arm(cores) => {
+                let initial_sp = self.bus.memory.rom_read32(0);
+                let reset_vector = self.bus.memory.rom_read32(4);
+                for (index, core) in cores.iter_mut().enumerate() {
+                    *core = CortexM33::new(index as u8, Arc::clone(&self.bus.atomics));
+                    core.regs.msp = initial_sp;
+                    core.regs.r[13] = initial_sp;
+                    core.regs.set_pc(reset_vector & !1);
+                    core.regs.xpsr = 1 << 24; // Thumb
                 }
+                self.install_reboot_hooks();
             }
-            Cores::RiscV(cs) => {
-                // HLD §4.3: each hart resets to its §4.3 power-on state
-                // (pc = 0x2000_0000, CSRs zeroed except mtvec / mcountinhibit,
-                // hart_id preserved). Shared bus state resets below, identical
-                // to the Arm arm.
-                for i in 0..2 {
-                    cs[i].reset();
+            Cores::RiscV(cores) => {
+                for core in cores.iter_mut() {
+                    core.reset();
                 }
             }
         }
-
-        // Clear the shared atomic state — halted / WFE / event_flag /
-        // irq_pending / RCP / bus-fault. Replaces the per-core clears
-        // that pre-Stage-1 touched the now-deleted Bus fields.
-        atomics.reset();
-        self.bus.clear_warned_addrs();
-        let watchdog_reset = self.bus.watchdog_reboot_pending();
-        if watchdog_reset {
-            self.bus.watchdog.watchdog_reset();
-            for uart in &mut self.bus.uart {
-                uart.reset();
-            }
-            for spi in &mut self.bus.spi {
-                spi.reset();
-            }
-            for i2c in &mut self.bus.i2c {
-                i2c.reset();
-            }
-            self.bus.adc.reset();
-            self.bus.pwm.reset();
-            self.bus.psm = crate::peripherals::psm::Psm::new();
-            self.bus.xip_stream = Default::default();
-            self.bus.qmi.reset_controller(self.clock.cycles);
-            self.bus.xip_cache.reset_control();
-            if self.bus.xip_cache.timing.auto_qmi_timing {
-                self.bus.sync_xip_timing_from_qmi();
-            }
-        } else {
-            self.bus.watchdog.post_reset();
-        }
-        self.bus.clear_watchdog_reset();
-        // SHA-256 accumulator quiesces on reset (HLD V5 §7.D.6). OTP
-        // fuse state and TRNG counter intentionally persist across reset
-        // — OTP is physical silicon state, and a persistent counter still
-        // yields a unique sequence post-reset.
-        self.bus.sha256.reset();
-        self.bus.hstx.reset();
-        self.bus.usbctrl.reset();
-        // GLITCH_DETECTOR quiesces on warm reset (pico-sdk
-        // `glitch_detector.h`): ARM returns to `ARM_RESET = 0x5bad` and
-        // other registers return to 0. Re-seeds the backing HashMap via
-        // `Self::new()`.
-        self.bus.glitch.reset();
-        // POWMAN quiesces on warm reset — COUNT/MATCH/TIMER/INTR all
-        // return to post-power-on zero. Mirrors the Stage 3
-        // GLITCH_DETECTOR pattern.
-        self.bus.powman.reset();
-        // Threading: PPB is per-core (not on the bus); the `cs[i].reset()`
-        // / `CortexM33::new` path above already resets both cores' PPBs.
-        self.bus.resets_state = crate::bus::RESETS_POST_BOOTROM;
-        self.bus.ticks.reset();
-        self.bus.timer0.reset();
-        self.bus.timer1.reset();
-        self.bus.sio.reset();
-        self.bus.dma.reset();
-        self.bus.dma_wait_cycles = 0;
-        self.bus.dma_cs1_run = None;
-        self.bus.io_bank0.reset();
-        self.bus.pads_bank0.reset();
-        self.bus.update_psram_cs();
-        for pio in &mut self.bus.pio {
-            pio.reset();
-        }
-        self.bus.gpio_in.store(0, Ordering::Relaxed);
-        self.bus.gpio_in_hi.store(0, Ordering::Relaxed);
-        // A software reboot leaves external wiring and attached devices in place.
-        if !watchdog_reset {
-            self.bus.gpio_external_in.store(0, Ordering::Relaxed);
-            self.bus.gpio_external_mask = 0;
-            self.bus.gpio_external_in_hi.store(0, Ordering::Relaxed);
-            self.bus.gpio_external_mask_hi = 0;
-            self.bus.gpio_wired = 0;
-            self.bus.gpio_wired_level = 0;
-        }
-
-        // Drop PLL lock-arm state so a post-reset power-up re-arms the
-        // counter against the freshly-zeroed master cycle. Mirrors the
-        // rp2040_emu reset path.
-        self.bus.master_cycle = 0;
-        self.bus.pll_sys_lock_at_cycle = None;
-        self.bus.pll_usb_lock_at_cycle = None;
-
-        // Fresh `CortexM33::new` above already produces empty decode
-        // caches; clear any dirty-range state the old Bus was
-        // carrying so it doesn't leak into the next step.
-        self.bus.pending_cache_invalidations.clear();
-        self.bus.pending_invalidation_regions = 0;
-        self.bus.reset_xip_cache();
-        self.bus.xip_cache.reset_counters();
-
-        // Reset clock. The authoritative sys_clk_hz lives on Bus's
-        // clock tree (see bus/clocks.rs), so nothing to preserve here.
+        self.bus.reset_devices(self.clock.cycles);
         self.clock = Clock { cycles: 0 };
-
-        // HLD V5 §5.7: post-bootrom clock tree. firmware running via
-        // `load_image` bypasses the bootrom, so scenarios see the
-        // pico-sdk post-`runtime_init_clocks` state (clk_sys = 150 MHz,
-        // clk_ref = 12 MHz, clk_peri = clk_sys).
-        self.bus.seed_post_bootrom_clocks();
-
-        // Bootrom hook latch — clear so a post-reset run doesn't see
-        // a stale `shutdown_requested` from the prior life.
         self.shutdown_requested = false;
     }
 
@@ -631,50 +506,25 @@ impl Emulator {
         }
     }
 
-    /// Load the bootrom (32 kB at address 0x00000000). Also invalidates
-    /// the ROM-region decode-cache entries on both cores — the bytes
-    /// have been replaced wholesale. SRAM / XIP slots are preserved.
-    ///
-    /// Bootrom mask-ROM hook PCs (HLD V5 §"Component 3") are recomputed
-    /// from the freshly-loaded bytes and written into both cores'
-    /// `bootrom_reboot_hook_pc_s` / `_pc_ns` fields. Soft-reboot
-    /// scenarios that re-call this function get fresh hook PCs.
-    ///
-    /// **Mid-run reload caveat (threaded mode).** In Threaded mode each
-    /// `CortexM33` is moved by value into a worker thread at spawn
-    /// (`threaded::core_worker_body`); a mid-run reload would not
-    /// reach the worker-owned core. The current `Emulator` API has no
-    /// "join workers, reload, respawn" entry point — mid-run reload is
-    /// not a supported use case. The pre-spawn population path (call
-    /// `load_bootrom` before the first `run`/`run_quantum`) is fully
-    /// supported and exercised by the unit tests.
+    /// Load the boot ROM at address zero and update both cores' reboot hooks.
+    /// In threaded mode, load the ROM before starting the worker threads.
     pub fn load_bootrom(&mut self, data: &[u8]) {
         self.bus.load_bootrom(data);
-        // Bus set the ROM bit in `pending_invalidation_regions`; drain
-        // it here so harness / app callers don't need to step before
-        // observing the invalidation. Phase 3 follow-up #10 + Task #10
-        // review fix — region-scoped to avoid cold-cache regressions.
-        let regions = self.bus.pending_invalidation_regions;
-        if let Cores::Arm(arm) = &mut self.cores {
-            // Resolve the bootrom `RB` (reboot) hook PCs and seed both
-            // cores. `data` is the same buffer we just gave the bus —
-            // resolving from it directly avoids a redundant memory
-            // re-read.
-            let (s, ns) = bootrom_hooks::resolve_bootrom_hooks(data, b"RB");
-            for core in arm.iter_mut() {
-                core.invalidate_decode_cache_regions(regions);
-                core.bootrom_reboot_hook_pc_s = s;
-                core.bootrom_reboot_hook_pc_ns = ns;
-            }
-        }
-        self.bus.pending_invalidation_regions = 0;
+        self.drain_region_invalidations();
+        self.install_reboot_hooks();
     }
 
-    /// Load flash image (appears at XIP address 0x10000000). Invalidates
-    /// only the XIP-region decode-cache entries on both cores — SRAM /
-    /// ROM slots stay hot, so firmware that reloads flash then runs
-    /// SRAM code doesn't pay a cold-cache repopulate tax on the next
-    /// quantum.
+    fn install_reboot_hooks(&mut self) {
+        if let Cores::Arm(cores) = &mut self.cores {
+            let (secure, non_secure) =
+                bootrom_hooks::resolve_bootrom_hooks(self.bus.memory.rom(), b"RB");
+            for core in cores.iter_mut() {
+                core.bootrom_reboot_hook_pc_s = secure;
+                core.bootrom_reboot_hook_pc_ns = non_secure;
+            }
+        }
+    }
+
     fn drain_region_invalidations(&mut self) {
         let regions = self.bus.pending_invalidation_regions;
         if let Cores::Arm(arm) = &mut self.cores {
@@ -685,6 +535,7 @@ impl Emulator {
         self.bus.pending_invalidation_regions = 0;
     }
 
+    /// Load the flash image at 0x10000000 and invalidate decoded XIP instructions.
     pub fn load_flash(&mut self, data: &[u8]) {
         self.bus.load_flash(data);
         self.drain_region_invalidations();
@@ -931,7 +782,7 @@ impl Emulator {
         // between `step()` invocations, so the cores' first MMIO read
         // of SIO_GPIO_IN in this quantum sees the freshly-composed view
         // instead of a one-quantum-stale value.
-        self.update_gpio();
+        self.bus.update_gpio();
 
         match &mut self.cores {
             Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
@@ -1330,7 +1181,7 @@ impl Emulator {
             }
         }
         self.route_pio_irqs();
-        self.update_gpio();
+        self.bus.update_gpio();
     }
 
     /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
@@ -1418,10 +1269,6 @@ impl Emulator {
         }
     }
 
-    pub(crate) fn update_gpio(&mut self) {
-        self.bus.update_gpio();
-    }
-
     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
     /// the emulator has not been promoted into Threaded mode.
     pub fn gpio_read(&self, pin: u8) -> bool {
@@ -1433,7 +1280,7 @@ impl Emulator {
         }
     }
 
-    /// Force one input in the serial test harness. A reset clears the stimulus.
+    /// Force one input until a host reset. A watchdog reboot keeps the signal.
     pub fn gpio_write(&mut self, pin: u8, value: bool) {
         self.assert_not_placeholder();
         let (level, mask) = match pin {
@@ -1451,7 +1298,7 @@ impl Emulator {
         } else {
             level.fetch_and(!bit, Ordering::Relaxed);
         }
-        self.update_gpio();
+        self.bus.update_gpio();
     }
 
     /// Read all GPIO pins as a physical 48-pin bitmask. Debug-only:
