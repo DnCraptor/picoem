@@ -521,20 +521,16 @@ impl StateMachine {
         }
     }
 
-    /// Apply side-set values to pins.
+    pub(super) fn sideset_field(&self) -> (u8, u8) {
+        let base = ((self.pinctrl >> 10) & 31) as u8;
+        let count = (self.pinctrl >> 29) as u8;
+        let optional = (self.execctrl & (1 << 30) != 0) as u8;
+        (base, count.saturating_sub(optional))
+    }
+
     fn apply_sideset(&mut self, decoded: &DecodedInsn, values: &mut u32, dirs: &mut u32) {
         if let Some(ss_val) = decoded.sideset {
-            let sideset_count = ((self.pinctrl >> 29) & 7) as u8;
-            let side_en = (self.execctrl >> 30) & 1 != 0;
-            let actual_pins = if side_en {
-                sideset_count.saturating_sub(1)
-            } else {
-                sideset_count
-            };
-            if actual_pins == 0 {
-                return;
-            }
-            let sideset_base = ((self.pinctrl >> 10) & 0x1F) as u8;
+            let (base, count) = self.sideset_field();
             let direction = self.execctrl & (1 << 29) != 0;
             let target = match (self.pio_v1, direction) {
                 (true, false) => values,
@@ -542,7 +538,7 @@ impl StateMachine {
                 (false, false) => &mut self.sideset_pins,
                 (false, true) => &mut self.sideset_dirs,
             };
-            Self::write_pin_field(target, ss_val as u32, sideset_base, actual_pins);
+            Self::write_pin_field(target, ss_val as u32, base, count);
         }
     }
 
