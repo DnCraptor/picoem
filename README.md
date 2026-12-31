@@ -1,6 +1,6 @@
 # picoem
 
-Cycle-accurate emulators for the Raspberry Pi **RP2354 / RP2350** (dual Arm Cortex-M33 @ 150 MHz, 520 KB SRAM, FPU, coprocessors, PIO) and **RP2040** (dual Arm Cortex-M0+ @ 133 MHz, 264 KB SRAM, PIO), written in Rust.
+Rust emulators with configurable cycle timing for the Raspberry Pi **RP2354 / RP2350** (dual Arm Cortex-M33 @ 150 MHz, 520 KB SRAM, FPU, coprocessors, PIO) and **RP2040** (dual Arm Cortex-M0+ @ 133 MHz, 264 KB SRAM, PIO).
 
 The goal is a small, clean, verifiable emulator core that can boot the real Pi bootroms, run ARMv8-M (M33) or ARMv6-M (M0+) firmware with accurate cycle timing, and serve as a reusable library crate for downstream projects.
 
@@ -12,6 +12,8 @@ picoem (this repo)           — RP2350/RP2354 + RP2040 emulators, TUIs, test ha
         └─► mddosem            — DOS emulator, uses OneROM as BIOS
 ```
 
+For firmware tests on this fork, start with the [RP2350 runner](crates/rp2350-run/README.md). See the [A2 timing measurements](docs/rp2350-a2.md) and [Murr examples and device coverage](docs/murr.md) for test conditions and remaining gaps.
+
 ## Status
 
 A personal research project, published in case it's useful to others.
@@ -20,8 +22,7 @@ as I hit them, but I'm not committing to issue triage, PR review SLAs,
 or ongoing feature development. No promises — if you need certainty
 around a bugfix or feature, fork freely under MIT/Apache-2.0.
 
-Feature coverage as of the published versions — Arm-mode only; Hazard3
-RISC-V cores on RP2350 are out of scope:
+This table covers Arm firmware in the checkout. The hardware checks use the serial RP2350 model.
 
 | Subsystem | RP2350 / RP2354 | RP2040 |
 |---|---|---|
@@ -33,9 +34,9 @@ RISC-V cores on RP2350 are out of scope:
 | Clock tree (ROSC / XOSC / PLL / dividers) | Working | Working |
 | Exceptions / NVIC / fault delivery | Working; MPU enforced | Working |
 | Memory | 32 KB ROM, 520 KB SRAM, XIP flash with erase and program, opt-in QMI CS1 PSRAM, 16 KB XIP cache and DMA CS1 timing | 16 KB ROM, 264 KB SRAM (no onboard flash) |
-| PIO blocks | Working | Working |
+| PIO blocks | Three blocks with four state machines each. Partial PIO v1 extensions | Two blocks |
 | Pacer (wall-clock real-time pacing) | Working | Working |
-| UART / SPI / I2C / DMA / timers | Stubs | Stubs |
+| UART / SPI / I2C / DMA / timers | Controller models, 16 DMA channels, timers and SDK watchdog reboot. External devices depend on the runner | Controller models, 12 DMA channels and timers |
 | GDB RSP debug server | Stub | Stub |
 | TrustZone (SAU / ACCESSCTRL) | Design seams only — v1 treats everything as Secure | N/A |
 
@@ -48,7 +49,7 @@ upstream sources via git submodules. A normal clone works for everything else,
 but `cargo build -p epio-sys` requires submodules to be initialised:
 
 ```bash
-git clone --recursive https://github.com/0x4D44/picoem.git
+git clone --recursive https://github.com/xrip/picoem.git
 # or, after a non-recursive clone:
 git submodule update --init
 ```

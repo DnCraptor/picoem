@@ -9,7 +9,8 @@
 //! existing single-cycle oracle tests keep identical cycle counts until a caller
 //! enables external-memory latency modeling.
 
-use super::qmi_timing::QmiTiming;
+use super::qmi_timing::{Master, QmiTiming};
+use crate::peripherals::qmi::{clock_divider, page_break_bytes};
 use std::sync::OnceLock;
 
 /// XIP_CTRL peripheral base address (RP2350 datasheet §4.4.5).
@@ -82,18 +83,10 @@ impl XipTimingConfig {
     /// `auto_qmi_timing` to track the actual formats and time between transfers.
     pub fn from_qmi_timing(m0_timing: u32, m1_timing: u32) -> Self {
         let decode = |reg: u32| -> (u32, u32, u32, u32, bool) {
-            let clkdiv = match reg & 0xFF {
-                0 => 256,
-                d => d,
-            };
-            let rxdelay_sys = (((reg >> 8) & 0x7) + 1) / 2;
-            let min_deselect_sys = ((reg >> 12) & 0x1F) + 1;
-            let pagebreak = match (reg >> 28) & 0x3 {
-                1 => 256,
-                2 => 1024,
-                3 => 4096,
-                _ => 0,
-            };
+            let clkdiv = clock_divider(reg);
+            let rxdelay_sys = ((reg >> 8) & 7).div_ceil(2);
+            let min_deselect_sys = ((reg >> 12) & 0x1f) + 1;
+            let pagebreak = page_break_bytes(reg);
             let cooldown = ((reg >> 30) & 0x3) != 0;
             (clkdiv, rxdelay_sys, min_deselect_sys, pagebreak, cooldown)
         };
@@ -265,6 +258,7 @@ impl Cs1 {
 /// RP2350 16 KiB 2-way set-associative XIP cache and `XIP_CTRL` state.
 pub struct XipCache {
     pub(super) cs1: Cs1,
+    pub(super) master: Master,
     pub(crate) qmi: Option<QmiTiming>,
     ways: Box<[[CacheWay; 2]]>,
     replacement: u32,
@@ -284,6 +278,7 @@ impl XipCache {
     pub fn new() -> Self {
         Self {
             cs1: Cs1::Connected,
+            master: Master::Cpu,
             qmi: None,
             ways: vec![[CacheWay::EMPTY; 2]; XIP_CACHE_SETS].into_boxed_slice(),
             replacement: 1,
@@ -316,6 +311,11 @@ impl XipCache {
     #[inline]
     pub fn dirty_evictions(&self) -> u64 {
         self.dirty_evictions
+    }
+
+    pub(crate) fn reset_control(&mut self) {
+        const XIP_CTRL_RESET: u32 = 0x83;
+        self.ctrl = XIP_CTRL_RESET;
     }
 
     pub fn reset_counters(&mut self) {
@@ -450,7 +450,7 @@ impl XipCache {
     fn direct_wait(&mut self, cs1: bool, physical: usize, width: u32, write: bool) -> u32 {
         self.last_read_line = None;
         if let Some(qmi) = &mut self.qmi {
-            qmi.wait(cs1, physical as u32, width, write)
+            qmi.transfer(self.master, cs1, physical as u32, width, write)
         } else if !self.timing.enabled {
             0
         } else if !cs1 {
@@ -516,7 +516,7 @@ impl XipCache {
 
         let line_base = (physical as u32) & !7;
         if let Some(qmi) = &mut self.qmi {
-            wait += qmi.wait(cs1, line_base, 8, false);
+            wait += qmi.transfer(self.master, cs1, line_base, 8, false);
         } else if self.timing.enabled {
             let (cold, sequential, page) = if cs1 {
                 (
@@ -579,7 +579,7 @@ impl XipCache {
         if self.timing.enabled {
             self.dirty_evictions += 1;
             if let (Some(qmi), Some(base)) = (&mut self.qmi, base) {
-                return qmi.wait(true, base as u32, 8, true);
+                return qmi.transfer(self.master, true, base as u32, 8, true);
             }
             self.timing.cs1_writeback_cycles
         } else {

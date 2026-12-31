@@ -25,21 +25,9 @@ pub struct PioBlock {
     pub(crate) shared_pin_dirs: u32,
     pub pad_out: u32,
     pub pad_oe: u32,
-    /// Bit `i` is set iff `sm[i].enabled`. Deliberately redundant with
-    /// `sm[i].enabled` (the SM field stays authoritative) — this cached
-    /// mask exists solely for the single-load fast-path check at the top
-    /// of [`Self::step`] / [`Self::step_n`]. Maintained via
-    /// [`Self::set_sm_enabled`]; direct writes to `sm[i].enabled` must not
-    /// be reintroduced on the production path.
+    /// Keep the idle check cheap. Only set_sm_enabled changes an enable bit.
     sm_enabled_mask: u8,
-    /// Cached: true iff at least one SM has SIDESET_COUNT > 0
-    /// (PINCTRL bits [31:29]). When false,
-    /// [`Self::merge_pin_outputs`] skips the per-SM side-set loop
-    /// entirely — saves ~16% of `step_n` throughput on programs that
-    /// don't use side-set (which is most). Recomputed by
-    /// [`Self::recompute_any_sideset`] after every PINCTRL write.
-    /// Placed next to `sm_enabled_mask` so both fast-path flags share
-    /// the same cache line as `shared_pin_values`/`shared_pin_dirs`.
+    /// Skip the RP2040 side-set overlay when no machine uses it.
     pub(crate) any_sideset_programmed: bool,
     /// IRQ0_INTE — 16-bit interrupt enable mask for NVIC line 0.
     /// Bits [15:8] = SM7..SM0 IRQ flags, [7:4] = SM3..SM0 TXNFULL,
@@ -77,7 +65,8 @@ pub struct PioBlock {
     /// Prior snapshot of `pad_out` used by the transition counters
     /// above. Seeded on construction/reset so the first step's
     /// comparison is against the reset value (0).
-    pub(crate) prev_pad_out_diag: u32,
+    #[cfg(feature = "pio-pad-diag")]
+    prev_pad_out_diag: u32,
 }
 
 impl Default for PioBlock {
@@ -103,17 +92,12 @@ impl PioBlock {
     }
 
     pub fn new() -> Self {
-        let mut sm = [
-            StateMachine::new(),
-            StateMachine::new(),
-            StateMachine::new(),
-            StateMachine::new(),
-        ];
-        for (i, s) in sm.iter_mut().enumerate() {
-            s.sm_id = i as u8;
-        }
         Self {
-            sm,
+            sm: std::array::from_fn(|i| {
+                let mut sm = StateMachine::new();
+                sm.sm_id = i as u8;
+                sm
+            }),
             instr_mem: [0; 32],
             irq_flags: 0,
             input_sync_bypass: 0,
@@ -135,38 +119,17 @@ impl PioBlock {
             pad_out_cs_rises: 0,
             pad_out_sck_toggles: 0,
             pad_out_mosi_writes_of_1: 0,
+            #[cfg(feature = "pio-pad-diag")]
             prev_pad_out_diag: 0,
         }
     }
 
-    /// Reset to power-on defaults.
     pub fn reset(&mut self) {
-        for sm in &mut self.sm {
-            sm.reset();
-        }
-        self.instr_mem = [0; 32];
-        self.irq_flags = 0;
-        self.input_sync_bypass = 0;
-        self.fdebug = 0;
-        self.gpio_base = 0;
-        self.gpio_pins = 0;
-        self.forced_stalls = 0;
-        self.shared_pin_values = if self.is_v1() { 0 } else { u32::MAX };
-        self.shared_pin_dirs = 0;
-        self.pad_out = 0;
-        self.pad_oe = 0;
-        self.sm_enabled_mask = 0;
-        self.int0_inte = 0;
-        self.int0_intf = 0;
-        self.int1_inte = 0;
-        self.int1_intf = 0;
-        self.pad_out_cs_falls = 0;
-        self.pad_out_cs_rises = 0;
-        self.pad_out_sck_toggles = 0;
-        self.pad_out_mosi_writes_of_1 = 0;
-        self.prev_pad_out_diag = 0;
-        // SM reset above sets pinctrl back to default (SIDESET_COUNT=0).
-        self.any_sideset_programmed = false;
+        *self = if self.is_v1() {
+            Self::new_rp2350()
+        } else {
+            Self::new()
+        };
     }
 
     /// A forced instruction can run even when this returns false.
@@ -394,7 +357,7 @@ impl PioBlock {
                     &mut self.shared_pin_dirs,
                 );
                 self.fdebug |= self.sm[i].fifo_stall() << i;
-                if forced && !self.sm[i].stalled {
+                if forced && !self.sm[i].stalled() {
                     self.forced_stalls &= !(1 << i);
                     self.sm[i].delay_count = 0;
                 }
@@ -415,55 +378,18 @@ impl PioBlock {
 
     /// Advance PIO block by `n` system clocks with a physical GPIO sample.
     pub fn step_n_with_pins(&mut self, n: u32, gpio_pins: u64) {
-        if self.advance_if_idle(gpio_pins, n) {
-            return;
-        }
-        // The diagnostic looks at the pads in every clock
-        if cfg!(feature = "pio-pad-diag") {
+        if n == 1 {
+            self.step_with_pins(gpio_pins);
+        } else if cfg!(feature = "pio-pad-diag") {
+            if self.advance_if_idle(gpio_pins, n) {
+                return;
+            }
             for _ in 0..n {
                 self.step_with_pins(gpio_pins);
             }
-            return;
+        } else {
+            self.step_n_with_outside(n, gpio_pins, |_, _| gpio_pins);
         }
-        let gpio_in = self.local_gpio_window(gpio_pins);
-        let mut left = n;
-        while left > 0 {
-            if self.forced_stalls != 0 {
-                self.step_with_pins(gpio_pins);
-                left -= 1;
-                continue;
-            }
-            let idle = self
-                .sm
-                .iter()
-                .map(|sm| sm.idle_clocks())
-                .min()
-                .unwrap_or(0)
-                .min(left);
-            if idle > 0 {
-                for sm in &mut self.sm {
-                    sm.pass(idle);
-                }
-                left -= idle;
-                continue;
-            }
-            let irq_flags = self.irq_flags;
-            if self
-                .sm
-                .iter()
-                .all(|sm| !sm.enabled || sm.rests(irq_flags, gpio_in))
-            {
-                for (i, sm) in self.sm.iter_mut().enumerate() {
-                    if sm.rest(left) != 0 {
-                        self.fdebug |= sm.fifo_stall() << i;
-                    }
-                }
-                break;
-            }
-            self.step_with_pins(gpio_pins);
-            left -= 1;
-        }
-        self.merge_pin_outputs();
     }
 
     /// [`Self::step_n_with_pins`] with something at the pins that answers
@@ -481,34 +407,28 @@ impl PioBlock {
         }
         let mut left = n;
         while left > 0 {
-            if self.forced_stalls != 0 {
-                self.step_with_pins(gpio_pins);
-                gpio_pins = outside(self.pad_out, self.pad_oe);
-                left -= 1;
-                continue;
-            }
-            let idle = self.sm.iter().map(|sm| sm.idle_clocks()).min();
-            let idle = idle.unwrap_or(0).min(left);
-            if idle > 0 {
-                for sm in &mut self.sm {
-                    sm.pass(idle);
-                }
-                left -= idle;
-                continue;
-            }
-            let gpio_in = self.local_gpio_window(gpio_pins);
-            let irq_flags = self.irq_flags;
-            if self
-                .sm
-                .iter()
-                .all(|sm| !sm.enabled || sm.rests(irq_flags, gpio_in))
-            {
-                for (i, sm) in self.sm.iter_mut().enumerate() {
-                    if sm.rest(left) != 0 {
-                        self.fdebug |= sm.fifo_stall() << i;
+            if self.forced_stalls == 0 {
+                let idle = self.sm.iter().fold(left, |n, sm| n.min(sm.idle_clocks()));
+                if idle != 0 {
+                    for sm in &mut self.sm {
+                        sm.pass(idle);
                     }
+                    left -= idle;
+                    continue;
                 }
-                break;
+                let gpio_in = self.local_gpio_window(gpio_pins);
+                if self
+                    .sm
+                    .iter()
+                    .all(|sm| !sm.enabled || sm.rests(self.irq_flags, gpio_in))
+                {
+                    for (i, sm) in self.sm.iter_mut().enumerate() {
+                        if sm.rest(left) != 0 {
+                            self.fdebug |= sm.fifo_stall() << i;
+                        }
+                    }
+                    break;
+                }
             }
             self.step_with_pins(gpio_pins);
             gpio_pins = outside(self.pad_out, self.pad_oe);
@@ -519,7 +439,7 @@ impl PioBlock {
 
     #[inline]
     fn local_gpio_window(&self, gpio_pins: u64) -> u32 {
-        ((gpio_pins >> self.gpio_base) & 0xFFFF_FFFF) as u32
+        (gpio_pins >> self.gpio_base) as u32
     }
 
     // RP2350 pin writes, including side-set, update a shared latch in SM priority
@@ -538,70 +458,20 @@ impl PioBlock {
         }
         let mut out: u32 = self.shared_pin_values;
         let mut oe: u32 = self.shared_pin_dirs;
-        // Short-circuit: when no SM has SIDESET_COUNT > 0, the per-SM
-        // loop produces no overlay — the shared latches ARE the merge
-        // result. Saves ~16% of `step_n` cost on common (no-side-set)
-        // programs. See `wrk_journals/2026.04.20 - JRN - PIO step_n
-        // Profiling.md` §R2.
-        if !self.any_sideset_programmed {
-            // The `trace!` macro itself is elided in release builds
-            // (`release_max_level_info`); the `!=` comparison that
-            // guards it is what the optimiser has to fold away.
-            if out != self.pad_out || oe != self.pad_oe {
-                tracing::trace!(
-                    target: "picoem_common::pio",
-                    old_out = format_args!("0x{:08x}", self.pad_out),
-                    new_out = format_args!("0x{:08x}", out),
-                    old_oe = format_args!("0x{:08x}", self.pad_oe),
-                    new_oe = format_args!("0x{:08x}", oe),
-                    "pad_change",
-                );
-            }
-            self.pad_out = out;
-            self.pad_oe = oe;
-            return;
-        }
-        for sm in &self.sm {
-            if !sm.enabled {
-                continue;
-            }
-
-            // Side-set pins (separate base/count from PINCTRL)
-            let ss_count = ((sm.pinctrl >> 29) & 7) as u8;
-            let side_en = (sm.execctrl >> 30) & 1 != 0;
-            let actual_ss_pins = if side_en {
-                ss_count.saturating_sub(1)
-            } else {
-                ss_count
-            };
-            if actual_ss_pins > 0 {
-                let ss_base = (sm.pinctrl >> 10) & 0x1F;
-                let ss_mask = if actual_ss_pins >= 32 {
-                    u32::MAX
+        if self.any_sideset_programmed {
+            for sm in &self.sm {
+                if !sm.enabled {
+                    continue;
+                }
+                let (base, count) = sm.sideset_field();
+                let mask = ((1u32 << count) - 1).rotate_left(u32::from(base));
+                if sm.execctrl & (1 << 29) != 0 {
+                    oe = (oe & !mask) | (sm.sideset_dirs & mask);
                 } else {
-                    (1u32 << actual_ss_pins) - 1
-                };
-                let positioned_mask = ss_mask.rotate_left(ss_base);
-
-                let side_pindir = (sm.execctrl >> 29) & 1 != 0;
-                if side_pindir {
-                    // Side-set controls pin directions
-                    oe = (oe & !positioned_mask) | (sm.sideset_dirs & positioned_mask);
-                } else {
-                    // Side-set controls pin values (normal mode). Per RP2350
-                    // §11.3.2.3, value-drive side-set does NOT contribute to
-                    // pad_oe; pin direction is owned by SET/OUT/MOV PINDIRS
-                    // (already merged into `oe` via `shared_pin_dirs` above).
-                    out = (out & !positioned_mask) | (sm.sideset_pins & positioned_mask);
+                    out = (out & !mask) | (sm.sideset_pins & mask);
                 }
             }
         }
-        // Diagnostic trace: if pad_out has changed since last merge,
-        // emit a `trace!` with the new value AND the diff mask. Fires
-        // at most once per `step()` (one merge per sysclk). Volume is
-        // PIO-tick-bound (millions per second of sim time) so use
-        // `trace!` to keep release builds silent — diagnostic builds
-        // narrow the filter via `RUST_LOG`.
         if out != self.pad_out || oe != self.pad_oe {
             tracing::trace!(
                 target: "picoem_common::pio",
@@ -616,20 +486,7 @@ impl PioBlock {
         self.pad_oe = oe;
     }
 
-    /// Diagnostic: compare the current `pad_out` against the prior
-    /// snapshot and bump the PSRAM-SPI transition counters (bit 1=CS,
-    /// bit 2=SCK, bit 3=MOSI). Called at the end of each [`Self::step`]
-    /// after the pin outputs have been merged, so the counters track
-    /// per-sysclock transitions as observed on the block's pad. Pure
-    /// observation — never touches execution state. Kept independent
-    /// of any downstream device model's own edge counts so the three
-    /// numbers can be compared (SM PC visits ↔ pad_out transitions ↔
-    /// PSRAM model edges) to localise gaps.
-    ///
-    /// Gated behind the `pio-pad-diag` feature: the per-sysclk diff +
-    /// counter bumps cost ~9% of `step_n` throughput on a 1-SM clkdiv=1
-    /// program. Enable when running PicoGUS-style PSRAM-SPI diff work
-    /// that needs the counters.
+    // The diagnostic samples PicoGUS CS, SCK and MOSI independently of the device model.
     #[cfg(feature = "pio-pad-diag")]
     #[inline]
     fn bump_pad_out_diag(&mut self) {
@@ -708,33 +565,22 @@ impl PioBlock {
     /// 32-bit register read. `offset` is masked to 12 bits by Bus.
     pub fn read32(&mut self, offset: u32) -> u32 {
         match offset {
-            // CTRL: only SM_ENABLE bits are readable (restart bits are self-clearing)
-            0x000 => {
-                let mut val = 0u32;
-                for i in 0..4 {
-                    if self.sm[i].enabled {
-                        val |= 1 << i;
-                    }
-                }
-                val
-            }
+            0x000 => u32::from(self.sm_enabled_mask),
             0x004 => self.fstat(),
             0x008 => self.fdebug,
             0x00C => self.flevel(),
             // TXF0-3: write-only, reads return 0
             0x010..=0x01C => 0,
-            0x020..=0x02c if self.is_v1() => {
-                let sm = ((offset - 0x20) / 4) as usize;
-                self.sm[sm].rx_fifo.pop().unwrap_or_else(|| {
-                    self.fdebug |= 1 << (8 + sm);
-                    0
-                })
+            0x020..=0x02c if self.is_v1() || offset & 3 == 0 => {
+                let index = ((offset - 0x20) / 4) as usize;
+                if let Some(word) = self.sm[index].rx_fifo.pop() {
+                    return word;
+                }
+                if self.is_v1() {
+                    self.fdebug |= 1 << (8 + index);
+                }
+                0
             }
-            // RXF0-3: pop from SM's RX FIFO
-            0x020 => self.sm[0].rx_fifo.pop().unwrap_or(0),
-            0x024 => self.sm[1].rx_fifo.pop().unwrap_or(0),
-            0x028 => self.sm[2].rx_fifo.pop().unwrap_or(0),
-            0x02C => self.sm[3].rx_fifo.pop().unwrap_or(0),
             // IRQ
             0x030 => self.irq_flags as u32,
             // IRQ_FORCE: write-only
@@ -787,104 +633,33 @@ impl PioBlock {
             0x000 => self.write_ctrl(val, alias),
             // FSTAT: read-only
             0x004 => {}
-            0x008 if self.is_v1() => {
-                if alias != 2 {
-                    self.fdebug &= !val;
-                }
-            }
-            0x010..=0x01c if self.is_v1() => {
-                let sm = ((offset - 0x10) / 4) as usize;
-                if !self.sm[sm].tx_fifo.push(val) {
-                    self.fdebug |= 1 << (16 + sm);
-                }
-            }
-            // FDEBUG: W1C (or alias)
-            0x008 => {
-                let mask = match alias {
-                    0 | 3 => val, // normal write and CLR both clear bits
-                    1 => val,     // XOR
-                    2 => val,     // SET
-                    _ => return,
-                };
-                match alias {
-                    0 => self.fdebug &= !mask, // W1C: writing 1 clears
-                    1 => self.fdebug ^= mask,
-                    2 => self.fdebug |= mask,
-                    3 => self.fdebug &= !mask,
-                    _ => {}
-                }
-            }
-            // FLEVEL: read-only
-            0x00C => {}
-            // TXF0-3: push to SM's TX FIFO. Trace per push so the
-            // PicoGUS silent-WAV class of bug (PWM-IRQ pushes the right
-            // sample but the SM never shifts it out, or the SM shifts
-            // out zeros because pushes never landed) can be told apart
-            // by looking at the actual pushed `val` interleaved with
-            // pad-out transitions and i2s_capture LRCLK edges.
-            // `debug!` keeps this out of release builds. Volume: one
-            // line per audio sample (~44 kHz) — fine for diag, never in
-            // the hot path of release.
-            0x010 => {
-                let ok = self.sm[0].tx_fifo.push(val);
-                tracing::debug!(
-                    target: "picoem_common::pio",
-                    sm = 0u8,
-                    val = format_args!("0x{:08x}", val),
-                    push_ok = ok,
-                    occupancy = self.sm[0].tx_fifo.level(),
-                    "txf_write",
-                );
-            }
-            0x014 => {
-                let ok = self.sm[1].tx_fifo.push(val);
-                tracing::debug!(
-                    target: "picoem_common::pio",
-                    sm = 1u8,
-                    val = format_args!("0x{:08x}", val),
-                    push_ok = ok,
-                    occupancy = self.sm[1].tx_fifo.level(),
-                    "txf_write",
-                );
-            }
-            0x018 => {
-                let ok = self.sm[2].tx_fifo.push(val);
-                tracing::debug!(
-                    target: "picoem_common::pio",
-                    sm = 2u8,
-                    val = format_args!("0x{:08x}", val),
-                    push_ok = ok,
-                    occupancy = self.sm[2].tx_fifo.level(),
-                    "txf_write",
-                );
-            }
-            0x01C => {
-                let ok = self.sm[3].tx_fifo.push(val);
-                tracing::debug!(
-                    target: "picoem_common::pio",
-                    sm = 3u8,
-                    val = format_args!("0x{:08x}", val),
-                    push_ok = ok,
-                    occupancy = self.sm[3].tx_fifo.level(),
-                    "txf_write",
-                );
-                {
-                    static COUNTER: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    static MAX_VAL: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    MAX_VAL.fetch_max(val, std::sync::atomic::Ordering::Relaxed);
-                    if val != 0 || n < 5 || n.is_multiple_of(10000) {
-                        tracing::debug!(
-                            target: "picoem_common::pio::txf_sample",
-                            sm = 3u8,
-                            n,
-                            push_ok = ok,
-                            "txf_write sample val=0x{:08x} max_seen=0x{:08x}",
-                            val,
-                            MAX_VAL.load(std::sync::atomic::Ordering::Relaxed),
-                        );
+            0x008 => match alias {
+                0 | 3 => self.fdebug &= !val,
+                1 if self.is_v1() => self.fdebug &= !val,
+                1 => self.fdebug ^= val,
+                2 if !self.is_v1() => self.fdebug |= val,
+                _ => {}
+            },
+            0x010..=0x01c if self.is_v1() || offset & 3 == 0 => {
+                let index = ((offset - 0x10) / 4) as usize;
+                let accepted = self.sm[index].tx_fifo.push(val);
+                if self.is_v1() {
+                    if !accepted {
+                        self.fdebug |= 1 << (16 + index);
+                    }
+                } else {
+                    tracing::debug!(
+                        target: "picoem_common::pio",
+                        sm = index as u8,
+                        val = format_args!("0x{:08x}", val),
+                        push_ok = accepted,
+                        occupancy = self.sm[index].tx_fifo.level(),
+                        "txf_write",
+                    );
+                    if index == 3
+                        && tracing::enabled!(target: "picoem_common::pio::txf_sample", tracing::Level::DEBUG)
+                    {
+                        Self::trace_txf3(val, accepted);
                     }
                 }
             }
@@ -914,10 +689,7 @@ impl PioBlock {
             0x03C..=0x044 => {}
             // INSTR_MEM0-31
             0x048..=0x0C4 => {
-                let idx = ((offset - 0x048) >> 2) as usize;
-                if idx < 32 {
-                    self.instr_mem[idx] = val as u16;
-                }
+                self.instr_mem[((offset - 0x048) >> 2) as usize] = val as u16;
             }
             // Per-SM registers
             0x0C8..=0x127 => self.write_sm_reg(offset, val, alias),
@@ -931,55 +703,29 @@ impl PioBlock {
             }
             // INTR: read-only
             0x16C => {}
-            // IRQ0_INTE (16-bit mask, alias-aware). RP2350 offset 0x170.
-            0x170 => {
-                let mask = val & 0xFFFF;
-                match alias {
-                    0 => self.int0_inte = mask,
-                    1 => self.int0_inte ^= mask,
-                    2 => self.int0_inte |= mask,
-                    3 => self.int0_inte &= !mask,
-                    _ => {}
-                }
-            }
-            // IRQ0_INTF (16-bit force, alias-aware). RP2350 offset 0x174.
-            0x174 => {
-                let mask = val & 0xFFFF;
-                match alias {
-                    0 => self.int0_intf = mask,
-                    1 => self.int0_intf ^= mask,
-                    2 => self.int0_intf |= mask,
-                    3 => self.int0_intf &= !mask,
-                    _ => {}
-                }
-            }
-            // IRQ0_INTS: read-only
-            0x178 => {}
-            // IRQ1_INTE (16-bit mask, alias-aware). RP2350 offset 0x17C.
-            0x17C => {
-                let mask = val & 0xFFFF;
-                match alias {
-                    0 => self.int1_inte = mask,
-                    1 => self.int1_inte ^= mask,
-                    2 => self.int1_inte |= mask,
-                    3 => self.int1_inte &= !mask,
-                    _ => {}
-                }
-            }
-            // IRQ1_INTF (16-bit force, alias-aware). RP2350 offset 0x180.
-            0x180 => {
-                let mask = val & 0xFFFF;
-                match alias {
-                    0 => self.int1_intf = mask,
-                    1 => self.int1_intf ^= mask,
-                    2 => self.int1_intf |= mask,
-                    3 => self.int1_intf &= !mask,
-                    _ => {}
-                }
-            }
-            // IRQ1_INTS: read-only
-            0x184 => {}
+            0x170 => Self::apply_alias_rmw(&mut self.int0_inte, val & 0xffff, alias),
+            0x174 => Self::apply_alias_rmw(&mut self.int0_intf, val & 0xffff, alias),
+            0x17c => Self::apply_alias_rmw(&mut self.int1_inte, val & 0xffff, alias),
+            0x180 => Self::apply_alias_rmw(&mut self.int1_intf, val & 0xffff, alias),
             _ => {}
+        }
+    }
+
+    fn trace_txf3(val: u32, ok: bool) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static MAX_VAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MAX_VAL.fetch_max(val, std::sync::atomic::Ordering::Relaxed);
+        if val != 0 || n < 5 || n.is_multiple_of(10000) {
+            tracing::debug!(
+                target: "picoem_common::pio::txf_sample",
+                sm = 3u8,
+                n,
+                push_ok = ok,
+                "txf_write sample val=0x{:08x} max_seen=0x{:08x}",
+                val,
+                MAX_VAL.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
     }
 
@@ -1000,7 +746,7 @@ impl PioBlock {
                 let stalled = if self.is_v1() {
                     self.forced_stalls & (1 << sm_idx) != 0
                 } else {
-                    sm.stalled || sm.delay_count > 0
+                    sm.stalled() || sm.delay_count > 0
                 };
                 (sm.execctrl & 0x7FFF_FFFF) | ((stalled as u32) << 31)
             }
@@ -1063,9 +809,6 @@ impl PioBlock {
             }
             // SMn_ADDR: read-only
             0x0C => {}
-            // SMn_INSTR: force-execute. Apply the alias against the last
-            // executed instruction (the register's only readable storage)
-            // so an aliased write force-executes the RMW result.
             0x10 => {
                 let mut current = self.read_sm_reg(offset);
                 Self::apply_alias_rmw(&mut current, val, alias);
@@ -1087,7 +830,7 @@ impl PioBlock {
                 if self.is_v1() {
                     self.sm[sm_idx].delay_count = 0;
                     self.forced_stalls &= !(1 << sm_idx);
-                    if self.sm[sm_idx].stalled && self.sm[sm_idx].pending_exec.is_some() {
+                    if self.sm[sm_idx].stalled() && self.sm[sm_idx].pending_exec.is_some() {
                         self.forced_stalls |= 1 << sm_idx;
                     }
                     self.merge_pin_outputs();
@@ -1129,51 +872,15 @@ impl PioBlock {
 
     /// Write CTRL register with alias support.
     fn write_ctrl(&mut self, val: u32, alias: u32) {
-        let sm_enable_bits = val & 0xF;
-        let sm_restart_bits = (val >> 4) & 0xF;
-        let clkdiv_restart_bits = (val >> 8) & 0xF;
-
-        // SM_ENABLE: apply alias logic
-        match alias {
-            0 => {
-                // Normal write: set SM_ENABLE directly
-                for i in 0..4 {
-                    self.set_sm_enabled(i, (sm_enable_bits >> i) & 1 != 0);
-                }
-            }
-            1 => {
-                // XOR
-                for i in 0..4 {
-                    if (sm_enable_bits >> i) & 1 != 0 {
-                        // Read current state before the call to sidestep
-                        // the &mut self borrow inside set_sm_enabled.
-                        let toggled = !self.sm[i].enabled;
-                        self.set_sm_enabled(i, toggled);
-                    }
-                }
-            }
-            2 => {
-                // SET (OR): enable indicated SMs
-                for i in 0..4 {
-                    if (sm_enable_bits >> i) & 1 != 0 {
-                        self.set_sm_enabled(i, true);
-                    }
-                }
-            }
-            3 => {
-                // CLR (AND NOT): disable indicated SMs
-                for i in 0..4 {
-                    if (sm_enable_bits >> i) & 1 != 0 {
-                        self.set_sm_enabled(i, false);
-                    }
-                }
-            }
-            _ => {}
-        }
+        let mut enabled = u32::from(self.sm_enabled_mask);
+        Self::apply_alias_rmw(&mut enabled, val & 0xf, alias);
+        let sm_restart_bits = (val >> 4) & 0xf;
+        let clkdiv_restart_bits = (val >> 8) & 0xf;
 
         // SM_RESTART leaves the RP2350 PC, scratch registers and OSR data intact.
         for i in 0..4 {
-            if (sm_restart_bits >> i) & 1 != 0 {
+            self.set_sm_enabled(i, enabled & (1 << i) != 0);
+            if sm_restart_bits & (1 << i) != 0 {
                 if !self.is_v1() {
                     self.sm[i].pc = 0;
                     self.sm[i].x = 0;
@@ -1185,15 +892,11 @@ impl PioBlock {
                 self.sm[i].isr_count = 0;
                 self.sm[i].osr_count = 32;
                 self.sm[i].delay_count = 0;
-                self.sm[i].stalled = false;
                 self.sm[i].pending_exec = None;
                 self.sm[i].stall_kind = StallKind::None;
                 self.sm[i].autopush_waits = false;
             }
-        }
-
-        for i in 0..4 {
-            if (clkdiv_restart_bits >> i) & 1 != 0 {
+            if clkdiv_restart_bits & (1 << i) != 0 {
                 self.sm[i].restart_divider();
             }
         }
@@ -1246,7 +949,7 @@ mod tests {
         // Write EXECCTRL for SM0 with bit 31 set — bit 31 should be masked (read-only)
         pio.write32(0x0CC, 0xFFFF_FFFF, 0); // SM0 EXECCTRL
         let read_back = pio.read32(0x0CC);
-        // Bit 31 is EXEC_STALLED (read-only), reflects sm.stalled || delay > 0
+        // Bit 31 is EXEC_STALLED (read-only), reflects sm.stalled() || delay > 0
         // SM is not stalled and delay_count=0, so bit 31 should be 0
         assert_eq!(
             read_back & 0x8000_0000,
@@ -1859,8 +1562,12 @@ mod tests {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (random >> 8) % below
         };
-        for _ in 0..200 {
-            let mut pios = [PioBlock::new(), PioBlock::new()];
+        for i in 0..400 {
+            let mut pios = if i < 200 {
+                [PioBlock::new(), PioBlock::new()]
+            } else {
+                [PioBlock::new_rp2350(), PioBlock::new_rp2350()]
+            };
             let set_up: Vec<_> = (0..4)
                 .map(|_| (next(3), next(4) as u16, next(256) as u8, next(16) as u8))
                 .collect();
@@ -1903,7 +1610,7 @@ mod tests {
                             sm.isr_count,
                             sm.osr_count,
                             sm.delay_count,
-                            sm.stalled as u8,
+                            sm.stalled() as u8,
                         ];
                         (
                             registers,
@@ -1919,6 +1626,17 @@ mod tests {
                 assert_eq!(state(&pios[0]), state(&pios[1]), "after {n} clocks");
             }
         }
+    }
+
+    #[test]
+    fn pin_feedback_reaches_wait_within_the_same_batch() {
+        let mut pio = PioBlock::new_rp2350();
+        pio.write32(0x168, 16, 0);
+        pio.write32(0xdc, 1 << 26, 0);
+        pio.instr_mem[..3].copy_from_slice(&[0xe001, 0x2080, 0xe027]); // SET PINS, WAIT GPIO, SET X
+        pio.set_sm_enabled(0, true);
+        pio.step_n_with_outside(3, 0, |pins, _| u64::from(pins & 1) << 16);
+        assert_eq!(pio.sm[0].x, 7);
     }
 
     #[test]
@@ -1980,13 +1698,13 @@ mod tests {
 
         pio.step_with_pins(0);
         assert!(
-            pio.sm[0].stalled,
+            pio.sm[0].stalled(),
             "WAIT should stall while physical GPIO34 is low"
         );
 
         pio.step_with_pins(1u64 << 34);
         assert!(
-            !pio.sm[0].stalled,
+            !pio.sm[0].stalled(),
             "WAIT should clear when physical GPIO34 is high"
         );
         assert_eq!(pio.sm[0].pc, 1, "WAIT should complete and advance");
@@ -2137,16 +1855,16 @@ mod tests {
         let mut pio = make_pio_with_program(&[0x80A0, 0xE025]);
 
         step_n(&mut pio, 1, 0); // PULL with empty FIFO => stall
-        assert!(pio.sm[0].stalled, "SM should stall on empty PULL");
+        assert!(pio.sm[0].stalled(), "SM should stall on empty PULL");
         assert_eq!(pio.sm[0].pc, 0, "PC should not advance while stalled");
 
         step_n(&mut pio, 1, 0); // Still stalled
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Push a value to TX FIFO — SM should unstall on next tick
         pio.sm[0].tx_fifo.push(42);
         step_n(&mut pio, 1, 0); // Re-evaluate: FIFO not empty => unstall, re-execute PULL
-        assert!(!pio.sm[0].stalled);
+        assert!(!pio.sm[0].stalled());
         assert_eq!(
             pio.sm[0].osr, 42,
             "PULL transferred data from TX FIFO to OSR"
@@ -2166,7 +1884,7 @@ mod tests {
         pio.sm[0].x = 0xDEAD_BEEF;
 
         step_n(&mut pio, 1, 0); // PULL NOBLOCK with empty FIFO
-        assert!(!pio.sm[0].stalled, "PULL NOBLOCK should not stall");
+        assert!(!pio.sm[0].stalled(), "PULL NOBLOCK should not stall");
         assert_eq!(pio.sm[0].osr, 0xDEAD_BEEF, "OSR should be copied from X");
         assert_eq!(pio.sm[0].osr_count, 0);
     }
@@ -2254,14 +1972,14 @@ mod tests {
         // insn = 0b001_00000_10000101 = 0x2085
         let mut pio = make_pio_with_program(&[0x2085, 0xE021]);
         step_n(&mut pio, 1, 0); // WAIT 1 GPIO 5 with pin 5 = 0 => stall
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         step_n(&mut pio, 1, 0); // Still stalled (pin 5 still low)
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Set pin 5 high
         step_n(&mut pio, 1, 1 << 5); // Pin 5 high => unstall
-        assert!(!pio.sm[0].stalled);
+        assert!(!pio.sm[0].stalled());
     }
 
     #[test]
@@ -2327,7 +2045,7 @@ mod tests {
         pio.sm[0].pinctrl = pinctrl;
         // TX FIFO empty, so PULL will stall. But side-set should fire.
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "SM stalls on empty PULL");
+        assert!(pio.sm[0].stalled(), "SM stalls on empty PULL");
         // Side-set=1 at sideset_base=3: pin 3 should be set
         assert_eq!(
             pio.sm[0].sideset_pins & (1 << 3),
@@ -2409,7 +2127,7 @@ mod tests {
         let shiftctrl = (pio.sm[0].shiftctrl & !(0x1F << 20)) | (8 << 20) | (1 << 16);
         pio.sm[0].shiftctrl = shiftctrl & !(1 << 18);
         step_n(&mut pio, 20, 0);
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
         assert_eq!(pio.sm[0].pc, 5);
         for _ in 0..5 {
             assert_eq!(pio.sm[0].rx_fifo.pop(), Some(0x0F));
@@ -2464,7 +2182,7 @@ mod tests {
         pio.sm[0].tx_fifo.push(0x0000_ABCD);
 
         step_n(&mut pio, 1, 0); // OUT PINS, 8 — autopull fires first, refills OSR
-        assert!(!pio.sm[0].stalled, "should not stall — FIFO had data");
+        assert!(!pio.sm[0].stalled(), "should not stall — FIFO had data");
         // Autopull loaded 0x0000_ABCD into OSR, then OUT shifted 8 bits out.
         // Default shiftctrl bit 19 = 1 (shift right), so bottom 8 bits = 0xCD shifted out.
         assert_eq!(
@@ -2491,18 +2209,18 @@ mod tests {
 
         step_n(&mut pio, 1, 0); // OUT NULL, 8 — autopull fires, FIFO empty => stall
         assert!(
-            pio.sm[0].stalled,
+            pio.sm[0].stalled(),
             "SM stalls when autopull finds empty FIFO"
         );
         assert_eq!(pio.sm[0].pc, 0, "PC should not advance while stalled");
 
         step_n(&mut pio, 1, 0); // Still stalled
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Push value to TX FIFO
         pio.sm[0].tx_fifo.push(0x1234_5678);
         step_n(&mut pio, 1, 0); // Re-evaluate: FIFO not empty => unstall, re-execute OUT
-        assert!(!pio.sm[0].stalled, "SM unstalls when TX FIFO gets data");
+        assert!(!pio.sm[0].stalled(), "SM unstalls when TX FIFO gets data");
         // The instruction at pc=0 (OUT NULL, 8) should have completed.
         // Autopull loaded 0x1234_5678, then OUT NULL shifted 8 bits (discarded).
         assert_eq!(pio.sm[0].osr_count, 8);
@@ -2896,16 +2614,16 @@ mod tests {
     }
 
     /// SMn_EXECCTRL read with SM stalled: bit 31 (EXEC_STALLED) must
-    /// reflect `stalled || delay > 0` (line 792 true arm).
+    /// reflect a stall or pending delay on RP2040.
     #[test]
     fn execctrl_read_shows_stalled_bit_when_sm_stalled() {
         let mut pio = PioBlock::new();
         // Force SM0 into a stalled state.
-        pio.sm[0].stalled = true;
+        pio.sm[0].stall_kind = StallKind::Pull;
         let v = pio.read32(0x0CC); // SM0 EXECCTRL
         assert_ne!(v & 0x8000_0000, 0, "EXEC_STALLED must appear when stalled");
         // Clear stall, set delay_count>0 — still reports stalled.
-        pio.sm[0].stalled = false;
+        pio.sm[0].stall_kind = StallKind::None;
         pio.sm[0].delay_count = 5;
         let v = pio.read32(0x0CC);
         assert_ne!(v & 0x8000_0000, 0, "EXEC_STALLED must appear when delaying");
@@ -3129,12 +2847,12 @@ mod tests {
             assert_eq!(pio.read32(0x008), TXSTALL_SM0, "it still waits");
             pio.sm[0].tx_fifo.push(2);
             step(&mut pio, 0);
-            assert!(!pio.sm[0].stalled);
+            assert!(!pio.sm[0].stalled());
             assert_eq!(pio.read32(0x008), TXSTALL_SM0, "sticky");
             // One that does not run does not set it again
             step(&mut pio, 0);
             step(&mut pio, 0);
-            assert!(pio.sm[0].stalled);
+            assert!(pio.sm[0].stalled());
             pio.set_sm_enabled(0, false);
             pio.write32(0x008, TXSTALL_SM0, 0);
             step(&mut pio, 0);
@@ -3153,7 +2871,7 @@ mod tests {
         pio.sm[2].clkdiv_int = 10;
         pio.set_sm_enabled(2, true);
         pio.step_n(100, 0);
-        assert!(pio.sm[2].stalled);
+        assert!(pio.sm[2].stalled());
         assert_eq!(pio.fdebug, 1 << 26);
         pio.write32(0x008, 1 << 26, 0);
         pio.step_n(9, 0);
@@ -3174,7 +2892,7 @@ mod tests {
 
         let mut pio = make_pio_with_program(&[0x2085]); // wait 1 gpio, 5
         step_n(&mut pio, 3, 0);
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
         assert_eq!(pio.fdebug, 0);
     }
 
@@ -3183,7 +2901,7 @@ mod tests {
     fn fdebug_txstall_by_a_forced_instruction() {
         let mut pio = PioBlock::new();
         pio.write32(0x0D8 + 0x18, 0x80A0, 0); // SM1_INSTR: pull block
-        assert!(pio.sm[1].stalled);
+        assert!(pio.sm[1].stalled());
         assert_eq!(pio.fdebug, 1 << 25);
     }
 
@@ -3812,10 +3530,10 @@ mod tests {
         pio.sm[0].clkdiv_int = 1;
         pio.sm[0].clkdiv_frac = 0;
         pio.step_with_pins(0u64);
-        assert!(pio.sm[0].stalled, "stall while pin 5 low");
+        assert!(pio.sm[0].stalled(), "stall while pin 5 low");
         // Pass a u64 sample that has bit 5 set.
         pio.step_with_pins(1u64 << 5);
-        assert!(!pio.sm[0].stalled, "unstall when pin 5 set in u64 sample");
+        assert!(!pio.sm[0].stalled(), "unstall when pin 5 set in u64 sample");
     }
 
     /// IRQ_FORCE write only sets bits — the alias parameter is ignored
@@ -3852,13 +3570,13 @@ mod tests {
         assert!(pio.sm[0].rx_fifo.is_full());
 
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "PUSH stalls when RX FIFO full");
+        assert!(pio.sm[0].stalled(), "PUSH stalls when RX FIFO full");
         assert_eq!(pio.sm[0].pc, 0, "PC stays put while stalled");
 
         // Drain one slot — push can now land on the next tick.
         let _ = pio.sm[0].rx_fifo.pop();
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "PUSH unstalls when room appears");
+        assert!(!pio.sm[0].stalled(), "PUSH unstalls when room appears");
         assert_eq!(pio.sm[0].pc, 1, "PC advanced after PUSH completed");
     }
 
@@ -3878,7 +3596,7 @@ mod tests {
 
         step_n(&mut pio, 1, 0);
         // No stall: if_full no-op when FIFO full.
-        assert!(!pio.sm[0].stalled, "PUSH IF_FULL never stalls");
+        assert!(!pio.sm[0].stalled(), "PUSH IF_FULL never stalls");
         // ISR untouched: PUSH did not run.
         assert_eq!(
             pio.sm[0].isr, isr_before,
@@ -3899,7 +3617,10 @@ mod tests {
         // TX FIFO empty by default.
 
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "PULL IF_EMPTY does not stall on empty");
+        assert!(
+            !pio.sm[0].stalled(),
+            "PULL IF_EMPTY does not stall on empty"
+        );
         assert_eq!(pio.sm[0].osr, 0x1234_5678, "OSR copied from X");
         assert_eq!(pio.sm[0].osr_count, 0);
     }
@@ -3951,37 +3672,29 @@ mod tests {
         let mut pio = make_pio_with_program(&[0x2005, 0xE021]);
         // Pin 5 high → should stall.
         step_n(&mut pio, 1, 1u32 << 5);
-        assert!(pio.sm[0].stalled, "WAIT 0 stalls while pin 5 high");
+        assert!(pio.sm[0].stalled(), "WAIT 0 stalls while pin 5 high");
 
         // Drop pin 5 → unstall.
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "WAIT 0 unstalls when pin 5 low");
+        assert!(!pio.sm[0].stalled(), "WAIT 0 unstalls when pin 5 low");
     }
 
-    /// WAIT 1 IRQ source=2: stalls until the matching IRQ flag is set,
-    /// then auto-clears the flag on match. Exercises the source=2 arm
-    /// of `exec_wait`. Verifies that the flag was set before WAIT
-    /// passes through cleanly (no stall) and that the flag is cleared
-    /// post-match.
     #[test]
-    fn wait_irq_polarity_one_auto_clears_on_match() {
-        // WAIT 1 IRQ 0 (no relative): polarity=1, source=10(IRQ), index=00000
-        // operand = 0b1_10_00000 = 0xC0
-        // insn = 0b001_00000_11000000 = 0x20C0
-        let mut pio = make_pio_with_program(&[0x20C0, 0xE021]);
-        // First exercise the stall arm: no IRQ flag set → stall.
-        step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "WAIT IRQ stalls when flag clear");
-
-        // Reset and exercise the match arm directly: pre-set flag, then
-        // run one step. exec_wait sees flag_set=true == polarity=true,
-        // auto-clears and does NOT stall.
-        pio = make_pio_with_program(&[0x20C0, 0xE021]);
-        pio.irq_flags = 0x01;
-        step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "WAIT IRQ matches when flag pre-set");
-        assert_eq!(pio.irq_flags & 1, 0, "matched IRQ flag auto-cleared");
-        assert_eq!(pio.sm[0].pc, 1, "PC advanced past WAIT");
+    fn wait_irq_consumes_a_flag_once_even_after_stalling() {
+        for mut pio in [PioBlock::new(), PioBlock::new_rp2350()] {
+            pio.instr_mem[..2].copy_from_slice(&[0x20c0, 0x20c0]); // WAIT 1 IRQ 0
+            pio.set_sm_enabled(0, true);
+            pio.irq_flags = 0b11;
+            pio.step(0);
+            assert_eq!(pio.sm[0].pc, 1);
+            assert_eq!(pio.irq_flags, 0b10);
+            pio.step_n(4, 0);
+            assert!(pio.sm[0].stalled());
+            pio.irq_flags |= 1;
+            pio.step(0);
+            assert_eq!(pio.sm[0].pc, 2);
+            assert_eq!(pio.irq_flags, 0b10);
+        }
     }
 
     /// WAIT 1 PIN with `IN_BASE` offset > 0: confirms the PIN arm
@@ -3996,33 +3709,31 @@ mod tests {
         pio.sm[0].pinctrl = 7u32 << 15;
 
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "stall while GPIO 7 low");
+        assert!(pio.sm[0].stalled(), "stall while GPIO 7 low");
 
         step_n(&mut pio, 1, 1u32 << 7);
-        assert!(!pio.sm[0].stalled, "unstall when GPIO 7 high");
+        assert!(!pio.sm[0].stalled(), "unstall when GPIO 7 high");
     }
 
-    /// IRQ wait variant: `IRQ wait 0` sets flag 0 then stalls. While
-    /// the flag stays set, `check_stall` keeps the SM stalled
-    /// (`StallKind::IrqWait` arm at line 451-455 — true case).
     #[test]
-    fn irq_wait_remains_stalled_while_flag_set() {
-        // IRQ set 0, wait=1: opcode=110, clear=0, wait=1, index=00000
-        // = 0b110_00000_0_0_1_00000 = 0xC020
-        let mut pio = make_pio_with_program(&[0xC020, 0xE025]);
-        pio.irq_flags = 0;
-        step_n(&mut pio, 1, 0); // executes IRQ set+wait
-        assert!(pio.sm[0].stalled, "IRQ wait stalls after setting flag");
-        assert_ne!(pio.irq_flags & 1, 0, "IRQ flag 0 set");
-
-        // Step a few more times: flag stays set → SM stays stalled
-        // (the IrqWait check_stall arm returns true).
-        let pc_before = pio.sm[0].pc;
-        for _ in 0..3 {
-            step_n(&mut pio, 1, 0);
+    fn irq_wait_delays_the_next_instruction_until_after_acknowledgement() {
+        for delay in [0, 3] {
+            for mut pio in [PioBlock::new(), PioBlock::new_rp2350()] {
+                let irq_wait = 0xc020 | u16::from(delay) << 8;
+                pio.instr_mem[..2].copy_from_slice(&[irq_wait, 0xe025]); // SET X, 5
+                pio.set_sm_enabled(0, true);
+                pio.step_n(10, 0);
+                assert!(pio.sm[0].stalled());
+                assert_eq!(pio.irq_flags, 1);
+                assert_eq!(pio.sm[0].delay_count, delay);
+                pio.write32(0x30, 1, 0);
+                pio.step_n(u32::from(delay), 0);
+                assert_eq!(pio.sm[0].x, 0);
+                pio.step(0);
+                assert_eq!(pio.irq_flags, 0);
+                assert_eq!(pio.sm[0].x, 5);
+            }
         }
-        assert!(pio.sm[0].stalled, "still stalled while flag set");
-        assert_eq!(pio.sm[0].pc, pc_before, "PC frozen during stall");
     }
 
     /// `set_sm_enabled` with an SM that's already in the desired state

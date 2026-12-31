@@ -16,19 +16,21 @@
 
 use std::collections::VecDeque;
 
+pub const QMI_BASE: u32 = 0x400d_0000;
+
 const DIRECT_CSR: u32 = 0x00;
 const DIRECT_TX: u32 = 0x04;
 const DIRECT_RX: u32 = 0x08;
 pub const M0_TIMING: u32 = 0x0C;
-const M0_RFMT: u32 = 0x10;
+pub const M0_RFMT: u32 = 0x10;
 const M0_RCMD: u32 = 0x14;
-const M0_WFMT: u32 = 0x18;
+pub(crate) const M0_WFMT: u32 = 0x18;
 const M0_WCMD: u32 = 0x1c;
 pub const M1_TIMING: u32 = 0x20;
+pub const M1_RFMT: u32 = 0x24;
 const M1_RCMD: u32 = 0x28;
-const M1_WFMT: u32 = 0x2c;
+pub const M1_WFMT: u32 = 0x2c;
 const M1_WCMD: u32 = 0x30;
-pub(crate) const M1_RFMT: u32 = 0x24;
 const ATRANS0: u32 = 0x34;
 const ATRANS7: u32 = 0x50;
 const WORDS: usize = 28;
@@ -49,6 +51,17 @@ const TX_DWIDTH: u32 = 1 << 18;
 const TX_OE: u32 = 1 << 19;
 const TX_NOPUSH: u32 = 1 << 20;
 const FIFO_DEPTH: usize = 4;
+
+pub(crate) fn clock_divider(timing: u32) -> u32 {
+    match timing & 0xff {
+        0 => 256,
+        divider => divider,
+    }
+}
+
+pub(crate) fn page_break_bytes(timing: u32) -> u32 {
+    [0, 256, 1024, 4096][(timing >> 28 & 3) as usize]
+}
 
 /// What a write to QMI leaves for the bus to do.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -99,7 +112,24 @@ impl Default for Qmi {
 }
 
 impl Qmi {
-    /// The registers as they are, for the threaded runtime.
+    pub(crate) fn reset_controller(&mut self, now: u64) {
+        // A warm MCU reset does not power-cycle the external chips.
+        let mut flash = std::mem::take(&mut self.flash);
+        flash.busy_until = flash.busy_until.saturating_sub(now);
+        flash.bytes.clear();
+        flash.count = 0;
+        let psram = Psram {
+            quad: self.psram.quad,
+            ..Psram::default()
+        };
+        *self = Self {
+            flash,
+            psram,
+            ..Self::default()
+        };
+    }
+
+    /// Read the current register values without popping a FIFO.
     pub fn regs(&self) -> [u32; WORDS] {
         self.regs
     }

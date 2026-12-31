@@ -4,6 +4,7 @@ pub mod ppb;
 mod qmi_timing;
 mod stream;
 pub mod xip;
+use qmi_timing::Master;
 use stream::{XIP_AUX_BASE, XipStream};
 
 pub use self::xip::{XIP_CTRL_BASE, XipCache, XipTimingConfig};
@@ -42,7 +43,7 @@ use crate::peripherals::pads_bank0::{PADS_BANK0_BASE, PadsBank0Regs};
 use crate::peripherals::powman::{POWMAN_BASE, PowmanRegs};
 use crate::peripherals::psm::{PSM_BASE, Psm};
 use crate::peripherals::pwm::{PWM_BASE, PwmRegs};
-use crate::peripherals::qmi::Qmi;
+use crate::peripherals::qmi::{QMI_BASE, Qmi};
 use crate::peripherals::sha256::{SHA256_BASE, Sha256Regs};
 use crate::peripherals::spi::{SPI0_BASE, SPI1_BASE, SpiRegs};
 use crate::peripherals::ticks::{TICKS_BASE, TicksRegs};
@@ -313,8 +314,6 @@ pub struct Bus {
     /// Accumulated extra wait states beyond 1-cycle baseline during current instruction.
     /// Reset by decode_execute before dispatch, added to cycle count after.
     pub(crate) extra_wait_states: u32,
-    /// Set while the DMA issues transfers through the bus.
-    pub(crate) dma_active: bool,
     /// End offset and direction of the last DMA access to uncached CS1 PSRAM.
     pub(crate) dma_cs1_run: Option<(u32, bool)>,
     /// CS1 cycles the DMA has consumed since the last `take_dma_wait_cycles`.
@@ -401,11 +400,7 @@ pub struct Bus {
     /// per `Bus` instance, so firmware or tests that hammer an
     /// unmodelled peripheral don't drown the trace.
     pub(crate) warned_addrs: std::collections::HashSet<u32>,
-    /// Watchdog reset requested flag (HLD V5 §7.D.3). Set by the
-    /// WATCHDOG peripheral when its countdown fires; polled by the CPU
-    /// step loop (wiring lands with the WATCHDOG peripheral itself).
-    /// Kept here so that landing order §10 step 3a does not re-touch
-    /// `Bus`.
+    /// The host can inspect a watchdog event before applying the selected reset.
     pub(crate) watchdog_reset_requested: bool,
     /// Whether flash (XIP) content has been loaded.
     pub(crate) flash_loaded: bool,
@@ -638,7 +633,6 @@ impl Bus {
             xip_stream: XipStream::default(),
             last_access_cycles: 0,
             extra_wait_states: 0,
-            dma_active: false,
             dma_cs1_run: None,
             dma_wait_cycles: 0,
             peripheral_regs: HashMap::new(),
@@ -1188,6 +1182,9 @@ impl Bus {
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
         self.ticks.advance_sys(sys_clks, &self.clock_tree);
+        if self.watchdog.advance(self.ticks.take_watchdog_edges()) {
+            self.set_watchdog_reset();
+        }
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks
@@ -1229,10 +1226,9 @@ impl Bus {
         if !self.is_held_in_reset_bit(RESET_UART1) {
             self.uart[1].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }
-        // An output that is not driven is pulled up
-        let pins = self.sio.gpio_out | !self.sio.gpio_oe;
-        self.spi[0].set_pins(pins);
-        self.spi[1].set_pins(pins);
+        let pins = self.pads_bank0.chip_select_levels();
+        self.spi[0].set_gpio_levels(pins);
+        self.spi[1].set_gpio_levels(pins);
         if !self.is_held_in_reset_bit(RESET_SPI0) {
             self.spi[0].tick(sys_clks, &self.clock_tree, &mut ext_irqs);
         }
@@ -1285,13 +1281,6 @@ impl Bus {
             self.dma.route_irqs(&self.atomics);
         }
 
-        // WATCHDOG countdown — one cycle per `tick_peripherals` invocation
-        // (HLD V5 §7.D.3). Simplification: not scaled by `sys_clks`; the
-        // granularity matches the paced step-quantum tick loop closely
-        // enough for the LOAD=100 / fire-within-130-cycles test bound.
-        if self.watchdog.tick() {
-            self.set_watchdog_reset();
-        }
     }
 
     /// Raise the IRQ lines encoded in `bits` via `assert_irq_shared`.
@@ -1360,10 +1349,75 @@ impl Bus {
         self.peripheral_regs.insert(SCB_HFSR_ADDR, value);
     }
 
+    pub(crate) fn reset_devices(&mut self, elapsed_cycles: u64) {
+        self.atomics.reset();
+        self.clear_warned_addrs();
+        self.master_cycle = 0;
+        self.pll_sys_lock_at_cycle = None;
+        self.pll_usb_lock_at_cycle = None;
+        self.seed_post_bootrom_clocks();
+
+        if self.watchdog_reboot_pending() {
+            self.watchdog.watchdog_reset();
+            for uart in &mut self.uart {
+                uart.reset();
+            }
+            for spi in &mut self.spi {
+                spi.reset();
+            }
+            for i2c in &mut self.i2c {
+                i2c.reset();
+            }
+            self.adc.reset();
+            self.pwm.reset();
+            self.psm = Psm::new();
+            self.xip_stream = XipStream::default();
+            self.qmi.reset_controller(elapsed_cycles);
+            self.xip_cache.reset_control();
+            if self.xip_cache.timing.auto_qmi_timing {
+                self.sync_xip_timing_from_qmi();
+            }
+        } else {
+            // Only a host reset releases the external inputs.
+            self.watchdog.post_reset();
+            self.gpio_external_in.store(0, Ordering::Relaxed);
+            self.gpio_external_mask = 0;
+            self.gpio_external_in_hi.store(0, Ordering::Relaxed);
+            self.gpio_external_mask_hi = 0;
+            self.gpio_wired = 0;
+            self.gpio_wired_level = 0;
+        }
+        self.clear_watchdog_reset();
+
+        self.resets_state = RESETS_POST_BOOTROM;
+        self.sha256.reset();
+        self.hstx.reset();
+        self.usbctrl.reset();
+        self.glitch.reset();
+        self.powman.reset();
+        self.ticks.reset();
+        self.timer0.reset();
+        self.timer1.reset();
+        self.dma.reset();
+        self.dma_wait_cycles = 0;
+        self.dma_cs1_run = None;
+        self.sio.reset();
+        for block in &mut self.pio {
+            block.reset();
+        }
+        self.io_bank0.reset();
+        self.pads_bank0.reset();
+        self.update_psram_cs();
+        self.update_gpio();
+
+        self.pending_cache_invalidations.clear();
+        self.pending_invalidation_regions = 0;
+        self.reset_xip_cache();
+        self.xip_cache.reset_counters();
+    }
+
     /// Request a system-wide watchdog reset (HLD V5 §7.D.3). Called by
-    /// the WATCHDOG peripheral when its countdown fires. The CPU step
-    /// loop polls [`Self::watchdog_reset_requested`] before instruction
-    /// fetch and reseeds state + jumps to the reset vector on true.
+    /// the watchdog on a timeout or software trigger.
     pub fn set_watchdog_reset(&mut self) {
         self.watchdog_reset_requested = true;
     }
@@ -1371,6 +1425,12 @@ impl Bus {
     /// Returns true if a watchdog reset has been requested.
     pub fn watchdog_reset_requested(&self) -> bool {
         self.watchdog_reset_requested
+    }
+
+    /// The SDK resets the processors and the switched peripherals together.
+    /// A subsystem-only reset must not restart the whole chip.
+    pub fn watchdog_reboot_pending(&self) -> bool {
+        self.watchdog_reset_requested && self.psm.watchdog_resets_system()
     }
 
     /// Clear the watchdog-reset flag.
@@ -1403,6 +1463,39 @@ impl Bus {
     /// Set whether flash (XIP) content has been loaded.
     pub fn set_flash_loaded(&mut self, loaded: bool) {
         self.flash_loaded = loaded;
+    }
+
+    pub(crate) fn update_gpio(&mut self) {
+        use crate::peripherals::io_bank0::{Pins, pin_bits};
+        let sio = Pins {
+            value: pin_bits(self.sio.gpio_out, self.sio.gpio_hi_out),
+            mask: pin_bits(self.sio.gpio_oe, self.sio.gpio_hi_oe),
+        };
+        let pio = self.pio.each_ref().map(|p| Pins {
+            value: u64::from(p.pad_out) << p.gpio_base(),
+            mask: u64::from(p.pad_oe) << p.gpio_base(),
+        });
+        let wired = Pins {
+            value: self.gpio_wired_level,
+            mask: self.gpio_wired,
+        };
+        let external = Pins {
+            value: pin_bits(
+                self.gpio_external_in.load(Ordering::Relaxed),
+                self.gpio_external_in_hi.load(Ordering::Relaxed),
+            ),
+            mask: pin_bits(self.gpio_external_mask, self.gpio_external_mask_hi),
+        };
+        let input = self.io_bank0.sample(
+            &mut self.pads_bank0,
+            [sio, pio[0], pio[1], pio[2]],
+            self.qmi.cs1_asserted(),
+            wired,
+            external,
+        );
+        self.gpio_in.store(input as u32, Ordering::Relaxed);
+        self.gpio_in_hi
+            .store((input >> 32) as u32, Ordering::Relaxed);
     }
 
     /// Apply external-input stimulus to GPIOs 32..47 in one call.
@@ -1641,13 +1734,10 @@ impl Bus {
         cached: bool,
         command: u32,
     ) -> u32 {
-        if !self.xip_cache.timing.enabled {
-            return 0;
-        }
-        if self.xip_cache.qmi.is_some() {
+        if !self.xip_cache.timing.enabled || self.xip_cache.qmi.is_some() {
             return command;
         }
-        if !self.dma_active || cached {
+        if self.xip_cache.master != Master::Dma || cached {
             if !cached || command != 0 {
                 self.dma_cs1_run = None;
             }
@@ -2008,7 +2098,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -2238,7 +2328,7 @@ impl Bus {
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
                         }
-                        0x400D_0000 => {
+                        QMI_BASE => {
                             self.qmi_write(
                                 word_offset_for_narrow,
                                 u32::from(val) * 0x0101_0101,
@@ -2748,7 +2838,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -2984,7 +3074,7 @@ impl Bus {
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
                         }
-                        0x400D_0000 => {
+                        QMI_BASE => {
                             self.qmi_write(
                                 word_offset_for_narrow,
                                 u32::from(val) * 0x0001_0001,
@@ -3377,7 +3467,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
-                        0x400D_0000 => self.qmi.read32(offset),
+                        QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
                         XIP_AUX_BASE if offset == 0 => self.xip_stream.pop(),
@@ -3523,7 +3613,7 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
-                        0x400D_0000 => self.qmi_write(offset, val, alias),
+                        QMI_BASE => self.qmi_write(offset, val, alias),
                         BOOTRAM_BASE => self.bootram.write32(offset, val, alias),
                         XIP_CTRL_BASE => self.write_xip_control(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
@@ -3656,6 +3746,9 @@ impl Bus {
                     addr
                 );
                 self.sio.write32(reg_offset, val, core as usize);
+                if Self::is_sio_gpio_out_replicating_reg(reg_offset) {
+                    self.update_gpio();
+                }
                 // FIFO_WR event signaling: set event_flag for receiver core.
                 if let Some(receiver) = self.sio.pending_fifo_event.take() {
                     self.atomics.set_event_flag(receiver);
@@ -3715,8 +3808,7 @@ impl Bus {
             DREQ_HSTX => self.hstx.dreq() && !self.is_held_in_reset_bit(RESET_HSTX),
             DREQ_FORCE => true,
             // The PWM wraps (32..43) are no levels: `Dma::pwm_wrapped`.
-            // XIP stream/QMI (49..51), CORESIGHT (53) and SHA256 (54) are
-            // not modelled in V1.
+            // Direct QMI (50..51), CORESIGHT (53) and SHA256 (54) lack DREQ signals.
             _ => false,
         }
     }
@@ -3740,16 +3832,9 @@ impl Bus {
     pub(crate) fn tick_dma_n(&mut self, clocks: u32) {
         let saved_wait = self.extra_wait_states;
         let mut dma = std::mem::take(&mut self.dma);
-        self.dma_active = true;
-        if let Some(qmi) = &mut self.xip_cache.qmi {
-            qmi.cycle = self.master_cycle;
-            qmi.dma = true;
-        }
+        self.xip_cache.master = Master::Dma;
         dma.tick_n(clocks, self);
-        self.dma_active = false;
-        if let Some(qmi) = &mut self.xip_cache.qmi {
-            qmi.dma = false;
-        }
+        self.xip_cache.master = Master::Cpu;
         dma.route_irqs(&self.atomics);
         self.dma = dma;
         // The cores keep running during these waits, so the clock takes them, not the current instruction.
@@ -3888,6 +3973,7 @@ impl CoreBus for Bus {
             GpioOp::Set => *register |= value,
             GpioOp::Clear => *register &= !value,
         }
+        self.update_gpio();
     }
 
     #[inline(always)]

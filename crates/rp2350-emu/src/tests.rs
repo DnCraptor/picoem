@@ -14137,7 +14137,7 @@ mod stage2_bus_coverage {
         emu.bus.write32(RESETS_CLR, u32::MAX, 0);
         let pad = |pin: u32| PADS_BANK0_BASE + 4 + pin * 4;
         let pin = |emu: &mut crate::Emulator, n: u32| {
-            emu.update_gpio();
+            emu.bus.update_gpio();
             let base = if n < 32 { 0xD000_0004 } else { 0xD000_0008 };
             emu.bus.read32(base, 0) >> (n % 32) & 1
         };
@@ -14678,25 +14678,56 @@ mod stage2_bus_coverage {
         bus.write32(crate::peripherals::powman::POWMAN_BASE + 0x04, 1, 0);
     }
 
-    // Watchdog tick firing triggers the Bus's set_watchdog_reset arm.
     #[test]
-    fn watchdog_tick_triggers_reset_flag() {
-        let wb = crate::peripherals::watchdog::WATCHDOG_BASE;
+    fn watchdog_follows_reference_ticks_across_quanta() {
+        use crate::peripherals::{ticks, watchdog::WATCHDOG_BASE};
         let mut bus = Bus::new();
-        // CTRL ENABLE = bit 30, LOAD = offset 0x8, LOAD takes 24-bit value.
-        // Program LOAD first, then enable (CTRL.ENABLE = 1 << 30).
-        bus.write32(wb + 0x8, 5, 0);
-        bus.write32(wb, 1 << 30, 0);
-        for _ in 0..10 {
-            bus.tick_peripherals(1);
-            if bus.watchdog_reset_requested() {
-                break;
-            }
-        }
+        let tick = ticks::TICKS_BASE + ticks::DOMAIN_WATCHDOG as u32 * ticks::DOMAIN_STRIDE;
+        bus.write32(WATCHDOG_BASE + 4, 5, 0);
+        bus.write32(WATCHDOG_BASE + 0x2000, 1 << 30, 0);
+        bus.tick_peripherals(1000);
+        assert_eq!(bus.read32(WATCHDOG_BASE, 0) & 0xffffff, 5);
+        bus.write32(tick + 4, 12, 0);
+        bus.write32(tick, ticks::CTRL_ENABLE, 0);
+        bus.tick_peripherals(3 * 150);
+        assert_eq!(bus.read32(WATCHDOG_BASE, 0) & 0xffffff, 2);
+        bus.tick_peripherals(299);
+        assert!(!bus.watchdog_reset_requested());
+        bus.tick_peripherals(1);
+        assert!(bus.watchdog_reset_requested());
+        assert!(!bus.watchdog_reboot_pending());
+        assert_eq!(bus.read32(WATCHDOG_BASE + 8, 0), 1);
     }
 
-    // Watchdog write32 with CTRL.TRIGGER bit (bit 31) writes triggers the
-    // `self.watchdog.write32(…) == true` arm → set_watchdog_reset.
+    #[test]
+    fn sdk_watchdog_restart_preserves_memory_and_resets_the_controllers() {
+        use crate::peripherals::watchdog::WATCHDOG_BASE;
+        let mut emu = crate::Emulator::new(Default::default());
+        emu.attach_flash(4 << 20);
+        emu.program_flash(0, &[1, 2, 3, 4]);
+        emu.attach_psram(4096);
+        emu.bus.psram_mut()[4] = 31;
+        emu.gpio_write(46, true);
+        emu.bus.write32(0x2000_0100, 0x1234_5678, 0);
+        emu.bus.write32(WATCHDOG_BASE + 0xc, 0xface_feed, 0);
+        emu.bus.write32(0x400d_0020, 0xa07e_8604, 0);
+        emu.bus.write32(0x4001_a008, 0x01ff_fff3, 0);
+        emu.bus.write32(WATCHDOG_BASE + 0x2000, 1 << 31, 0);
+        assert!(emu.bus.watchdog_reboot_pending());
+        emu.reset();
+        assert!(!emu.bus.watchdog_reset_requested());
+        assert_eq!(emu.bus.read32(WATCHDOG_BASE + 8, 0), 2);
+        assert_eq!(emu.bus.read32(WATCHDOG_BASE + 0xc, 0), 0xface_feed);
+        assert_eq!(emu.bus.read32(0x2000_0100, 0), 0x1234_5678);
+        assert_eq!(emu.bus.read32(0x400d_0020, 0), 0x4000_0004);
+        assert_eq!(emu.bus.psram()[4], 31);
+        assert!(emu.gpio_read(46));
+        assert_eq!(&emu.flash()[..4], &[1, 2, 3, 4]);
+        emu.reset();
+        assert!(!emu.gpio_read(46));
+        assert_eq!(emu.bus.read32(WATCHDOG_BASE + 8, 0), 0);
+    }
+
     #[test]
     fn watchdog_ctrl_trigger_write_arms_reset_immediately() {
         let wb = crate::peripherals::watchdog::WATCHDOG_BASE;
@@ -27939,22 +27970,15 @@ mod stage3_timer_misc_residue {
         wd_p::WatchdogRegs::new()
     }
 
-    /// REASON read returns 0 in V5 (stubbed). Drives the REASON_OFFSET arm.
     #[test]
-    fn watchdog_reason_read_returns_stub() {
-        let wd = new_watchdog();
-        // REASON is at 0x08.
-        assert_eq!(wd.read32(0x08), 0);
-    }
-
-    /// REASON write via alias 2 (BITSET) lands in the alias_rmw branch.
-    #[test]
-    fn watchdog_reason_write_alias_bitset_roundtrip() {
+    fn watchdog_reason_is_read_only_through_all_aliases() {
         let mut wd = new_watchdog();
-        let _ = wd.write32(0x08, 0x3, 2); // BITSET → reason = 0x3
-        assert_eq!(wd.read32(0x08), 0x3);
-        let _ = wd.write32(0x08, 0x1, 3); // BITCLR
-        assert_eq!(wd.read32(0x08), 0x2);
+        assert_eq!(wd.read32(0x08), 0);
+        assert!(wd.write32(0x00, 1 << 31, 2));
+        for alias in 0..=3 {
+            assert!(!wd.write32(0x08, 3, alias));
+            assert_eq!(wd.read32(0x08), 2);
+        }
     }
 
     /// Default-arm write (offset outside CTRL/LOAD/REASON/SCRATCH) is a

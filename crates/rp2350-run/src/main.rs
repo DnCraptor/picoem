@@ -14,7 +14,7 @@ mod usb;
 use std::io::Write;
 use std::process::ExitCode;
 
-use keys::Keys;
+use keys::{Keys, SdBus};
 use outside::Outside;
 use rp2350_emu::{Config, CortexM33, Emulator, EmulatorBuilder, XipTimingConfig};
 use script::Script;
@@ -107,17 +107,17 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     }
     if let Some(path) = &keys.sd {
         let store = card::open(path)?;
-        if keys.sd_pio {
-            // the Murmulator 2.0's pins, as with SPI0
-            let pins = rp2350_emu::SdPins {
-                sck: 6,
-                mosi: 7,
-                miso: 4,
-                cs: keys.sd_cs,
-            };
-            emu.attach_sd_pins(pins, store);
-        } else {
-            emu.attach_sd(0, keys.sd_cs, store);
+        match keys.sd_bus {
+            SdBus::Spi(index) => emu.attach_sd(index, keys.sd_cs, store),
+            SdBus::Pio => {
+                let pins = rp2350_emu::SdPins {
+                    sck: 6,
+                    mosi: 7,
+                    miso: 4,
+                    cs: keys.sd_cs,
+                };
+                emu.attach_sd_pins(pins, store);
+            }
         }
     }
     emu.uart_listen(0);
@@ -125,7 +125,7 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     if keys.timing {
         // BUSY and IRQ can change between consecutive CPU accesses.
         emu.step_quantum = 1;
-        emu.bus.set_xip_timing(XipTimingConfig {
+        emu.set_xip_timing(XipTimingConfig {
             auto_qmi_timing: true,
             ..Default::default()
         });
@@ -209,6 +209,12 @@ fn run_console(
         emu.step_quantum = quantum.min(remaining as u32);
         let before = emu.cycles();
         let advanced = emu.step().map_err(|e| format!("{e:?}"))? - before;
+        if emu.bus.watchdog_reboot_pending() {
+            outside.collect(emu);
+            emu.reset();
+            collected = 0;
+            eprintln!("\nrp2350-run: watchdog reboot");
+        }
         // The peripheral clocks use the frequency at the end of each quantum.
         let current_hz = emu.sys_clk_hz();
         if current_hz != hz {

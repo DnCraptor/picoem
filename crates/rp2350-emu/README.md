@@ -7,7 +7,7 @@
 [![Docs.rs](https://docs.rs/rp2350-emu/badge.svg)](https://docs.rs/rp2350-emu)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/0x4D44/picoem)
 
-A cycle-accurate emulator library for the **Raspberry Pi RP2350 / RP2354**
+A firmware emulator with configurable timing for the **Raspberry Pi RP2350 / RP2354**
 (dual Arm Cortex-M33 @ 150 MHz, 520 KB SRAM, FPU, coprocessors, PIO).
 
 `rp2350-emu` is the RP2350-side of the [picoem](https://github.com/0x4D44/picoem)
@@ -17,11 +17,11 @@ real RP2354 silicon via SWD.
 
 ## Quick start
 
-Add to `Cargo.toml`:
+To use the APIs in this fork, add the Git dependency to `Cargo.toml`. Use a tested commit for repeatable comparisons.
 
 ```toml
 [dependencies]
-rp2350-emu = "0.1"
+rp2350-emu = { git = "https://github.com/xrip/picoem.git", branch = "main" }
 ```
 
 Minimal usage:
@@ -32,15 +32,14 @@ use rp2350_emu::{EmulatorBuilder, ExecutionModel};
 let bootrom = std::fs::read("bootrom-combined.bin")?;
 let firmware = std::fs::read("my_firmware.bin")?;
 
-let mut emu = EmulatorBuilder::new()
+let mut emu = EmulatorBuilder::new(Default::default())
     .execution(ExecutionModel::Serial)
     .build()?;
 
-emu.load_bootrom(&bootrom)?;
-emu.load_flash(&firmware)?;
-
-// Step the dual-core machine for 1M master-clock cycles.
-emu.run(1_000_000);
+emu.load_bootrom(&bootrom);
+emu.load_flash(&firmware);
+emu.reset();
+emu.run(1_000_000)?;
 
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -68,8 +67,10 @@ The Raspberry Pi RP2350 bootrom is published by Raspberry Pi at
 - **16-channel DMA** with all four control-block trigger aliases
   (`CTRL_TRIG`, `AL1_TRANS_COUNT_TRIG`, `AL2_WRITE_ADDR_TRIG`,
   `AL3_READ_ADDR_TRIG`), `DBG_TCR`, `RING_*`, `CHAIN_TO`, `IRQ_QUIET`,
-  `CH_ABORT`, fixed-priority arbitration, and the full DREQ matrix.
-- **Two PIO blocks** (`PioBlock`) with state machines, FIFOs, dividers.
+  `CH_ABORT`, priority rounds, DREQ pacing and four interrupt outputs.
+- **Three PIO blocks** with four state machines per block, FIFOs, clock
+  dividers, forced instructions and side-set. Some PIO v1 functions such
+  as neighbour IRQs still need work.
 - **Clocks** — ROSC / XOSC / PLL_SYS / PLL_USB / dividers, all
   reprogrammable at runtime.
 - **Peripherals** — TIMER0/1, TICKS, POWMAN, UART0/1, SPI0/1, I2C0/1,
@@ -88,37 +89,34 @@ and `XIP_AUX` at `0x5050_0000`. For DMA, keep the read address fixed and
 select `DREQ_XIP_STREAM` (49). Stopping a stream leaves buffered words
 available. Drain them before starting an unrelated transfer.
 
-The serial bus model accounts for command and sequential data costs,
-including page boundaries. It does not model arbitration between the
-stream and foreground cache misses. Use hardware to check HDMI timing.
+The serial runtime tracks changes to the QMI timing and read/write formats
+on both windows. Use one clock per step to check DMA data, BUSY and IRQ
+ordering. Set up the memory before running the firmware.
 
 ```rust,no_run
 use rp2350_emu::{EmulatorBuilder, XipTimingConfig};
 
-let mut emu = EmulatorBuilder::new().build()?;
-emu.attach_psram(8 * 1024 * 1024);
-
-// Derive wait states from CPU, flash, and PSRAM clocks (e.g. 504 / 100 / 126 MHz),
-// and optionally track runtime firmware writes to QMI M0_TIMING / M1_TIMING.
-let mut timing = XipTimingConfig::from_clocks(504_000_000, 100_000_000, 126_000_000);
-timing.auto_qmi_timing = true;
-emu.set_xip_timing(timing);
+let mut emu = EmulatorBuilder::new(Default::default())
+    .step_quantum(1)
+    .build()?;
+emu.attach_psram_on_cs(8 << 20, 47)?;
+emu.set_xip_timing(XipTimingConfig {
+    auto_qmi_timing: true,
+    ..Default::default()
+});
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`XipTimingConfig::from_qmi_timing` decodes QMI `CLKDIV`, `RXDELAY`,
-`MIN_DESELECT`, `PAGEBREAK`, and `COOLDOWN` bursts. Its transfer-cycle
-constants were calibrated against DWT `CYCCNT` measurements on a physical
-RP2350 A2 board at 504 MHz (QSPI `0xEB` flash at `CLKDIV=11`, QPI
-`0xEB`/`0x38` PSRAM at `CLKDIV=4` and `CLKDIV=6`).
+`attach_psram_on_cs` checks the mux and output path on GPIO0, 8, 19 or 47.
+Use `attach_psram` for an SRAM test that skips pin configuration.
+`XipTimingConfig::from_clocks` and `from_qmi_timing` provide fixed cost
+estimates for tests that do not program the QMI registers.
 
-DMA transfers through the uncached CS1 window also take QMI cycles. The
-first access of a run pays the uncached command cost, and sequential accesses
-in one direction inside a `PAGEBREAK` page pay only the data cycles. A step
-without a DMA access ends the run. The cores keep running during these
-waits. One RP2350 A2 run at 504 MHz with 126 MHz PSRAM anchors this model:
-16 MiB in 2 KiB bursts between SRAM and PSRAM took 183,288,168 cycles on the
-board and 160,286,718 cycles in the emulator.
+Live timing includes the actual transfer size, wire format, receive
+delay, chip-select timing and sequential bursts. A foreground miss delays
+the next background stream request. The model still has only one
+outstanding DMA beat and does not resolve all contention between cores.
+See [measured errors on RP2350B A2](../../docs/rp2350-a2.md).
 
 ## Execution models
 

@@ -1828,8 +1828,7 @@ pub const SCENARIOS: &[PeriphScenario] = &[
     //
     // FDEBUG is NOT observed. The scenario was calibrated while the PIO
     // model had no writer for TXSTALL/RXSTALL; it has now, so they can be
-    // added with the next capture on silicon. TXOVER and RXUNDER are still
-    // not modelled.
+    // included after the next hardware capture.
     PeriphScenario {
         name: "dma_pio_rx_paced",
         setup: S_DMA_PIO_RX_PACED,
@@ -3084,7 +3083,7 @@ pub const RED_PATH_SCENARIOS: &[PeriphScenario] = &[
 use crate::silicon_oracle::{self, CaseOutcome, Verdict, enable_cyccnt, read_cyccnt, reset_cyccnt};
 use crate::{EMU_TEST_STACK, SILICON_RUN_SLED};
 use probe_rs::{Core, MemoryInterface, RegisterId};
-use rp2350_emu::{Config, EmulatorBuilder};
+use rp2350_emu::{Config, Emulator, EmulatorBuilder};
 use std::time::{Duration, Instant};
 
 const PC_REG: RegisterId = RegisterId(15);
@@ -3307,6 +3306,36 @@ pub struct PeriphScenarioResult {
     pub elapsed: Duration,
 }
 
+fn scenario_emulator(setup: &[(u32, u32)]) -> Emulator {
+    let mut emu = EmulatorBuilder::new(Config::default())
+        .step_quantum(1)
+        .build()
+        .unwrap();
+    emu.core_mut(1).halt();
+    for &(addr, value) in setup {
+        emu.mmio_write32(addr, value);
+    }
+    emu
+}
+
+fn run_sled_emu(emu: &mut Emulator, sled: &[u8], budget: u32) -> bool {
+    emu.load_image(SILICON_RUN_SLED, sled);
+    let core = emu.core_mut(0);
+    core.wake();
+    core.set_reg(13, EMU_TEST_STACK);
+    core.set_reg(14, u32::MAX);
+    core.regs.set_pc(SILICON_RUN_SLED);
+    core.regs.xpsr = 1 << 24;
+
+    // Instruction folding can hide the PC immediately before the final BKPT.
+    let deadline = emu.cycles() + u64::from(budget);
+    while !emu.core(0).is_halted() && emu.cycles() < deadline {
+        emu.step().expect("serial step");
+    }
+    let core = emu.core(0);
+    core.is_halted() && core.regs.pc() == SILICON_RUN_SLED + sled.len() as u32
+}
+
 pub fn run_scenario(
     core: &mut Core,
     sc: &PeriphScenario,
@@ -3324,11 +3353,6 @@ pub fn run_scenario(
     release_common_resets(core)?;
 
     apply_setup_hw(core, sc.setup)?;
-    // `custom_sled = Some(bytes)` → upload as-is (after end-terminator
-    // validation). `None` → fall through to the countdown-loop sled
-    // sized by `max_sysclks`. The validator is the single guard
-    // against authoring mistakes; same check runs on the EMU side
-    // below so a malformed sled fails before any bus state is touched.
     let owned_sled: Vec<u8>;
     let sled_bytes: &[u8] = match sc.custom_sled {
         Some(bytes) => {
@@ -3354,73 +3378,20 @@ pub fn run_scenario(
         None
     };
 
-    let mut emu = EmulatorBuilder::new(Config::default())
-        .step_quantum(1)
-        .build()
-        .unwrap();
-    // Core 1 stays halted throughout; scenarios are single-core only.
-    emu.core_mut(1).halt();
-    for &(addr, val) in sc.setup {
-        emu.mmio_write32(addr, val);
-    }
-
-    if let Some(bytes) = sc.custom_sled {
-        // Mirror the HW path: validate first, upload to SRAM, then let
-        // core 0 execute the sled so its embedded MMIO writes (clock
-        // reprogramming, etc.) hit the emulator's bus at the same point
-        // in the run they hit silicon. Matching execution on both sides
-        // is the only way the ClockTree recompute path sees load.
-        //
-        // Termination: step until PC == sled-end BKPT address, bounded
-        // by `actual_sysclks` as a safety cap. This avoids BKPT
-        // overshoot — HW halts cleanly on BKPT, and the emulator's BKPT
-        // handler is currently a 1-cycle NOP that would otherwise fall
-        // through into zero-initialised SRAM (harmless `LSLS R0, R0, #0`)
-        // and consume the remaining cycle budget, letting flag state
-        // drift from HW in a way no current observable notices but
-        // future scenarios might. Stopping at BKPT keeps xPSR in the
-        // same shape on both sides.
-        let vetted: &[u8] =
-            validate_custom_sled(bytes).map_err(|e| format!("scenario '{}': {e}", sc.name))?;
-        emu.load_image(SILICON_RUN_SLED, vetted);
-        // NOTE: depends on fresh EmulatorBuilder per scenario for default-zero
-        // PRIMASK/CONTROL/FAULTMASK; reusing a long-lived emulator would
-        // inherit stale state and this release block would need to reset those
-        // too.
-        {
-            let c = emu.core_mut(0);
-            c.wake();
-            c.set_reg(13, EMU_TEST_STACK); // SP
-            c.set_reg(14, 0xFFFF_FFFF); // LR
-            c.regs.set_pc(SILICON_RUN_SLED);
-            c.regs.xpsr = 0x0100_0000; // T=1 (Thumb)
-        }
-        let bkpt_pc = SILICON_RUN_SLED + (vetted.len() as u32) - 2;
-        let start = emu.cycles();
-        let budget = actual_sysclks as u64;
-        while emu.core(0).regs.pc() != bkpt_pc && emu.cycles().saturating_sub(start) < budget {
-            emu.step().expect("Serial step is infallible");
-        }
-        let overshot = emu.core(0).regs.pc() != bkpt_pc;
-        if overshot && verbose {
+    let mut emu = scenario_emulator(sc.setup);
+    if sc.custom_sled.is_some() {
+        if !run_sled_emu(&mut emu, sled_bytes, actual_sysclks) && verbose {
             println!(
-                "    warn scenario '{}': EMU exhausted {}-cycle budget before \
-                 reaching BKPT at PC=0x{:08X} (PC=0x{:08X})",
+                "    warn scenario '{}': EMU missed the terminal BKPT within {actual_sysclks} cycles (PC=0x{:08X})",
                 sc.name,
-                budget,
-                bkpt_pc,
                 emu.core(0).regs.pc(),
             );
         }
         emu.core_mut(0).halt();
     } else {
-        // Default (non-custom-sled) path: halt both cores and advance
-        // only bus/peripheral state. S1–S5 observables are all "steady-
-        // state after N cycles" — the sled's job on HW is just to burn
-        // N cycles, not to mutate MMIO.
+        // The countdown program only burns cycles on hardware.
         emu.core_mut(0).halt();
-        emu.run(actual_sysclks as u64)
-            .expect("Serial run is infallible");
+        emu.run(u64::from(actual_sysclks)).expect("serial run");
     }
     gate_peripheral_emu(&mut emu, sc.name);
 
@@ -4221,49 +4192,35 @@ mod tests {
         );
     }
 
-    // ---- DMA sled emulator verification ------------------------------------
-    //
-    // Each test below loads the sled into SILICON_RUN_SLED, runs the
-    // emulator's CPU (core 0) to completion (BKPT), then checks that the
-    // destination SRAM words match the expected seeded pattern under full
-    // mask.  This exercises the emulator's DMA implementation end-to-end
-    // via the same CPU-store path used on real silicon.
-
-    fn run_dma_sled_on_emu(sled: &'static [u8], budget: u64) -> rp2350_emu::Emulator {
-        use rp2350_emu::{Config, EmulatorBuilder};
-        let mut emu = EmulatorBuilder::new(Config::default())
-            .step_quantum(1)
-            .build()
-            .unwrap();
-        // Apply the RESETS CLR so DMA is out of reset (mirrors setup table).
-        emu.mmio_write32(RESETS_RESET + ALIAS_CLR, RESET_DMA_BIT);
-        // Load and run the sled.
-        emu.load_image(SILICON_RUN_SLED, sled);
-        {
-            let c = emu.core_mut(0);
-            c.wake();
-            c.set_reg(13, EMU_TEST_STACK);
-            c.set_reg(14, 0xFFFF_FFFF);
-            c.regs.set_pc(SILICON_RUN_SLED);
-            c.regs.xpsr = 0x0100_0000;
-        }
-        let bkpt_pc = SILICON_RUN_SLED + (sled.len() as u32) - 2;
-        let start = emu.cycles();
-        while emu.core(0).regs.pc() != bkpt_pc && emu.cycles().saturating_sub(start) < budget {
-            emu.step().expect("Serial step is infallible");
-        }
-        assert_eq!(
-            emu.core(0).regs.pc(),
-            bkpt_pc,
-            "sled did not reach BKPT within {budget} cycles (PC=0x{:08X})",
-            emu.core(0).regs.pc(),
+    fn run_dma_sled_on_emu(name: &str) -> Emulator {
+        let sc = SCENARIOS
+            .iter()
+            .find(|sc| sc.name == name)
+            .expect("DMA scenario");
+        let sled = validate_custom_sled(sc.custom_sled.unwrap()).unwrap();
+        let mut emu = scenario_emulator(sc.setup);
+        assert!(
+            run_sled_emu(&mut emu, sled, sc.max_sysclks),
+            "{name} missed its final BKPT at cycle {} (PC=0x{:08X})",
+            emu.cycles(),
+            emu.core(0).regs.pc()
         );
         emu
     }
 
     #[test]
+    fn only_the_terminal_breakpoint_completes_a_sled() {
+        const BKPT: [u8; 2] = [0, 0xbe];
+        const EARLY_BREAK: [u8; 4] = [0, 0xbe, 0, 0xbe];
+        const LOOP: [u8; 4] = [0xfe, 0xe7, 0, 0xbe];
+        assert!(run_sled_emu(&mut scenario_emulator(&[]), &BKPT, 8));
+        assert!(!run_sled_emu(&mut scenario_emulator(&[]), &EARLY_BREAK, 8));
+        assert!(!run_sled_emu(&mut scenario_emulator(&[]), &LOOP, 8));
+    }
+
+    #[test]
     fn test_dma_mem_to_mem_32bit_sled_on_emu() {
-        let mut emu = run_dma_sled_on_emu(SLED_DMA_MEM_TO_MEM_32BIT, 2000);
+        let mut emu = run_dma_sled_on_emu("dma_mem_to_mem_32bit");
         // Destination 0x2000_0300..030C must mirror source 0xDEAD_0001..4.
         assert_eq!(emu.mmio_read32(0x2000_0300), 0xDEAD_0001, "word 0");
         assert_eq!(emu.mmio_read32(0x2000_0304), 0xDEAD_0002, "word 1");
@@ -4275,7 +4232,7 @@ mod tests {
 
     #[test]
     fn test_dma_chain_trigger_sled_on_emu() {
-        let mut emu = run_dma_sled_on_emu(SLED_DMA_CHAIN_TRIGGER, 4000);
+        let mut emu = run_dma_sled_on_emu("dma_chain_trigger");
         // Ch0 destination 0x2000_0600 ← 0xAAAA_0000.
         assert_eq!(emu.mmio_read32(0x2000_0600), 0xAAAA_0000, "ch0 dst");
         // Ch1 destination 0x2000_0700 ← 0xBBBB_1111.
@@ -4318,7 +4275,7 @@ mod tests {
 
     #[test]
     fn test_dma_timer_paced_sled_on_emu() {
-        let mut emu = run_dma_sled_on_emu(SLED_DMA_TIMER_PACED, 2000);
+        let mut emu = run_dma_sled_on_emu("dma_timer_paced");
         // Destination 0x2000_0B00..0B0C must mirror source 0xCAFE_0001..4.
         assert_eq!(emu.mmio_read32(0x2000_0B00), 0xCAFE_0001, "word 0");
         assert_eq!(emu.mmio_read32(0x2000_0B04), 0xCAFE_0002, "word 1");
@@ -4342,57 +4299,9 @@ mod tests {
         );
     }
 
-    /// Helper for the dma_pio_* sleds: applies the same RESETS preamble the
-    /// silicon runner does (PIO0 hard-reset pulse + DMA out of reset) before
-    /// loading and stepping the sled.  Mirrors `run_dma_sled_on_emu` but
-    /// with the extra PIO0 release.
-    fn run_dma_pio_sled_on_emu(sled: &'static [u8], budget: u64) -> rp2350_emu::Emulator {
-        use rp2350_emu::{Config, EmulatorBuilder};
-        let mut emu = EmulatorBuilder::new(Config::default())
-            .step_quantum(1)
-            .build()
-            .unwrap();
-        // Mirror the setup table: hard-reset pulse PIO0 + release DMA.
-        emu.mmio_write32(RESETS_RESET + ALIAS_SET, RESET_PIO0);
-        emu.mmio_write32(RESETS_RESET + ALIAS_CLR, RESET_PIO0);
-        emu.mmio_write32(RESETS_RESET + ALIAS_CLR, RESET_DMA_BIT);
-        // Load and run the sled.
-        emu.load_image(SILICON_RUN_SLED, sled);
-        {
-            let c = emu.core_mut(0);
-            c.wake();
-            c.set_reg(13, EMU_TEST_STACK);
-            c.set_reg(14, 0xFFFF_FFFF);
-            c.regs.set_pc(SILICON_RUN_SLED);
-            c.regs.xpsr = 0x0100_0000;
-        }
-        let bkpt_pc = SILICON_RUN_SLED + (sled.len() as u32) - 2;
-        let start = emu.cycles();
-        while emu.core(0).regs.pc() != bkpt_pc && emu.cycles().saturating_sub(start) < budget {
-            emu.step().expect("Serial step is infallible");
-        }
-        assert_eq!(
-            emu.core(0).regs.pc(),
-            bkpt_pc,
-            "sled did not reach BKPT within {budget} cycles (PC=0x{:08X})",
-            emu.core(0).regs.pc(),
-        );
-        emu
-    }
-
-    /// EMU-side correctness check for `dma_pio_rx_paced` — verifies
-    /// that the sled's PIO+DMA setup produces the expected DMA-side
-    /// observables.  This is the EMU half of the silicon diff: if HW
-    /// observes anything different, the silicon scenario fails (which
-    /// is exactly the point).
     #[test]
     fn test_dma_pio_rx_paced_sled_on_emu() {
-        // Sled-execution budget: tight ceiling above the measured EMU
-        // baseline (67 sysclks 2026-05-06) so a runaway pacing bug
-        // (e.g. DMA never advancing, BUSY-poll spinning forever) trips
-        // the budget assertion fast instead of hiding under a generous
-        // 4000-cycle margin.  500 = ~7× headroom.
-        let mut emu = run_dma_pio_sled_on_emu(SLED_DMA_PIO_RX_PACED, 500);
+        let mut emu = run_dma_sled_on_emu("dma_pio_rx_paced");
         // 8 destination words at 0x2000_0B00..0x2000_0B1C must each be
         // 0x0000_0004 (the constant the SET X,4 / IN X,32 program autopushes).
         for i in 0..8u32 {
@@ -4430,10 +4339,7 @@ mod tests {
     /// drain spin in the sled, PIO0 SM0 TX FIFO must be empty.
     #[test]
     fn test_dma_pio_tx_paced_sled_on_emu() {
-        // Sled-execution budget: tight ceiling above the measured EMU
-        // baseline (90 sysclks 2026-05-06).  500 = ~5.5× headroom; see
-        // `test_dma_pio_rx_paced_sled_on_emu` for the rationale.
-        let mut emu = run_dma_pio_sled_on_emu(SLED_DMA_PIO_TX_PACED, 500);
+        let mut emu = run_dma_sled_on_emu("dma_pio_tx_paced");
         // PIO0 FLEVEL TX nibble (bits[3:0]) for SM0 must be 0.
         let flevel = emu.mmio_read32(PIO0_BASE + 0x00C);
         assert_eq!(
@@ -4463,32 +4369,12 @@ mod tests {
         );
     }
 
-    /// Drive every red-path scenario through the same EMU-side
-    /// sequence that `run_scenario` uses — apply setup writes, advance
-    /// `max_sysclks` cycles with both cores halted, then read the
-    /// observables — and assert each one leaves EMU with **zero** in
-    /// every masked bit. Any non-zero silicon observation (the whole
-    /// point of a red-path witness) therefore diverges. This is the
-    /// local half of the HW != EMU contract: the HW side is gated on
-    /// real silicon and runs in Arthur's lab, but the EMU side must
-    /// hold here or the red-path catalogue is silently green.
-    ///
-    /// If a future phase wires a real peripheral model at one of these
-    /// addresses, this test starts passing with a non-zero value — the
-    /// signal to replace that scenario with a fresh unmodelled one.
+    // These negative controls must still read zero in the emulator.
     #[test]
     fn test_red_path_emu_observables_are_zero_under_mask() {
-        use rp2350_emu::{Config, EmulatorBuilder};
         for sc in RED_PATH_SCENARIOS {
-            let mut emu = EmulatorBuilder::new(Config::default())
-                .step_quantum(1)
-                .build()
-                .unwrap();
+            let mut emu = scenario_emulator(sc.setup);
             emu.core_mut(0).halt();
-            emu.core_mut(1).halt();
-            for &(addr, val) in sc.setup {
-                emu.mmio_write32(addr, val);
-            }
             emu.run(sc.max_sysclks as u64)
                 .expect("Serial run is infallible");
             for &(addr, mask) in sc.observe {

@@ -116,13 +116,13 @@ fn funcsel_selects_exactly_one_output_source() {
     emu.bus.sio.gpio_out = 1 << 5;
     emu.bus.sio.gpio_oe = 1 << 5;
     emu.bus.pio[0].pad_oe = 1 << 5;
-    emu.update_gpio();
+    emu.bus.update_gpio();
     assert!(!emu.gpio_read(5));
     select_gpio(&mut emu, 5, 5);
-    emu.update_gpio();
+    emu.bus.update_gpio();
     assert!(emu.gpio_read(5));
     select_gpio(&mut emu, 5, 6);
-    emu.update_gpio();
+    emu.bus.update_gpio();
     assert!(!emu.gpio_read(5));
 }
 
@@ -143,7 +143,7 @@ fn test_gpio_merge_independent_pins() {
     emu.bus.pio[0].pad_oe = 1 << 5;
     emu.bus.pio[0].pad_out = 1 << 5;
 
-    emu.update_gpio();
+    emu.bus.update_gpio();
     let gpio_in = emu.bus.gpio_in.load(Ordering::Relaxed);
     assert_ne!(gpio_in & (1 << 5), 0, "PIO pin 5 appears");
     assert_ne!(gpio_in & (1 << 10), 0, "SIO pin 10 appears");
@@ -243,7 +243,7 @@ fn update_gpio_maps_pio_gpiobase_16_outputs_to_gpio_in_hi() {
     emu.bus.pio[2].pad_out = 1 << 3;
     emu.bus.pio[2].pad_oe = 1 << 3;
 
-    emu.update_gpio();
+    emu.bus.update_gpio();
 
     let lo = emu.bus.gpio_in.load(Ordering::Relaxed);
     let hi = emu.bus.gpio_in_hi.load(Ordering::Relaxed);
@@ -272,7 +272,7 @@ fn gpio_external_in_hi_preserved_in_gpio_in_hi_merge() {
     emu.bus.pio[1].pad_oe = 1 << 18; // would drive GPIO34 low.
     emu.bus.set_gpio_external_in_hi(1 << 2, 1 << 2);
 
-    emu.update_gpio();
+    emu.bus.update_gpio();
 
     assert_eq!(
         emu.bus.gpio_in_hi.load(Ordering::Relaxed) & (1 << 2),

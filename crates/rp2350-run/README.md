@@ -12,9 +12,12 @@ cargo run --release -p rp2350-run -- firmware.uf2 FLASH=4 PSRAM=8 SD=card
 
 The image is a `.uf2`, an `.elf` or a `.bin` for the start of the flash.
 
+See [tested Murr configurations](../../docs/murr.md) for peripheral examples and
+[RP2350B A2 measurements](../../docs/rp2350-a2.md) for timing limits.
+
 ## Keys
 
-What a board has outside the chip is off if its key is not given, or 0:
+Omit the device key to leave that device disconnected. `PSRAM_CS=0` and `SD_CS=0` both select GPIO0.
 
 | Key | |
 |---|---|
@@ -22,15 +25,15 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `FLASH_FILE=FILE` | what the flash holds from one run to the next: read at the start if the file is there, the image over it, and written at the end |
 | `PSRAM=8` | a PSRAM chip on chip select 1: 2, 4, 8 or 16 MB |
 | `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
-| `SD=PATH` | an SD card on SPI0. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
-| `SD_BUS=PIO` | the card is at SCK 6, MOSI 7, MISO 4 for a firmware that drives it by a PIO program; `SPI0` if not given |
+| `SD=PATH` | an SD card. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
+| `SD_BUS=SPI1` | `SPI0` (default, also `SPI`), `SPI1` or `PIO`. The PIO wiring is SCK 6, MOSI 7, MISO 4. |
 | `TIMING=1` | Model flash and PSRAM wait states from the QMI registers. The default omits these wait states. |
-| `SD_CS=5` | the GPIO of the card's chip select, 5 if not given |
+| `SD_CS=5` | GPIO 0 through 47 for chip select. The default is GPIO5. |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
 | `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |
 | `MOUSE=1` | a PS/2 mouse with a wheel, CLK on GPIO 0, DAT on 1. A console on UART0 has the same pins |
-| `PAD=1` | an NES pad: CLK on GPIO 20, LATCH 21, DATA 26 |
+| `PAD=1` | NES pad with the Murr M2 wiring, equivalent to `PAD=20,21,26`. Use `PAD=CLK,LATCH,DATA` for other GPIOs, such as `PAD=20,26,21` for Pico PlayStation or `PAD=14,15,16` for M1. |
 | `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK`, `COMPUTER`, or a serial adapter, `ACM` or `CH340`. A script can change it |
 | `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
 | `USB_SERIAL=PORT` | what is at the other end of the serial adapter in the USB port: a program at that TCP port of this computer |
@@ -53,6 +56,13 @@ DTR and the actual transfer size. It accounts for receive delay, chip
 select setup, hold, deselect, cooldown, maximum select and page breaks.
 Cache hits do not start a transfer. This estimates digital timing and
 does not predict whether a board can operate at a given clock rate.
+
+The runner honors SDK watchdog restarts through the boot ROM when
+PSM.WDSEL selects both cores and the peripheral reset controller.
+The watchdog uses the TICKS divider. SRAM, watchdog scratch words,
+external memories and attached devices survive the reboot. A script
+can wait for a second banner without starting another process. Selective
+domain resets and a ROM request to enter BOOTSEL remain separate cases.
 
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,

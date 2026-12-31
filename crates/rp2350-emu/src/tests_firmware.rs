@@ -160,6 +160,30 @@ fn sio_high_bank_has_a_reserved_byte() {
 }
 
 #[test]
+fn wired_clock_release_is_visible_within_a_quantum() {
+    use crate::core::bus_trait::{CoreBus, GpioOp};
+    let mut emu = crate::Emulator::new(Default::default());
+    for pin in [0, 46] {
+        let bit = 1 << (pin % 32);
+        let bank = pin / 32;
+        emu.gpio_wire(1 << pin, 1 << pin);
+        crate::pio_tests::select_gpio(&mut emu, pin, 5);
+        let bus = &mut emu.bus;
+        let input = 0xd000_0004 + bank * 4;
+        assert_eq!(bus.read32(input, 0) & bit, bit);
+        bus.write32(0xd000_0038 + bank * 4, bit, 0);
+        assert_eq!(bus.gpio_read_in(bank as usize) & bit, 0);
+        bus.gpio_write(true, bank as usize, GpioOp::Clear, bit);
+        assert_eq!(bus.read32(input, 0) & bit, bit);
+        bus.gpio_write(true, bank as usize, GpioOp::Set, bit);
+        bus.write32(0xd000_0040 + bank * 4, bit, 0);
+        assert_eq!(bus.gpio_read_in(bank as usize) & bit, bit);
+        let events = bus.read32(0x4002_8230 + pin / 8 * 4, 0);
+        assert_eq!((events >> (pin % 8 * 4)) & 15, 0xe);
+    }
+}
+
+#[test]
 fn inover_applies_to_sio_but_not_the_irq_input() {
     let mut emu = crate::Emulator::new(Default::default());
     emu.bus.write32(GPIO_CTRL + 46 * 8, 2 << 16 | 31, 0);
@@ -348,6 +372,32 @@ fn the_pins_above_31() {
     assert_eq!(bus.read32(0xD000_0010, 0), 0, "the other bank");
 }
 
+#[test]
+fn spi1_chip_select_uses_the_physical_high_pad() {
+    const SPI1: u32 = 0x4008_8000;
+    let (_, mut bus) = core_and_bus();
+    bus.spi[1].attach(Box::new(Echo(0)), 43);
+    bus.write32(SPI1 + 0x10, 2, 0);
+    bus.write32(SPI1, 7, 0);
+    bus.write32(SPI1 + 4, 2, 0);
+    let receive = |bus: &mut Bus| {
+        bus.write32(SPI1 + 8, 0, 0);
+        bus.tick_peripherals(2000);
+        bus.read32(SPI1 + 8, 0)
+    };
+    bus.write32(0xd000_003c, 1 << 11, 0);
+    bus.write32(GPIO_CTRL + 43 * 8, 5, 0);
+    assert_eq!(
+        receive(&mut bus),
+        0xff,
+        "an isolated output cannot select SPI1"
+    );
+    bus.write32(GPIO_PAD + 43 * 4, 0x16, 0);
+    assert_eq!(receive(&mut bus), 0x11);
+    bus.write32(0xd000_001c, 1 << 11, 0);
+    assert_eq!(receive(&mut bus), 0xff);
+}
+
 struct Echo(u8);
 impl SpiDevice for Echo {
     fn select(&mut self, selected: bool) {
@@ -366,6 +416,8 @@ fn spi_receives_what_it_sends_for() {
     const SPI0: u32 = 0x4008_0000;
     let (_, mut bus) = core_and_bus();
     bus.spi[0].attach(Box::new(Echo(0)), 5);
+    bus.write32(GPIO_CTRL + 5 * 8, 5, 0);
+    bus.write32(GPIO_PAD + 5 * 4, 0x56, 0);
     bus.write32(SPI0 + 0x10, 2, 0); // CPSR
     bus.write32(SPI0, 7, 0); // CR0: 8 bits
     bus.write32(SPI0 + 4, 2, 0); // CR1.SSE

@@ -52,6 +52,14 @@ impl Psm {
         }
     }
 
+    pub(crate) fn watchdog_resets_system(&self) -> bool {
+        const PROC0: u32 = 1 << 23;
+        const PROC1: u32 = 1 << 24;
+        const RESETS: u32 = 1 << 4;
+        const SYSTEM: u32 = PROC0 | PROC1 | RESETS;
+        self.wdsel & SYSTEM == SYSTEM
+    }
+
     /// Read a word. `DONE` mirrors `FRCE_ON` (instant handshake).
     pub fn read32(&self, offset: u32) -> u32 {
         match offset {

@@ -241,6 +241,10 @@ impl DmaChannel {
         ((self.ctrl & CTRL_TREQ_SEL_MASK) >> CTRL_TREQ_SEL_SHIFT) as u8
     }
 
+    fn reads_xip(&self) -> bool {
+        self.read_addr >> 28 == 1
+    }
+
     /// PIO RX can request a transfer before the channel starts.
     fn observes_requests(&self) -> bool {
         let treq = self.treq_sel();
@@ -312,9 +316,12 @@ pub struct ChannelTransferEvent {
     pub last_src_addr: u32,
 }
 
-// A2, measured from the trigger. The first beat includes pipeline fill.
-// The last write reaches SRAM one clock before BUSY clears.
+// A2. An unpaced SRAM write is visible one clock before the count decreases.
+// With a fresh DREQ the FIFO read precedes the destination write by three clocks.
 const FIRST_BEAT_CYCLES: u32 = 4;
+const XIP_READ_CYCLES: u32 = 5;
+const DREQ_TO_READ: u32 = 3;
+const READ_TO_WRITE: u32 = 3;
 const COMPLETION_CYCLES: u32 = 1;
 
 enum BeatStage {
@@ -699,6 +706,27 @@ impl Dma {
         }
     }
 
+    fn advance_beat(&mut self, bus: &mut Bus) -> bool {
+        let Some(beat) = &mut self.pending else {
+            return false;
+        };
+        beat.remaining -= 1;
+        if beat.remaining != 0 {
+            return true;
+        }
+        let beat = self.pending.take().unwrap();
+        match beat.stage {
+            BeatStage::Read => self.issue_transfer(beat.channel, bus),
+            BeatStage::Write(value) => self.write_beat(beat.channel, value, 0, bus),
+            BeatStage::Complete => {
+                let last = self.channels[beat.channel].trans_count & TRANS_COUNT_MASK == 1;
+                self.complete_beat(beat.channel);
+                return last;
+            }
+        }
+        true
+    }
+
     /// Advance the pacing timers and issue at most one transfer.
     pub fn tick(&mut self, bus: &mut Bus) -> bool {
         // DMA-internal timers (TREQ 59–62). Format: X[31:16]:Y[15:0],
@@ -720,6 +748,7 @@ impl Dma {
             }
         }
 
+        let timed = bus.xip_cache.qmi.is_some();
         let mut high = 0u16;
         let mut low = 0u16;
         for (i, ch) in self.channels.iter().enumerate() {
@@ -738,10 +767,13 @@ impl Dma {
                     let pulse = self.timer_dreq_asserted[(treq - DREQ_TIMER0) as usize];
                     *credits = (*credits + u8::from(pulse)).min(MOST_CREDITS);
                 }
-                // The bus exposes FIFO readiness as a level. Retain a request
-                // across arbitration without counting the same word twice.
-                treq if bus.dreq(treq) => *credits = 1,
-                _ => {}
+                DREQ_PWM_WRAP0..=crate::dreq::DREQ_PWM_WRAP11 => {}
+                // A FIFO can stay ready until a delayed write reaches it.
+                // Latching that level would grant a second transfer for one slot.
+                treq => *credits = u8::from(bus.dreq(treq)),
+            }
+            if timed && *credits == 0 && ch.busy {
+                self.starting |= 1 << i;
             }
             if *credits != 0 && ch.busy && ch.ctrl & CTRL_EN != 0 {
                 if ch.ctrl & CTRL_HIGH_PRIORITY != 0 {
@@ -752,16 +784,7 @@ impl Dma {
             }
         }
 
-        if let Some(beat) = &mut self.pending {
-            beat.remaining -= 1;
-            if beat.remaining == 0 {
-                let beat = self.pending.take().unwrap();
-                match beat.stage {
-                    BeatStage::Read => self.issue_transfer(beat.channel, bus),
-                    BeatStage::Write(value) => self.write_beat(beat.channel, value, bus),
-                    BeatStage::Complete => self.complete_beat(beat.channel),
-                }
-            }
+        if self.advance_beat(bus) {
             return true;
         }
 
@@ -785,10 +808,16 @@ impl Dma {
         } else {
             return false;
         } as usize;
-        if self.starting & (1 << index) != 0 && bus.xip_cache.qmi.is_some() {
+        if self.starting & (1 << index) != 0 && timed {
             self.pending = Some(PendingBeat {
                 channel: index,
-                remaining: FIRST_BEAT_CYCLES,
+                remaining: if self.channels[index].treq_sel() != DREQ_FORCE {
+                    DREQ_TO_READ
+                } else if self.channels[index].reads_xip() {
+                    XIP_READ_CYCLES
+                } else {
+                    FIRST_BEAT_CYCLES
+                },
                 stage: BeatStage::Read,
             });
         } else {
@@ -885,6 +914,13 @@ impl Dma {
         self.starting &= !(1 << ch_idx);
         let size = ch.transfer_size();
         let before = bus.extra_wait_states;
+        if first
+            && ch.reads_xip()
+            && let Some(qmi) = &mut bus.xip_cache.qmi
+        {
+            // On a miss the first QMI transfer follows the XIP tag lookup.
+            qmi.cycle += 1;
+        }
         let mut value = self.dma_routed_read(ch.read_addr, size, bus);
         let treq = ch.treq_sel();
         if treq <= DREQ_PIO2_RX3 && treq & 4 != 0 {
@@ -893,19 +929,28 @@ impl Dma {
         if ch.ctrl & CTRL_BSWAP != 0 {
             value = swap_bytes(value, size);
         }
-        if bus.xip_cache.qmi.is_some() && bus.extra_wait_states > before {
-            self.pending = Some(PendingBeat {
-                channel: ch_idx,
-                remaining: bus.extra_wait_states - before + u32::from(first),
-                stage: BeatStage::Write(value),
-            });
+        if bus.xip_cache.qmi.is_some() {
+            let mut wait = bus.extra_wait_states - before;
             bus.extra_wait_states = before;
-        } else {
-            self.write_beat(ch_idx, value, bus);
+            if first && treq != DREQ_FORCE {
+                wait += READ_TO_WRITE;
+            } else if first && wait != 0 {
+                wait += 1;
+            }
+            if wait != 0 {
+                self.pending = Some(PendingBeat {
+                    channel: ch_idx,
+                    remaining: wait,
+                    stage: BeatStage::Write(value),
+                });
+                return;
+            }
         }
+        let count_delay = if ch.reads_xip() { 0 } else { COMPLETION_CYCLES };
+        self.write_beat(ch_idx, value, count_delay, bus);
     }
 
-    fn write_beat(&mut self, ch_idx: usize, value: u32, bus: &mut Bus) {
+    fn write_beat(&mut self, ch_idx: usize, value: u32, count_delay: u32, bus: &mut Bus) {
         let ch = self.channels[ch_idx];
         let size = ch.transfer_size();
         let before = bus.extra_wait_states;
@@ -945,8 +990,7 @@ impl Dma {
         }
 
         if bus.xip_cache.qmi.is_some() {
-            let last = ch.trans_count & TRANS_COUNT_MASK == 1;
-            let wait = bus.extra_wait_states - before + if last { COMPLETION_CYCLES } else { 0 };
+            let wait = bus.extra_wait_states - before + count_delay;
             bus.extra_wait_states = before;
             if wait != 0 && ch.busy {
                 self.pending = Some(PendingBeat {
@@ -1115,6 +1159,7 @@ mod tests {
     //! Phase 3 DMA tests (HLD V5 §5.6).
 
     use super::*;
+    use crate::peripherals::qmi::{M1_RFMT, M1_TIMING, QMI_BASE};
 
     // ----------------------------------------------------------------
     // Unit tests — field decoding & apply_ring
@@ -1278,8 +1323,8 @@ mod tests {
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.attach_psram(4096);
-        bus.write32(0x400d_0020, 0x201e_2201, 0);
-        bus.write32(0x400d_0024, 0x612aa, 0);
+        bus.write32(QMI_BASE + M1_TIMING, 0x201e_2201, 0);
+        bus.write32(QMI_BASE + M1_RFMT, 0x612aa, 0);
         bus.set_xip_timing(crate::XipTimingConfig {
             auto_qmi_timing: true,
             ..Default::default()
@@ -1301,28 +1346,110 @@ mod tests {
     #[test]
     fn timed_dma_keeps_the_channel_busy_until_the_last_beat() {
         const DST: u32 = 0x2000_1000;
-        for (source, before_write) in [(0x2000_0100, 4), (0x1500_0100, 29)] {
+        for (source, before_irq, early_value) in [
+            (0x2000_0100, 5, 42),
+            (0x1500_0100, 30, 0),
+            (0x1100_0100, 38, 0),
+        ] {
             let mut bus = timed_dma();
             bus.psram_mut()[0x100] = 42;
             bus.write32(0x2000_0100, 42, 0);
             bus.write32(DMA_BASE + 0x40 + CH_AL1_CTRL, CTRL_EN, 0);
             bus.write32(DMA_BASE + 0x40 + CH_TRANS_COUNT, 1, 0);
             start_word(&mut bus, source, DST, DREQ_FORCE, 1);
-            bus.tick_dma_n(before_write);
+            bus.tick_dma_n(before_irq - 1);
             assert_eq!(bus.read32(DST, 0), 0);
             bus.tick_dma();
-            assert_eq!(bus.read32(DST, 0), 42);
+            assert_eq!(bus.read32(DST, 0), early_value);
             assert!(bus.dma.channel(0).busy);
             assert!(!bus.dma.channel(1).busy);
             assert_eq!(bus.dma.channel(0).trans_count, 1);
             assert_eq!(bus.dma.intr(), 0);
             bus.tick_dma();
+            assert_eq!(bus.read32(DST, 0), 42);
             assert!(!bus.dma.channel(0).busy);
             assert!(bus.dma.channel(1).busy);
             assert_eq!(bus.dma.channel(0).trans_count, 0);
             assert_eq!(bus.dma.intr(), 1);
             assert_eq!(bus.take_dma_wait_cycles(), 0);
         }
+    }
+
+    #[test]
+    fn timed_dma_waits_for_each_fresh_pio_request() {
+        const RXF0: u32 = 0x5020_0020;
+        const DST: u32 = 0x2000_1000;
+        let mut bus = timed_dma();
+        bus.write32(DMA_BASE + CH_READ_ADDR, RXF0, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, DST, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 3, 0);
+        let ctrl = make_ctrl(
+            true,
+            2,
+            false,
+            true,
+            crate::dreq::DREQ_PIO0_RX0,
+            0,
+            0,
+            false,
+        );
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+        for i in 0..2 {
+            bus.tick_dma_n(10);
+            assert!(bus.pio[0].push_rx(0, 11 + i));
+            bus.tick_dma_n(3);
+            assert_eq!(bus.pio[0].sm[0].rx_fifo_level(), 1);
+            if i == 1 {
+                // The next request can arrive on the same clock as the pending read.
+                assert!(bus.pio[0].push_rx(0, 13));
+            }
+            bus.tick_dma();
+            assert_eq!(u32::from(bus.pio[0].sm[0].rx_fifo_level()), i);
+            bus.tick_dma_n(2);
+            assert_eq!(bus.read32(DST + i * 4, 0), 0);
+            assert_eq!(bus.dma.channel(0).trans_count, 3 - i);
+            bus.tick_dma();
+            assert_eq!(bus.read32(DST + i * 4, 0), 11 + i);
+            assert_eq!(bus.dma.channel(0).trans_count, 2 - i);
+        }
+        bus.tick_dma_n(2);
+        assert_eq!(bus.read32(DST + 8, 0), 13);
+        assert_eq!(bus.dma.intr(), 1);
+    }
+
+    #[test]
+    fn chained_qmi_update_takes_the_same_clocks_in_a_batch() {
+        const SRC: u32 = 0x2000_0100;
+        const DST: u32 = 0x2000_1000;
+        let start = || {
+            let mut bus = timed_dma();
+            bus.psram_mut()[0] = 42;
+            bus.write32(SRC, 0x601e_2202, 0);
+            let ch1 = DMA_BASE + 0x40;
+            bus.write32(ch1 + CH_READ_ADDR, 0x1500_0000, 0);
+            bus.write32(ch1 + CH_WRITE_ADDR, DST, 0);
+            bus.write32(ch1 + CH_TRANS_COUNT, 1, 0);
+            let ctrl = make_ctrl(true, 2, false, false, DREQ_FORCE, 1, 0, false);
+            bus.write32(ch1 + CH_AL1_CTRL, ctrl, 0);
+            start_word(&mut bus, SRC, QMI_BASE + M1_TIMING, DREQ_FORCE, 1);
+            bus
+        };
+        let mut stepped = start();
+        let mut batched = start();
+        let last_clock = (0..128)
+            .find(|&clock| {
+                stepped.master_cycle = clock;
+                stepped.tick_dma();
+                stepped.dma.intr() == 0b11
+            })
+            .expect("chained DMA did not finish");
+        assert_eq!(stepped.read32(DST, 0), 42);
+        batched.tick_dma_n(last_clock as u32);
+        assert_eq!(batched.dma.intr(), 0b01);
+        assert_eq!(batched.read32(DST, 0), 0);
+        batched.tick_dma();
+        assert_eq!(batched.dma.intr(), 0b11);
+        assert_eq!(batched.read32(DST, 0), 42);
     }
 
     #[test]
@@ -1337,6 +1464,31 @@ mod tests {
         assert_eq!(bus.read32(0x2000_1000, 0), 0);
         assert_eq!(bus.dma.intr(), 0);
         assert!(bus.dma.is_idle());
+    }
+
+    #[test]
+    fn one_free_fifo_slot_cannot_accept_two_pending_writes() {
+        use crate::bus::RESET_HSTX;
+        use crate::dreq::DREQ_HSTX;
+        use crate::peripherals::hstx::HSTX_FIFO_BASE;
+
+        let mut bus = timed_dma();
+        bus.write32(0x4002_3000, 1 << RESET_HSTX, 0);
+        let fifo = HSTX_FIFO_BASE + 4;
+        for word in 0..7 {
+            bus.write32(fifo, word, 0);
+        }
+        assert!(bus.dreq(DREQ_HSTX));
+        bus.write32(DMA_BASE + CH_READ_ADDR, 0x2000_1000, 0);
+        bus.write32(DMA_BASE + CH_WRITE_ADDR, fifo, 0);
+        bus.write32(DMA_BASE + CH_TRANS_COUNT, 2, 0);
+        let ctrl = make_ctrl(true, 2, true, false, DREQ_HSTX, 0, 0, false);
+        bus.write32(DMA_BASE + CH_CTRL_TRIG, ctrl, 0);
+        bus.tick_dma_n(32);
+        assert!(!bus.dreq(DREQ_HSTX));
+        assert_eq!(bus.dma.channel(0).trans_count, 1);
+        assert!(bus.dma.channel(0).busy);
+        assert_eq!(bus.dma.intr(), 0);
     }
 
     #[test]

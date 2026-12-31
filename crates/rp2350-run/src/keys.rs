@@ -1,23 +1,26 @@
-//! The command line: an image and KEY=VALUE. Everything outside the chip is
-//! off if its key is not given, or 0.
+//! Parse the firmware image and optional device settings.
+
+use rp2350_emu::peripherals::io_bank0::GPIO_COUNT;
 
 pub const USAGE: &str = "usage: rp2350-run IMAGE [KEY=VALUE]...
   IMAGE        .uf2, .elf or .bin (for the start of the flash)
-outside the chip, off if not given or 0:
+External devices are optional. GPIO0 is a valid chip select.
   FLASH=4      a flash chip of 4 MB on chip select 0 (1, 2, 4, 8, 16)
   FLASH_FILE=FILE
                what the flash holds, from the last run: read at the start if
                the file is there, the image over it, and written at the end
   PSRAM=8      a PSRAM chip of 8 MB on chip select 1 (2, 4, 8, 16)
   PSRAM_CS=47  check CS1n wiring on GPIO 0, 8, 19 or 47 (omit to skip the check)
-  SD=PATH      an SD card on SPI0: an image, which is written to as well, or
+  SD=PATH      an SD card: an image, which is written to as well, or
                a folder, whose files are copied to a FAT32 card in memory
-  SD_CS=5      the GPIO of its chip select, 5 if not given
+  SD_BUS=SPI0  SPI0 (default), SPI1, or PIO on GPIO 6/7/4
+  SD_CS=5      chip-select GPIO 0 to 47, 5 if not given
+  TIMING=1     follow the QMI registers and step peripherals every clock
   SCREEN=HDMI  a monitor on GPIO 12 to 19 (HDMI, VGA)
   SOUND=PWM    a listener at the sound (PWM: GPIO 10 and 11; I2S: 9 to 11)
   KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
   MOUSE=1      a PS/2 mouse on GPIO 0 and 1, where the console's UART is too
-  PAD=1        an NES pad on GPIO 20, 21 and 26
+  PAD=1        an NES pad on GPIO 20, 21 and 26, or PAD=CLK,LATCH,DATA
   USB=KEYBOARD what is in the USB port at the start (KEYBOARD, MOUSE, STICK,
                COMPUTER, and the serial adapters ACM and CH340); a script can
                change it
@@ -71,6 +74,40 @@ pub const USB: [(&str, Usb); 6] = [
     ("COMPUTER", Usb::Computer),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdBus {
+    Spi(usize),
+    Pio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadPins {
+    pub clock: u32,
+    pub latch: u32,
+    pub data: u32,
+}
+
+impl PadPins {
+    fn parse(value: &str) -> Result<Option<Self>, String> {
+        let pins = match value {
+            "0" => return Ok(None),
+            "1" => "20,21,26",
+            pins => pins,
+        };
+        let invalid =
+            || format!("PAD={value} needs 0, 1 or three distinct GPIOs CLK,LATCH,DATA (0..47)");
+        let mut values = pins.split(',');
+        let mut pin = || gpio_number(values.next()?).map(u32::from);
+        let clock = pin().ok_or_else(invalid)?;
+        let latch = pin().ok_or_else(invalid)?;
+        let data = pin().ok_or_else(invalid)?;
+        if values.next().is_some() || clock == latch || latch == data || clock == data {
+            return Err(invalid());
+        }
+        Ok(Some(Self { clock, latch, data }))
+    }
+}
+
 #[derive(Debug)]
 pub struct Keys {
     pub image: String,
@@ -82,15 +119,14 @@ pub struct Keys {
     pub psram_cs: Option<u8>,
     pub sd: Option<String>,
     pub sd_cs: u8,
+    pub sd_bus: SdBus,
     /// Wait states of the flash and the PSRAM, by the QMI registers.
     pub timing: bool,
-    /// The card is at the pins of a PIO program, not at SPI0.
-    pub sd_pio: bool,
     pub screen: Option<Screen>,
     pub sound: Option<Sound>,
     pub keyboard: bool,
     pub mouse: bool,
-    pub pad: bool,
+    pub pad: Option<PadPins>,
     pub usb: Option<Usb>,
     pub stick: Option<String>,
     pub usb_serial: Option<u16>,
@@ -103,6 +139,13 @@ pub struct Keys {
     pub picture: Option<String>,
     pub record: Option<String>,
     pub dump: Option<String>,
+}
+
+fn gpio_number(value: &str) -> Option<u8> {
+    value
+        .parse()
+        .ok()
+        .filter(|&pin| usize::from(pin) < GPIO_COUNT)
 }
 
 fn number(key: &str, value: &str) -> Result<u64, String> {
@@ -162,13 +205,13 @@ impl Keys {
             psram_cs: None,
             sd: None,
             sd_cs: 5,
-            sd_pio: false,
+            sd_bus: SdBus::Spi(0),
             timing: false,
             screen: None,
             sound: None,
             keyboard: false,
             mouse: false,
-            pad: false,
+            pad: None,
             usb: None,
             stick: None,
             usb_serial: None,
@@ -189,30 +232,31 @@ impl Keys {
                 keys.image = arg.clone();
                 continue;
             };
+            let chip_select = || {
+                gpio_number(value).ok_or_else(|| format!("{key}={value} needs a GPIO from 0 to 47"))
+            };
             match key {
                 "FLASH" => keys.flash = megabytes(key, value, &[1, 2, 4, 8, 16])?,
                 "FLASH_FILE" => {
                     keys.flash_file = (!matches!(value, "" | "0")).then(|| value.into())
                 }
                 "PSRAM" => keys.psram = megabytes(key, value, &[2, 4, 8, 16])?,
-                "PSRAM_CS" => {
-                    keys.psram_cs = Some(
-                        value
-                            .parse()
-                            .map_err(|_| format!("{key}={value}: expected a GPIO number"))?,
-                    );
-                }
+                "PSRAM_CS" => keys.psram_cs = Some(chip_select()?),
                 "SD" => keys.sd = (!matches!(value, "" | "0")).then(|| value.into()),
-                "SD_CS" => {
-                    keys.sd_cs = match number(key, value)? {
-                        n @ 0..32 => n as u8,
-                        _ => return Err(format!("{key}={value}: a GPIO from 0 to 31")),
-                    }
-                }
+                "SD_CS" => keys.sd_cs = chip_select()?,
                 "TIMING" => keys.timing = on(key, value)?,
                 "SD_BUS" => {
-                    keys.sd_pio =
-                        one_of(key, value, &[("SPI", false), ("PIO", true)])?.unwrap_or(false)
+                    keys.sd_bus = one_of(
+                        key,
+                        value,
+                        &[
+                            ("SPI", SdBus::Spi(0)),
+                            ("SPI0", SdBus::Spi(0)),
+                            ("SPI1", SdBus::Spi(1)),
+                            ("PIO", SdBus::Pio),
+                        ],
+                    )?
+                    .unwrap_or(SdBus::Spi(0));
                 }
                 "SCREEN" => {
                     keys.screen =
@@ -223,7 +267,7 @@ impl Keys {
                 }
                 "KEYBOARD" => keys.keyboard = on(key, value)?,
                 "MOUSE" => keys.mouse = on(key, value)?,
-                "PAD" => keys.pad = on(key, value)?,
+                "PAD" => keys.pad = PadPins::parse(value)?,
                 "USB" => keys.usb = one_of(key, value, &USB)?,
                 "STICK" => keys.stick = (!matches!(value, "" | "0")).then(|| value.into()),
                 "USB_SERIAL" => keys.usb_serial = tcp(key, value)?,
@@ -287,7 +331,7 @@ mod tests {
         let k = parse(&["a.uf2"]).unwrap();
         assert_eq!((k.flash, k.psram, k.sd), (0, 0, None));
         assert_eq!((k.screen, k.sound), (None, None));
-        assert!(!k.keyboard && !k.mouse && !k.pad);
+        assert!(!k.keyboard && !k.mouse && k.pad.is_none());
         let k = parse(&["a.uf2", "FLASH=16", "PSRAM=0", "SD=0"]).unwrap();
         assert_eq!((k.flash, k.psram, k.sd), (16, 0, None));
         assert_eq!(
@@ -315,7 +359,33 @@ mod tests {
             Some(0)
         );
         assert!(parse(&["a.bin", "PSRAM_CS=47"]).is_err());
+        assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=48"]).is_err());
         assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=256"]).is_err());
+    }
+
+    #[test]
+    fn pad_wiring_uses_clock_latch_data_order() {
+        assert_eq!(PadPins::parse("0").unwrap(), None);
+        assert_eq!(PadPins::parse("1"), PadPins::parse("20,21,26"));
+        let pad = parse(&["test.uf2", "PAD=20,26,21"]).unwrap().pad.unwrap();
+        assert_eq!((pad.clock, pad.latch, pad.data), (20, 26, 21));
+        assert!(PadPins::parse("32,45,47").is_ok());
+        for pins in ["20,21", "20,21,22,23", "20,20,21", "0,48,1", "clk,1,2"] {
+            assert!(PadPins::parse(pins).is_err());
+        }
+    }
+
+    #[test]
+    fn sd_bus_and_chip_select_are_independent() {
+        for key in ["SD_BUS=SPI", "SD_BUS=SPI0"] {
+            assert_eq!(parse(&["a.bin", key]).unwrap().sd_bus, SdBus::Spi(0));
+        }
+        let board = parse(&["a.bin", "SD_BUS=SPI1", "SD_CS=43"]).unwrap();
+        assert_eq!((board.sd_bus, board.sd_cs), (SdBus::Spi(1), 43));
+        assert_eq!(parse(&["a.bin", "SD_BUS=PIO"]).unwrap().sd_bus, SdBus::Pio);
+        assert!(parse(&["a.bin", "SD_BUS=SPI2"]).is_err());
+        assert_eq!(parse(&["a.bin", "SD_CS=0"]).unwrap().sd_cs, 0);
+        assert!(parse(&["a.bin", "SD_CS=48"]).is_err());
     }
 
     #[test]
