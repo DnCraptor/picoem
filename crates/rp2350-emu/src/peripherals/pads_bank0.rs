@@ -12,7 +12,7 @@ pub const VOLTAGE_SELECT_OFFSET: u32 = 0x00;
 const GPIO_PAD_START: u32 = 0x04;
 
 /// Number of user GPIO pads.
-pub const PAD_COUNT: usize = 48;
+pub use super::io_bank0::GPIO_COUNT as PAD_COUNT;
 
 /// One word per pad → `GPIO_PAD_START + 48*4 = 0x04 + 0xC0 = 0xC4`.
 const GPIO_PAD_END: u32 = GPIO_PAD_START + (PAD_COUNT as u32) * 4;

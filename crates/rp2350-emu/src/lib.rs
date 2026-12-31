@@ -1150,54 +1150,39 @@ impl Emulator {
     }
 
     fn tick_pio(&mut self, cycles: u32) {
-        let gpio_pins = (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
-            | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32);
+        let gpio_pins = self.gpio_read_all();
         let resets = self.bus.resets_state;
-        let mut card = self
-            .sd_at_pins
-            .as_deref_mut()
-            .and_then(|card| card.select(gpio_pins).then_some(card));
-        // PIO0/1/2 are gated by their RESETS bits — real hardware holds
-        // PIO inert while its reset line is asserted. RESET_PIO0..2 are
-        // contiguous (11, 12, 13), so `RESET_PIO0 + i` gives the bit
-        // for `pio[i]`.
+        let mut card = self.sd_at_pins.as_deref_mut().and_then(|card| {
+            card.select(self.bus.pads_bank0.chip_select_levels())
+                .then_some(card)
+        });
         for (i, pio) in self.bus.pio.iter_mut().enumerate() {
             let bit = crate::bus::RESET_PIO0 + i as u8;
-            if (resets & (1u32 << bit)) == 0 {
-                let sck = card.as_ref().map_or(0, |c| 1u64 << c.pins.sck);
-                if let Some(card) = &mut card
-                    && (u64::from(pio.pad_oe) << pio.gpio_base()) & sck != 0
-                {
-                    let base = pio.gpio_base();
-                    let others = gpio_pins & !(1 << card.pins.miso);
-                    let first = others | card.level();
-                    pio.step_n_with_outside(cycles, first, |out, _| {
-                        card.see(u64::from(out) << base);
-                        others | card.level()
-                    });
-                } else {
-                    pio.step_n_with_pins(cycles, gpio_pins);
-                }
+            if resets & (1u32 << bit) != 0 {
+                continue;
+            }
+            let base = pio.gpio_base();
+            if let Some(card) = &mut card
+                && (u64::from(pio.pad_oe) << base) & (1 << card.pins.sck) != 0
+            {
+                let others = gpio_pins & !(1 << card.pins.miso);
+                let first = others | card.level();
+                pio.step_n_with_outside(cycles, first, |out, _| {
+                    card.see(u64::from(out) << base);
+                    others | card.level()
+                });
+            } else {
+                pio.step_n_with_pins(cycles, gpio_pins);
             }
         }
         self.route_pio_irqs();
         self.bus.update_gpio();
     }
 
-    /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
-    ///
-    /// Each PIO block has two NVIC lines (IRQ_0 and IRQ_1). The 12-bit
-    /// raw status (INTR) comprises `IRQ[3:0]` flags plus FIFO status
-    /// (TXNFULL / RXNEMPTY). A flag reaches NVIC line N iff
-    /// `(INTR & INTn_INTE) | INTn_INTF != 0`.
-    ///
-    /// PIO IRQs are shared (both cores see them). The IRQ numbers for
-    /// each block are contiguous pairs starting at `IRQ_PIO0_IRQ_0`.
+    /// Both cores see both interrupt lines from each PIO block.
     fn route_pio_irqs(&mut self) {
         use crate::irq::IRQ_PIO0_IRQ_0;
         for i in 0..3 {
-            // Capture INTS values before mutably borrowing `self.bus` for
-            // `assert_irq_shared`.
             let ints0 = self.bus.pio[i].int0_ints_rp2350();
             let ints1 = self.bus.pio[i].int1_ints_rp2350();
             let irq0_line = IRQ_PIO0_IRQ_0 + (i as u32) * 2;

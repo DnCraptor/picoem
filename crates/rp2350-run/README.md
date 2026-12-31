@@ -17,7 +17,7 @@ See [tested Murr configurations](../../docs/murr.md) for peripheral examples and
 
 ## Keys
 
-What a board has outside the chip is off if its key is not given, or 0:
+Omit the device key to leave that device disconnected. `PSRAM_CS=0` and `SD_CS=0` both select GPIO0.
 
 | Key | |
 |---|---|

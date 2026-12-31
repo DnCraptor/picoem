@@ -1,9 +1,10 @@
-//! The command line: an image and KEY=VALUE. Everything outside the chip is
-//! off if its key is not given, or 0.
+//! Parse the firmware image and optional device settings.
+
+use rp2350_emu::peripherals::io_bank0::GPIO_COUNT;
 
 pub const USAGE: &str = "usage: rp2350-run IMAGE [KEY=VALUE]...
   IMAGE        .uf2, .elf or .bin (for the start of the flash)
-outside the chip, off if not given or 0:
+External devices are optional. GPIO0 is a valid chip select.
   FLASH=4      a flash chip of 4 MB on chip select 0 (1, 2, 4, 8, 16)
   FLASH_FILE=FILE
                what the flash holds, from the last run: read at the start if
@@ -96,7 +97,7 @@ impl PadPins {
         let invalid =
             || format!("PAD={value} needs 0, 1 or three distinct GPIOs CLK,LATCH,DATA (0..47)");
         let mut values = pins.split(',');
-        let mut pin = || values.next()?.parse::<u32>().ok().filter(|n| *n < 48);
+        let mut pin = || gpio_number(values.next()?).map(u32::from);
         let clock = pin().ok_or_else(invalid)?;
         let latch = pin().ok_or_else(invalid)?;
         let data = pin().ok_or_else(invalid)?;
@@ -138,6 +139,13 @@ pub struct Keys {
     pub picture: Option<String>,
     pub record: Option<String>,
     pub dump: Option<String>,
+}
+
+fn gpio_number(value: &str) -> Option<u8> {
+    value
+        .parse()
+        .ok()
+        .filter(|&pin| usize::from(pin) < GPIO_COUNT)
 }
 
 fn number(key: &str, value: &str) -> Result<u64, String> {
@@ -224,26 +232,18 @@ impl Keys {
                 keys.image = arg.clone();
                 continue;
             };
+            let chip_select = || {
+                gpio_number(value).ok_or_else(|| format!("{key}={value} needs a GPIO from 0 to 47"))
+            };
             match key {
                 "FLASH" => keys.flash = megabytes(key, value, &[1, 2, 4, 8, 16])?,
                 "FLASH_FILE" => {
                     keys.flash_file = (!matches!(value, "" | "0")).then(|| value.into())
                 }
                 "PSRAM" => keys.psram = megabytes(key, value, &[2, 4, 8, 16])?,
-                "PSRAM_CS" => {
-                    keys.psram_cs = Some(
-                        value
-                            .parse()
-                            .map_err(|_| format!("{key}={value}: expected a GPIO number"))?,
-                    );
-                }
+                "PSRAM_CS" => keys.psram_cs = Some(chip_select()?),
                 "SD" => keys.sd = (!matches!(value, "" | "0")).then(|| value.into()),
-                "SD_CS" => {
-                    keys.sd_cs = match number(key, value)? {
-                        n @ 0..48 => n as u8,
-                        _ => return Err(format!("{key}={value}: a GPIO from 0 to 47")),
-                    }
-                }
+                "SD_CS" => keys.sd_cs = chip_select()?,
                 "TIMING" => keys.timing = on(key, value)?,
                 "SD_BUS" => {
                     keys.sd_bus = one_of(
@@ -359,6 +359,7 @@ mod tests {
             Some(0)
         );
         assert!(parse(&["a.bin", "PSRAM_CS=47"]).is_err());
+        assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=48"]).is_err());
         assert!(parse(&["a.bin", "PSRAM=8", "PSRAM_CS=256"]).is_err());
     }
 
@@ -383,6 +384,8 @@ mod tests {
         assert_eq!((board.sd_bus, board.sd_cs), (SdBus::Spi(1), 43));
         assert_eq!(parse(&["a.bin", "SD_BUS=PIO"]).unwrap().sd_bus, SdBus::Pio);
         assert!(parse(&["a.bin", "SD_BUS=SPI2"]).is_err());
+        assert_eq!(parse(&["a.bin", "SD_CS=0"]).unwrap().sd_cs, 0);
+        assert!(parse(&["a.bin", "SD_CS=48"]).is_err());
     }
 
     #[test]

@@ -438,7 +438,7 @@ impl SdAtPins {
         assert!(
             [pins.sck, pins.mosi, pins.miso, pins.cs]
                 .iter()
-                .all(|&pin| pin < 48)
+                .all(|&pin| usize::from(pin) < super::io_bank0::GPIO_COUNT)
         );
         Self {
             card,
@@ -697,6 +697,38 @@ mod tests {
         let csd = h.block(16);
         let size = u32::from_be_bytes([0, csd[7] & 0x3F, csd[8], csd[9]]);
         assert_eq!((size + 1) * 1024, 4096);
+    }
+
+    #[test]
+    fn pio_card_follows_the_cs_output_with_input_disabled() {
+        use crate::peripherals::{io_bank0::IO_BANK0_BASE, pads_bank0::PADS_BANK0_BASE};
+        const GPIO_HI_OUT: u32 = 0xd000_0014;
+        const GPIO_HI_OE: u32 = 0xd000_0034;
+        const CS: u8 = 43;
+        let mut emu = crate::Emulator::new(Default::default());
+        let pins = SdPins {
+            sck: 6,
+            mosi: 7,
+            miso: 4,
+            cs: CS,
+        };
+        emu.attach_sd_pins(pins, Box::new(vec![0u8; BLOCK]));
+        emu.bus.write32(IO_BANK0_BASE + 4 + 8 * u32::from(CS), 5, 0);
+        emu.bus
+            .write32(PADS_BANK0_BASE + 4 + 4 * u32::from(CS), 0, 0);
+        let mask = 1 << (CS - 32);
+        for (enable, output, selected) in [
+            (0, 0, false),
+            (mask, mask, false),
+            (mask, 0, true),
+            (mask, mask, false),
+        ] {
+            emu.bus.write32(GPIO_HI_OUT, output, 0);
+            emu.bus.write32(GPIO_HI_OE, enable, 0);
+            emu.tick_pio(1);
+            assert!(!emu.gpio_read(CS));
+            assert_eq!(emu.sd_at_pins.as_ref().unwrap().selected, selected);
+        }
     }
 
     #[test]

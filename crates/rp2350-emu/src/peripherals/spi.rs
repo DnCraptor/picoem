@@ -169,7 +169,7 @@ impl SpiRegs {
     /// Puts `device` on the bus, with its chip select at GPIO `cs_pin` (0 to
     /// 47).
     pub fn attach(&mut self, device: Box<dyn SpiDevice>, cs_pin: u8) {
-        assert!(cs_pin < 48);
+        assert!(usize::from(cs_pin) < super::io_bank0::GPIO_COUNT);
         self.slot = Some(Slot {
             device,
             cs_pin,
