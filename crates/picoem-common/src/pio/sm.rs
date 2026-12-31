@@ -10,9 +10,7 @@
 //!   the mask can read past `instr_mem[31]` and fetch garbage.
 //! - `isr_count` / `osr_count` are clamped `.min(32)` after every IN/OUT;
 //!   unclamped values desync autopush/autopull threshold checks.
-//! - `stalled` and `stall_kind` are paired; clearing one without the other
-//!   breaks `check_stall` re-evaluation.
-//! - `pc`, `stalled`, `stall_kind`, `delay_count`, and `pending_exec` form
+//! - `pc`, `stall_kind`, `delay_count` and `pending_exec` form
 //!   the SM's control-flow state and must transition together (see
 //!   `force_execute` for the guarded path).
 //!
@@ -36,7 +34,6 @@ pub struct StateMachine {
 
     // Execution state
     pub(crate) delay_count: u8,
-    pub(crate) stalled: bool,
     pub(crate) enabled: bool,
     pub(crate) last_insn: u16,
     pub(crate) pending_exec: Option<u16>,
@@ -140,7 +137,6 @@ impl StateMachine {
             // OUT so OSR gets a fresh value instead of outputting zeros).
             osr_count: 32,
             delay_count: 0,
-            stalled: false,
             enabled: false,
             last_insn: 0,
             pending_exec: None,
@@ -304,6 +300,11 @@ impl StateMachine {
         self.clkdiv_frac = (val >> 8) as u8;
     }
 
+    #[inline]
+    pub(super) fn stalled(&self) -> bool {
+        !matches!(self.stall_kind, StallKind::None)
+    }
+
     /// The clock divider in 1/256 of a system clock.
     #[inline]
     fn clock_threshold(&self) -> u32 {
@@ -330,8 +331,12 @@ impl StateMachine {
         if self.clkdiv_acc >= threshold {
             return 0; // The divider was just lowered
         }
-        // Up to the cycle after the delay
-        let cycles = self.delay_count as u32 + 1;
+        // An IRQ WAIT delay starts only after acknowledgement.
+        let cycles = if self.stalled() {
+            1
+        } else {
+            u32::from(self.delay_count) + 1
+        };
         (threshold * cycles - self.clkdiv_acc).div_ceil(256) - 1
     }
 
@@ -354,18 +359,16 @@ impl StateMachine {
             return 0;
         }
         let cycles = (sum / u64::from(threshold)) as u32;
-        self.delay_count = u32::from(self.delay_count).saturating_sub(cycles) as u8;
+        if !self.stalled() {
+            self.delay_count = u32::from(self.delay_count).saturating_sub(cycles) as u8;
+        }
         cycles
     }
 
-    /// Stalled, and the FIFOs, `irq_flags` and `gpio_in` as they are will
-    /// not change that.
+    /// The current inputs cannot release this stall.
     #[inline]
     pub(super) fn rests(&self, irq_flags: u8, gpio_in: u32) -> bool {
-        self.stalled
-            && self.delay_count == 0
-            && self.clkdiv_acc < self.clock_threshold()
-            && self.check_stall(&mut { irq_flags }, gpio_in)
+        self.clkdiv_acc < self.clock_threshold() && self.check_stall(irq_flags, gpio_in)
     }
 
     /// What this SM sets in FDEBUG in a PIO cycle that has left it as it is
@@ -374,8 +377,8 @@ impl StateMachine {
     #[inline]
     pub(super) fn fifo_stall(&self) -> u32 {
         match self.stall_kind {
-            StallKind::Pull if self.stalled => FDEBUG_TXSTALL,
-            StallKind::Push if self.stalled => FDEBUG_RXSTALL,
+            StallKind::Pull => FDEBUG_TXSTALL,
+            StallKind::Push => FDEBUG_RXSTALL,
             _ => 0,
         }
     }
@@ -384,13 +387,17 @@ impl StateMachine {
     /// them.
     pub(super) fn rest(&mut self, clocks: u32) -> u32 {
         let passed = self.pass(clocks);
-        let cycles = passed as u64;
-        self.stall_cycles = self.stall_cycles.wrapping_add(cycles as _);
-        if self.pc == 0x19 {
-            self.cycles_stalled_at_pc_0x19 =
-                self.cycles_stalled_at_pc_0x19.wrapping_add(cycles as _);
-        }
+        self.count_stalls(passed);
         passed
+    }
+
+    fn count_stalls(&mut self, cycles: u32) {
+        self.stall_cycles = self.stall_cycles.wrapping_add(u64::from(cycles));
+        if self.pc == 0x19 {
+            self.cycles_stalled_at_pc_0x19 = self
+                .cycles_stalled_at_pc_0x19
+                .wrapping_add(u64::from(cycles));
+        }
     }
 
     /// Returns true if this SM should execute a PIO cycle this system clock.
@@ -414,45 +421,22 @@ impl StateMachine {
         shared_pin_values: &mut u32,
         shared_pin_dirs: &mut u32,
     ) {
-        // Handle delay countdown
-        if self.delay_count > 0 {
+        if self.stalled() {
+            if self.check_stall(*irq_flags, gpio_in) {
+                self.count_stalls(1);
+                return;
+            }
+            self.stall_kind = StallKind::None;
+        }
+        if self.delay_count != 0 {
             self.delay_count -= 1;
             return;
         }
 
-        if self.stalled {
-            let still_stalled = self.check_stall(irq_flags, gpio_in);
-            if still_stalled {
-                // Diagnostic: bump stall-cycle counters. Pure observation.
-                self.stall_cycles = self.stall_cycles.wrapping_add(1);
-                if self.pc == 0x19 {
-                    self.cycles_stalled_at_pc_0x19 = self.cycles_stalled_at_pc_0x19.wrapping_add(1);
-                }
-                return;
-            }
-            self.stalled = false;
-            self.stall_kind = StallKind::None;
-            // Fall through to re-execute the stalled instruction.
-            // PC hasn't advanced, so fetch from instr_mem[pc] gets the same
-            // instruction — this time the stall condition is resolved (e.g. FIFO
-            // now has data), so execution completes normally.
-        }
-
-        // Fetch instruction: pending_exec overrides normal fetch
-        let (insn, is_forced) = if let Some(forced) = self.pending_exec.take() {
-            (forced, true)
-        } else {
-            (instr_mem[self.pc as usize], false)
-        };
-
-        // Snapshot the fetched-from PC before execute_insn mutates
-        // self.pc (JMP / OUT PC / MOV PC set it directly). Used by the
-        // pc_visits diagnostic below.
         let fetched_pc = self.pc;
-
-        // Decode
+        let forced = self.pending_exec.take();
+        let insn = forced.unwrap_or_else(|| instr_mem[fetched_pc as usize]);
         let decoded = decode(insn, self.pinctrl, self.execctrl);
-
         let pc_set = self.execute_insn(
             &decoded,
             irq_flags,
@@ -463,36 +447,24 @@ impl StateMachine {
 
         // Side-set wins over a simultaneous SET or OUT to the same pin (§11.5.6).
         self.apply_sideset(&decoded, shared_pin_values, shared_pin_dirs);
-        // IRQ WAIT raises the flag and retires. It blocks the next fetch until acknowledgement.
-        let irq_wait = self.pio_v1 && matches!(self.stall_kind, StallKind::IrqWait { .. });
-        if self.pio_v1 && self.stalled && !irq_wait && is_forced {
-            self.pending_exec = Some(insn);
+        self.last_insn = insn;
+
+        // IRQ WAIT raises its flag once. Only the next instruction waits for the clear.
+        if self.stalled() && !matches!(self.stall_kind, StallKind::IrqWait { .. }) {
+            if self.pio_v1 {
+                self.pending_exec = forced;
+            }
+            self.count_stalls(1);
+            return;
         }
-        if !self.stalled || irq_wait {
-            self.delay_count = decoded.delay;
-            if !is_forced && !pc_set {
+        self.delay_count = decoded.delay;
+        if forced.is_none() {
+            if !pc_set {
                 self.advance_pc();
             }
-            // Diagnostic: this instruction actually ran to completion
-            // at `fetched_pc`. Exclude forced execs (no PC fetch) and
-            // cycles that stalled mid-execute (e.g. OUT stalling on a
-            // just-emptied TX FIFO under autopull). Pure observation.
-            if !is_forced {
-                self.pc_visits[(fetched_pc as usize) & 0x1F] =
-                    self.pc_visits[(fetched_pc as usize) & 0x1F].wrapping_add(1);
-            }
-        } else {
-            // Instruction freshly stalled this cycle (e.g. WAIT with
-            // condition unmet, PULL on empty TX FIFO). Count the cycle
-            // against stall_cycles so the "cycles at PC=0x19 stalled"
-            // counter includes both re-stalls and first-stalls.
-            self.stall_cycles = self.stall_cycles.wrapping_add(1);
-            if fetched_pc == 0x19 {
-                self.cycles_stalled_at_pc_0x19 = self.cycles_stalled_at_pc_0x19.wrapping_add(1);
-            }
+            let visits = &mut self.pc_visits[fetched_pc as usize & 31];
+            *visits = visits.wrapping_add(1);
         }
-
-        self.last_insn = insn;
     }
 
     /// Force-execute an instruction written to SMn_INSTR.
@@ -506,7 +478,6 @@ impl StateMachine {
         shared_pin_dirs: &mut u32,
     ) {
         // Clear any existing stall/delay
-        self.stalled = false;
         self.stall_kind = StallKind::None;
         self.autopush_waits = false;
         self.delay_count = 0;
@@ -521,7 +492,7 @@ impl StateMachine {
     }
 
     /// Check if the current stall condition is still active.
-    fn check_stall(&self, irq_flags: &mut u8, gpio_in: u32) -> bool {
+    fn check_stall(&self, irq_flags: u8, gpio_in: u32) -> bool {
         match self.stall_kind {
             StallKind::None => false,
             StallKind::Pull => self.tx_fifo.is_empty(),
@@ -534,23 +505,8 @@ impl StateMachine {
                 let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
                 pin_val != polarity
             }
-            StallKind::WaitIrq { polarity, index } => {
-                let flag_set = (*irq_flags >> (index & 7)) & 1 != 0;
-                if flag_set == polarity {
-                    // WAIT consumes the flag when it executes again.
-                    if !self.pio_v1 {
-                        *irq_flags &= !(1 << (index & 7));
-                    }
-                    false
-                } else {
-                    true
-                }
-            }
-            StallKind::IrqWait { index } => {
-                // Wait until the flag we set is cleared by someone else
-
-                (*irq_flags >> (index & 7)) & 1 != 0
-            }
+            StallKind::WaitIrq { polarity, index } => (irq_flags & (1 << index) != 0) != polarity,
+            StallKind::IrqWait { index } => irq_flags & (1 << index) != 0,
         }
     }
 
@@ -757,50 +713,29 @@ impl StateMachine {
         irq_flags: &mut u8,
         gpio_in: u32,
     ) {
-        match source {
-            // GPIO (absolute pin)
-            0 => {
-                let pin_val = (gpio_in >> (index & 31)) & 1 != 0;
-                if pin_val != polarity {
-                    self.stalled = true;
-                    self.stall_kind = StallKind::WaitGpio { polarity, index };
-                }
-            }
-            // PIN (in_base-relative)
-            1 => {
-                let pin_val = (self.read_pins(gpio_in) >> (index & 31)) & 1 != 0;
-                if pin_val != polarity {
-                    self.stalled = true;
-                    self.stall_kind = StallKind::WaitPin { polarity, index };
-                }
-            }
-            // IRQ (auto-clear on match)
-            2 => {
-                let irq_idx = self.resolve_irq_index(index);
-                let flag_set = (*irq_flags >> (irq_idx & 7)) & 1 != 0;
-                if flag_set == polarity {
-                    // Condition met — auto-clear the flag
-                    *irq_flags &= !(1 << (irq_idx & 7));
-                } else {
-                    self.stalled = true;
-                    self.stall_kind = StallKind::WaitIrq {
-                        polarity,
-                        index: irq_idx,
-                    };
-                }
-            }
+        self.stall_kind = match source {
+            0 => StallKind::WaitGpio { polarity, index },
+            1 => StallKind::WaitPin { polarity, index },
+            2 => StallKind::WaitIrq {
+                polarity,
+                index: self.resolve_irq_index(index),
+            },
             3 if self.pio_v1 && index < 4 => {
-                let pin = (((self.execctrl >> 24) & 31) as u8 + index) & 31;
-                if ((gpio_in >> pin) & 1 != 0) != polarity {
-                    self.stalled = true;
-                    self.stall_kind = StallKind::WaitGpio {
-                        polarity,
-                        index: pin,
-                    };
+                let jump_pin = ((self.execctrl >> 24) & 31) as u8;
+                StallKind::WaitGpio {
+                    polarity,
+                    index: (jump_pin + index) & 31,
                 }
             }
-            _ => {}
+            _ => return,
+        };
+        if self.check_stall(*irq_flags, gpio_in) {
+            return;
         }
+        if polarity && let StallKind::WaitIrq { index, .. } = self.stall_kind {
+            *irq_flags &= !(1 << index);
+        }
+        self.stall_kind = StallKind::None;
     }
 
     /// IN instruction.
@@ -819,7 +754,6 @@ impl StateMachine {
         // or an instruction by SMn_INSTR has ended the stall
         if self.is_autopush_enabled() && self.isr_count >= self.push_threshold() {
             if self.rx_fifo.is_full() {
-                self.stalled = true;
                 self.stall_kind = StallKind::Push;
                 return;
             }
@@ -871,7 +805,6 @@ impl StateMachine {
 
         if self.is_autopush_enabled() && self.isr_count >= self.push_threshold() {
             if self.rx_fifo.is_full() {
-                self.stalled = true;
                 self.stall_kind = StallKind::Push;
                 self.autopush_waits = true;
             } else {
@@ -905,7 +838,6 @@ impl StateMachine {
                     self.osr_count = 0;
                 } else {
                     // TX FIFO empty — stall (same as blocking PULL)
-                    self.stalled = true;
                     self.stall_kind = StallKind::Pull;
                     return false;
                 }
@@ -992,7 +924,6 @@ impl StateMachine {
             }
             if block {
                 // Block and FIFO is full: stall
-                self.stalled = true;
                 self.stall_kind = StallKind::Push;
                 return;
             }
@@ -1014,7 +945,6 @@ impl StateMachine {
             }
             if block {
                 // Block and FIFO is empty: stall
-                self.stalled = true;
                 self.stall_kind = StallKind::Pull;
                 return;
             }
@@ -1109,7 +1039,6 @@ impl StateMachine {
             *irq_flags |= 1 << (irq_num & 7);
             if wait {
                 // Stall until the flag is cleared by someone else
-                self.stalled = true;
                 self.stall_kind = StallKind::IrqWait { index: irq_num };
             }
         }
@@ -1399,7 +1328,7 @@ mod tests {
         // First cycle: execute, stall kind set, counter bumps for
         // "freshly-stalled-this-cycle" branch (line 388).
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         assert_eq!(sm.cycles_stalled_at_pc_0x19, 1);
         assert_eq!(sm.stall_cycles, 1);
         // Second cycle: `check_stall` path re-evaluates and stays stalled
@@ -1519,7 +1448,7 @@ mod tests {
         let mut irq = 0u8;
         // Wait polarity=1, source=PIN (1), index=3 with gpio_in=0 → stall.
         sm.exec_wait(true, 1, 3, &mut irq, 0);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::WaitPin { polarity, index } => {
                 assert!(polarity);
@@ -1528,10 +1457,9 @@ mod tests {
             _ => panic!("expected WaitPin"),
         }
         // Now unstall by providing pin high and re-evaluating.
-        sm.stalled = false;
         sm.stall_kind = StallKind::None;
         sm.exec_wait(true, 1, 3, &mut irq, 1 << 3);
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
     }
 
     /// WAIT IRQ (source=2) with flag mismatch stalls (line 668 else arm).
@@ -1541,7 +1469,7 @@ mod tests {
         let mut irq = 0u8;
         // Waiting for IRQ 3 to be SET while it is clear → stall.
         sm.exec_wait(true, 2, 3, &mut irq, 0);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::WaitIrq { polarity, index } => {
                 assert!(polarity);
@@ -1551,11 +1479,10 @@ mod tests {
         }
         // IRQ flag reset so we can confirm the matching path auto-clears
         // the flag without stalling.
-        sm.stalled = false;
         sm.stall_kind = StallKind::None;
         irq = 1 << 3;
         sm.exec_wait(true, 2, 3, &mut irq, 0);
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
         assert_eq!(irq & (1 << 3), 0, "match arm auto-clears IRQ");
     }
 
@@ -1566,7 +1493,7 @@ mod tests {
         let mut sm = StateMachine::new();
         let mut irq = 0u8;
         sm.exec_wait(true, 3, 0, &mut irq, 0);
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
     }
 
     /// IN with autopush enabled, ISR already at threshold, RX FIFO full →
@@ -1583,7 +1510,7 @@ mod tests {
             assert!(sm.rx_fifo.push(v));
         }
         sm.exec_in(1, 4, 0);
-        assert!(sm.stalled, "must stall on pending autopush + full FIFO");
+        assert!(sm.stalled(), "must stall on pending autopush + full FIFO");
         match sm.stall_kind {
             StallKind::Push => {}
             _ => panic!("expected Push stall"),
@@ -1647,7 +1574,7 @@ mod tests {
         let mut dirs = 0u32;
         let pc_set = sm.exec_out(3, 8, &mut pins, &mut dirs); // OUT NULL, 8
         assert!(!pc_set);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::Pull => {}
             _ => panic!("expected Pull stall"),
@@ -1725,7 +1652,7 @@ mod tests {
         sm.isr = 0x9999;
         sm.isr_count = 32;
         sm.exec_push(true, true); // if_full=true, block=true
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
         assert_eq!(sm.isr, 0x9999, "ISR untouched on if_full no-op");
         assert_eq!(sm.isr_count, 32);
     }
@@ -1740,7 +1667,7 @@ mod tests {
         sm.isr = 0x1;
         sm.isr_count = 32;
         sm.exec_push(false, true); // if_full=false, block=true
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::Push => {}
             _ => panic!("expected Push stall"),
@@ -1758,7 +1685,7 @@ mod tests {
         sm.isr = 0xDEAD;
         sm.isr_count = 32;
         sm.exec_push(false, false); // nonblocking, not if_full → drop
-        assert!(!sm.stalled, "non-blocking push must not stall");
+        assert!(!sm.stalled(), "non-blocking push must not stall");
         // FIFO drop counter bumped; ISR still cleared (PUSH always clears).
         assert_eq!(sm.rx_fifo.push_drop, 1);
         assert_eq!(sm.isr, 0);
@@ -1773,7 +1700,7 @@ mod tests {
         sm.exec_pull(true, true); // if_empty=true, block=true
         assert_eq!(sm.osr, 0xFEED_FACE);
         assert_eq!(sm.osr_count, 0);
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
     }
 
     /// PULL blocking on empty FIFO stalls (line 872 block arm).
@@ -1781,7 +1708,7 @@ mod tests {
     fn pull_block_on_empty_fifo_stalls() {
         let mut sm = StateMachine::new();
         sm.exec_pull(false, true); // not if_empty, blocking, empty FIFO
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::Pull => {}
             _ => panic!("expected Pull stall"),
@@ -1904,7 +1831,7 @@ mod tests {
         let mut irq = 0u8;
         sm.exec_irq(false, true, 4, &mut irq);
         assert_eq!(irq & (1 << 4), 1 << 4);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::IrqWait { index } => assert_eq!(index, 4),
             _ => panic!("expected IrqWait"),
@@ -1956,7 +1883,6 @@ mod tests {
     #[test]
     fn force_execute_clears_stall_and_runs() {
         let mut sm = StateMachine::new();
-        sm.stalled = true;
         sm.stall_kind = StallKind::Pull;
         sm.delay_count = 7;
         let instr_mem = [0u16; 32];
@@ -1965,7 +1891,7 @@ mod tests {
         let mut dirs = 0u32;
         // Force SET X, 1 = 0xE021.
         sm.force_execute(0xE021, &instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(!sm.stalled);
+        assert!(!sm.stalled());
         assert_eq!(sm.delay_count, 0);
         assert_eq!(sm.x, 1);
     }
@@ -2026,10 +1952,10 @@ mod tests {
         let mut pins = 0u32;
         let mut dirs = 0u32;
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         // Re-evaluate: IRQ flag 3 is still clear → stays stalled.
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled, "check_stall mismatch arm keeps SM stalled");
+        assert!(sm.stalled(), "check_stall mismatch arm keeps SM stalled");
         assert_eq!(sm.stall_cycles, 2);
     }
 
@@ -2100,7 +2026,7 @@ mod tests {
         let pc_set = sm.exec_out(3, 8, &mut pins, &mut dirs); // OUT NULL, 8
         assert!(!pc_set);
         assert!(
-            !sm.stalled,
+            !sm.stalled(),
             "osr_count below threshold — no autopull refill"
         );
         // OSR must still hold its pre-OUT value shifted, not 0xBEEF_CAFE.
@@ -2368,7 +2294,7 @@ mod tests {
         let mut dirs = 0u32;
         // gpio_in=0 → pin 5 low → WAIT stalls.
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled, "WAIT must stall on pin low");
+        assert!(sm.stalled(), "WAIT must stall on pin low");
         match sm.stall_kind {
             StallKind::WaitGpio { polarity, index } => {
                 assert!(polarity);
@@ -2400,15 +2326,15 @@ mod tests {
         let mut dirs = 0u32;
         // First cycle stalls (pin 3 low).
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         // Second cycle still stalled (still low) — exercises check_stall
         // WaitGpio arm with mismatch.
         sm.execute_cycle(&instr_mem, &mut irq, 0, &mut pins, &mut dirs);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         // Third cycle: pin 3 high → check_stall returns false → re-execute,
         // WAIT resolves, PC advances.
         sm.execute_cycle(&instr_mem, &mut irq, 1 << 3, &mut pins, &mut dirs);
-        assert!(!sm.stalled, "polarity match must clear WaitGpio stall");
+        assert!(!sm.stalled(), "polarity match must clear WaitGpio stall");
         assert_eq!(sm.pc, 1, "PC advanced after stall resolved");
     }
 
@@ -2423,16 +2349,16 @@ mod tests {
         // index=0) sets the flag and stalls.
         let mut irq = 0u8;
         sm.exec_irq(false, true, 0, &mut irq);
-        assert!(sm.stalled);
+        assert!(sm.stalled());
         match sm.stall_kind {
             StallKind::IrqWait { index } => assert_eq!(index, 0),
             _ => panic!("expected IrqWait"),
         }
         // While flag set, check_stall returns true (stalled).
-        assert!(sm.check_stall(&mut irq, 0));
+        assert!(sm.check_stall(irq, 0));
         // Clear the flag externally; check_stall returns false.
         irq = 0;
-        assert!(!sm.check_stall(&mut irq, 0));
+        assert!(!sm.check_stall(irq, 0));
     }
 
     /// MOV destination=PINS (dest=0) writes shared_pin_values via

@@ -394,7 +394,7 @@ impl PioBlock {
                     &mut self.shared_pin_dirs,
                 );
                 self.fdebug |= self.sm[i].fifo_stall() << i;
-                if forced && !self.sm[i].stalled {
+                if forced && !self.sm[i].stalled() {
                     self.forced_stalls &= !(1 << i);
                     self.sm[i].delay_count = 0;
                 }
@@ -1000,7 +1000,7 @@ impl PioBlock {
                 let stalled = if self.is_v1() {
                     self.forced_stalls & (1 << sm_idx) != 0
                 } else {
-                    sm.stalled || sm.delay_count > 0
+                    sm.stalled() || sm.delay_count > 0
                 };
                 (sm.execctrl & 0x7FFF_FFFF) | ((stalled as u32) << 31)
             }
@@ -1087,7 +1087,7 @@ impl PioBlock {
                 if self.is_v1() {
                     self.sm[sm_idx].delay_count = 0;
                     self.forced_stalls &= !(1 << sm_idx);
-                    if self.sm[sm_idx].stalled && self.sm[sm_idx].pending_exec.is_some() {
+                    if self.sm[sm_idx].stalled() && self.sm[sm_idx].pending_exec.is_some() {
                         self.forced_stalls |= 1 << sm_idx;
                     }
                     self.merge_pin_outputs();
@@ -1185,7 +1185,6 @@ impl PioBlock {
                 self.sm[i].isr_count = 0;
                 self.sm[i].osr_count = 32;
                 self.sm[i].delay_count = 0;
-                self.sm[i].stalled = false;
                 self.sm[i].pending_exec = None;
                 self.sm[i].stall_kind = StallKind::None;
                 self.sm[i].autopush_waits = false;
@@ -1246,7 +1245,7 @@ mod tests {
         // Write EXECCTRL for SM0 with bit 31 set — bit 31 should be masked (read-only)
         pio.write32(0x0CC, 0xFFFF_FFFF, 0); // SM0 EXECCTRL
         let read_back = pio.read32(0x0CC);
-        // Bit 31 is EXEC_STALLED (read-only), reflects sm.stalled || delay > 0
+        // Bit 31 is EXEC_STALLED (read-only), reflects sm.stalled() || delay > 0
         // SM is not stalled and delay_count=0, so bit 31 should be 0
         assert_eq!(
             read_back & 0x8000_0000,
@@ -1903,7 +1902,7 @@ mod tests {
                             sm.isr_count,
                             sm.osr_count,
                             sm.delay_count,
-                            sm.stalled as u8,
+                            sm.stalled() as u8,
                         ];
                         (
                             registers,
@@ -1980,13 +1979,13 @@ mod tests {
 
         pio.step_with_pins(0);
         assert!(
-            pio.sm[0].stalled,
+            pio.sm[0].stalled(),
             "WAIT should stall while physical GPIO34 is low"
         );
 
         pio.step_with_pins(1u64 << 34);
         assert!(
-            !pio.sm[0].stalled,
+            !pio.sm[0].stalled(),
             "WAIT should clear when physical GPIO34 is high"
         );
         assert_eq!(pio.sm[0].pc, 1, "WAIT should complete and advance");
@@ -2137,16 +2136,16 @@ mod tests {
         let mut pio = make_pio_with_program(&[0x80A0, 0xE025]);
 
         step_n(&mut pio, 1, 0); // PULL with empty FIFO => stall
-        assert!(pio.sm[0].stalled, "SM should stall on empty PULL");
+        assert!(pio.sm[0].stalled(), "SM should stall on empty PULL");
         assert_eq!(pio.sm[0].pc, 0, "PC should not advance while stalled");
 
         step_n(&mut pio, 1, 0); // Still stalled
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Push a value to TX FIFO — SM should unstall on next tick
         pio.sm[0].tx_fifo.push(42);
         step_n(&mut pio, 1, 0); // Re-evaluate: FIFO not empty => unstall, re-execute PULL
-        assert!(!pio.sm[0].stalled);
+        assert!(!pio.sm[0].stalled());
         assert_eq!(
             pio.sm[0].osr, 42,
             "PULL transferred data from TX FIFO to OSR"
@@ -2166,7 +2165,7 @@ mod tests {
         pio.sm[0].x = 0xDEAD_BEEF;
 
         step_n(&mut pio, 1, 0); // PULL NOBLOCK with empty FIFO
-        assert!(!pio.sm[0].stalled, "PULL NOBLOCK should not stall");
+        assert!(!pio.sm[0].stalled(), "PULL NOBLOCK should not stall");
         assert_eq!(pio.sm[0].osr, 0xDEAD_BEEF, "OSR should be copied from X");
         assert_eq!(pio.sm[0].osr_count, 0);
     }
@@ -2254,14 +2253,14 @@ mod tests {
         // insn = 0b001_00000_10000101 = 0x2085
         let mut pio = make_pio_with_program(&[0x2085, 0xE021]);
         step_n(&mut pio, 1, 0); // WAIT 1 GPIO 5 with pin 5 = 0 => stall
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         step_n(&mut pio, 1, 0); // Still stalled (pin 5 still low)
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Set pin 5 high
         step_n(&mut pio, 1, 1 << 5); // Pin 5 high => unstall
-        assert!(!pio.sm[0].stalled);
+        assert!(!pio.sm[0].stalled());
     }
 
     #[test]
@@ -2327,7 +2326,7 @@ mod tests {
         pio.sm[0].pinctrl = pinctrl;
         // TX FIFO empty, so PULL will stall. But side-set should fire.
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "SM stalls on empty PULL");
+        assert!(pio.sm[0].stalled(), "SM stalls on empty PULL");
         // Side-set=1 at sideset_base=3: pin 3 should be set
         assert_eq!(
             pio.sm[0].sideset_pins & (1 << 3),
@@ -2409,7 +2408,7 @@ mod tests {
         let shiftctrl = (pio.sm[0].shiftctrl & !(0x1F << 20)) | (8 << 20) | (1 << 16);
         pio.sm[0].shiftctrl = shiftctrl & !(1 << 18);
         step_n(&mut pio, 20, 0);
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
         assert_eq!(pio.sm[0].pc, 5);
         for _ in 0..5 {
             assert_eq!(pio.sm[0].rx_fifo.pop(), Some(0x0F));
@@ -2464,7 +2463,7 @@ mod tests {
         pio.sm[0].tx_fifo.push(0x0000_ABCD);
 
         step_n(&mut pio, 1, 0); // OUT PINS, 8 — autopull fires first, refills OSR
-        assert!(!pio.sm[0].stalled, "should not stall — FIFO had data");
+        assert!(!pio.sm[0].stalled(), "should not stall — FIFO had data");
         // Autopull loaded 0x0000_ABCD into OSR, then OUT shifted 8 bits out.
         // Default shiftctrl bit 19 = 1 (shift right), so bottom 8 bits = 0xCD shifted out.
         assert_eq!(
@@ -2491,18 +2490,18 @@ mod tests {
 
         step_n(&mut pio, 1, 0); // OUT NULL, 8 — autopull fires, FIFO empty => stall
         assert!(
-            pio.sm[0].stalled,
+            pio.sm[0].stalled(),
             "SM stalls when autopull finds empty FIFO"
         );
         assert_eq!(pio.sm[0].pc, 0, "PC should not advance while stalled");
 
         step_n(&mut pio, 1, 0); // Still stalled
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
 
         // Push value to TX FIFO
         pio.sm[0].tx_fifo.push(0x1234_5678);
         step_n(&mut pio, 1, 0); // Re-evaluate: FIFO not empty => unstall, re-execute OUT
-        assert!(!pio.sm[0].stalled, "SM unstalls when TX FIFO gets data");
+        assert!(!pio.sm[0].stalled(), "SM unstalls when TX FIFO gets data");
         // The instruction at pc=0 (OUT NULL, 8) should have completed.
         // Autopull loaded 0x1234_5678, then OUT NULL shifted 8 bits (discarded).
         assert_eq!(pio.sm[0].osr_count, 8);
@@ -2896,16 +2895,16 @@ mod tests {
     }
 
     /// SMn_EXECCTRL read with SM stalled: bit 31 (EXEC_STALLED) must
-    /// reflect `stalled || delay > 0` (line 792 true arm).
+    /// reflect a stall or pending delay on RP2040.
     #[test]
     fn execctrl_read_shows_stalled_bit_when_sm_stalled() {
         let mut pio = PioBlock::new();
         // Force SM0 into a stalled state.
-        pio.sm[0].stalled = true;
+        pio.sm[0].stall_kind = StallKind::Pull;
         let v = pio.read32(0x0CC); // SM0 EXECCTRL
         assert_ne!(v & 0x8000_0000, 0, "EXEC_STALLED must appear when stalled");
         // Clear stall, set delay_count>0 — still reports stalled.
-        pio.sm[0].stalled = false;
+        pio.sm[0].stall_kind = StallKind::None;
         pio.sm[0].delay_count = 5;
         let v = pio.read32(0x0CC);
         assert_ne!(v & 0x8000_0000, 0, "EXEC_STALLED must appear when delaying");
@@ -3129,12 +3128,12 @@ mod tests {
             assert_eq!(pio.read32(0x008), TXSTALL_SM0, "it still waits");
             pio.sm[0].tx_fifo.push(2);
             step(&mut pio, 0);
-            assert!(!pio.sm[0].stalled);
+            assert!(!pio.sm[0].stalled());
             assert_eq!(pio.read32(0x008), TXSTALL_SM0, "sticky");
             // One that does not run does not set it again
             step(&mut pio, 0);
             step(&mut pio, 0);
-            assert!(pio.sm[0].stalled);
+            assert!(pio.sm[0].stalled());
             pio.set_sm_enabled(0, false);
             pio.write32(0x008, TXSTALL_SM0, 0);
             step(&mut pio, 0);
@@ -3153,7 +3152,7 @@ mod tests {
         pio.sm[2].clkdiv_int = 10;
         pio.set_sm_enabled(2, true);
         pio.step_n(100, 0);
-        assert!(pio.sm[2].stalled);
+        assert!(pio.sm[2].stalled());
         assert_eq!(pio.fdebug, 1 << 26);
         pio.write32(0x008, 1 << 26, 0);
         pio.step_n(9, 0);
@@ -3174,7 +3173,7 @@ mod tests {
 
         let mut pio = make_pio_with_program(&[0x2085]); // wait 1 gpio, 5
         step_n(&mut pio, 3, 0);
-        assert!(pio.sm[0].stalled);
+        assert!(pio.sm[0].stalled());
         assert_eq!(pio.fdebug, 0);
     }
 
@@ -3183,7 +3182,7 @@ mod tests {
     fn fdebug_txstall_by_a_forced_instruction() {
         let mut pio = PioBlock::new();
         pio.write32(0x0D8 + 0x18, 0x80A0, 0); // SM1_INSTR: pull block
-        assert!(pio.sm[1].stalled);
+        assert!(pio.sm[1].stalled());
         assert_eq!(pio.fdebug, 1 << 25);
     }
 
@@ -3812,10 +3811,10 @@ mod tests {
         pio.sm[0].clkdiv_int = 1;
         pio.sm[0].clkdiv_frac = 0;
         pio.step_with_pins(0u64);
-        assert!(pio.sm[0].stalled, "stall while pin 5 low");
+        assert!(pio.sm[0].stalled(), "stall while pin 5 low");
         // Pass a u64 sample that has bit 5 set.
         pio.step_with_pins(1u64 << 5);
-        assert!(!pio.sm[0].stalled, "unstall when pin 5 set in u64 sample");
+        assert!(!pio.sm[0].stalled(), "unstall when pin 5 set in u64 sample");
     }
 
     /// IRQ_FORCE write only sets bits — the alias parameter is ignored
@@ -3852,13 +3851,13 @@ mod tests {
         assert!(pio.sm[0].rx_fifo.is_full());
 
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "PUSH stalls when RX FIFO full");
+        assert!(pio.sm[0].stalled(), "PUSH stalls when RX FIFO full");
         assert_eq!(pio.sm[0].pc, 0, "PC stays put while stalled");
 
         // Drain one slot — push can now land on the next tick.
         let _ = pio.sm[0].rx_fifo.pop();
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "PUSH unstalls when room appears");
+        assert!(!pio.sm[0].stalled(), "PUSH unstalls when room appears");
         assert_eq!(pio.sm[0].pc, 1, "PC advanced after PUSH completed");
     }
 
@@ -3878,7 +3877,7 @@ mod tests {
 
         step_n(&mut pio, 1, 0);
         // No stall: if_full no-op when FIFO full.
-        assert!(!pio.sm[0].stalled, "PUSH IF_FULL never stalls");
+        assert!(!pio.sm[0].stalled(), "PUSH IF_FULL never stalls");
         // ISR untouched: PUSH did not run.
         assert_eq!(
             pio.sm[0].isr, isr_before,
@@ -3899,7 +3898,10 @@ mod tests {
         // TX FIFO empty by default.
 
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "PULL IF_EMPTY does not stall on empty");
+        assert!(
+            !pio.sm[0].stalled(),
+            "PULL IF_EMPTY does not stall on empty"
+        );
         assert_eq!(pio.sm[0].osr, 0x1234_5678, "OSR copied from X");
         assert_eq!(pio.sm[0].osr_count, 0);
     }
@@ -3951,37 +3953,29 @@ mod tests {
         let mut pio = make_pio_with_program(&[0x2005, 0xE021]);
         // Pin 5 high → should stall.
         step_n(&mut pio, 1, 1u32 << 5);
-        assert!(pio.sm[0].stalled, "WAIT 0 stalls while pin 5 high");
+        assert!(pio.sm[0].stalled(), "WAIT 0 stalls while pin 5 high");
 
         // Drop pin 5 → unstall.
         step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "WAIT 0 unstalls when pin 5 low");
+        assert!(!pio.sm[0].stalled(), "WAIT 0 unstalls when pin 5 low");
     }
 
-    /// WAIT 1 IRQ source=2: stalls until the matching IRQ flag is set,
-    /// then auto-clears the flag on match. Exercises the source=2 arm
-    /// of `exec_wait`. Verifies that the flag was set before WAIT
-    /// passes through cleanly (no stall) and that the flag is cleared
-    /// post-match.
     #[test]
-    fn wait_irq_polarity_one_auto_clears_on_match() {
-        // WAIT 1 IRQ 0 (no relative): polarity=1, source=10(IRQ), index=00000
-        // operand = 0b1_10_00000 = 0xC0
-        // insn = 0b001_00000_11000000 = 0x20C0
-        let mut pio = make_pio_with_program(&[0x20C0, 0xE021]);
-        // First exercise the stall arm: no IRQ flag set → stall.
-        step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "WAIT IRQ stalls when flag clear");
-
-        // Reset and exercise the match arm directly: pre-set flag, then
-        // run one step. exec_wait sees flag_set=true == polarity=true,
-        // auto-clears and does NOT stall.
-        pio = make_pio_with_program(&[0x20C0, 0xE021]);
-        pio.irq_flags = 0x01;
-        step_n(&mut pio, 1, 0);
-        assert!(!pio.sm[0].stalled, "WAIT IRQ matches when flag pre-set");
-        assert_eq!(pio.irq_flags & 1, 0, "matched IRQ flag auto-cleared");
-        assert_eq!(pio.sm[0].pc, 1, "PC advanced past WAIT");
+    fn wait_irq_consumes_a_flag_once_even_after_stalling() {
+        for mut pio in [PioBlock::new(), PioBlock::new_rp2350()] {
+            pio.instr_mem[..2].copy_from_slice(&[0x20c0, 0x20c0]); // WAIT 1 IRQ 0
+            pio.set_sm_enabled(0, true);
+            pio.irq_flags = 0b11;
+            pio.step(0);
+            assert_eq!(pio.sm[0].pc, 1);
+            assert_eq!(pio.irq_flags, 0b10);
+            pio.step_n(4, 0);
+            assert!(pio.sm[0].stalled());
+            pio.irq_flags |= 1;
+            pio.step(0);
+            assert_eq!(pio.sm[0].pc, 2);
+            assert_eq!(pio.irq_flags, 0b10);
+        }
     }
 
     /// WAIT 1 PIN with `IN_BASE` offset > 0: confirms the PIN arm
@@ -3996,33 +3990,31 @@ mod tests {
         pio.sm[0].pinctrl = 7u32 << 15;
 
         step_n(&mut pio, 1, 0);
-        assert!(pio.sm[0].stalled, "stall while GPIO 7 low");
+        assert!(pio.sm[0].stalled(), "stall while GPIO 7 low");
 
         step_n(&mut pio, 1, 1u32 << 7);
-        assert!(!pio.sm[0].stalled, "unstall when GPIO 7 high");
+        assert!(!pio.sm[0].stalled(), "unstall when GPIO 7 high");
     }
 
-    /// IRQ wait variant: `IRQ wait 0` sets flag 0 then stalls. While
-    /// the flag stays set, `check_stall` keeps the SM stalled
-    /// (`StallKind::IrqWait` arm at line 451-455 — true case).
     #[test]
-    fn irq_wait_remains_stalled_while_flag_set() {
-        // IRQ set 0, wait=1: opcode=110, clear=0, wait=1, index=00000
-        // = 0b110_00000_0_0_1_00000 = 0xC020
-        let mut pio = make_pio_with_program(&[0xC020, 0xE025]);
-        pio.irq_flags = 0;
-        step_n(&mut pio, 1, 0); // executes IRQ set+wait
-        assert!(pio.sm[0].stalled, "IRQ wait stalls after setting flag");
-        assert_ne!(pio.irq_flags & 1, 0, "IRQ flag 0 set");
-
-        // Step a few more times: flag stays set → SM stays stalled
-        // (the IrqWait check_stall arm returns true).
-        let pc_before = pio.sm[0].pc;
-        for _ in 0..3 {
-            step_n(&mut pio, 1, 0);
+    fn irq_wait_delays_the_next_instruction_until_after_acknowledgement() {
+        for delay in [0, 3] {
+            for mut pio in [PioBlock::new(), PioBlock::new_rp2350()] {
+                let irq_wait = 0xc020 | u16::from(delay) << 8;
+                pio.instr_mem[..2].copy_from_slice(&[irq_wait, 0xe025]); // SET X, 5
+                pio.set_sm_enabled(0, true);
+                pio.step_n(10, 0);
+                assert!(pio.sm[0].stalled());
+                assert_eq!(pio.irq_flags, 1);
+                assert_eq!(pio.sm[0].delay_count, delay);
+                pio.write32(0x30, 1, 0);
+                pio.step_n(u32::from(delay), 0);
+                assert_eq!(pio.sm[0].x, 0);
+                pio.step(0);
+                assert_eq!(pio.irq_flags, 0);
+                assert_eq!(pio.sm[0].x, 5);
+            }
         }
-        assert!(pio.sm[0].stalled, "still stalled while flag set");
-        assert_eq!(pio.sm[0].pc, pc_before, "PC frozen during stall");
     }
 
     /// `set_sm_enabled` with an SM that's already in the desired state
