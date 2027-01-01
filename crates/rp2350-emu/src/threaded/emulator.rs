@@ -254,6 +254,7 @@ impl ThreadedEmulator {
             psram_cs: _,
             xip_cache: _,
             xip_stream: _,
+            sram_arbiter,
         } = bus;
 
         let shared_mem = Arc::new(SharedMemory::from_memory(
@@ -312,6 +313,7 @@ impl ThreadedEmulator {
             }),
             resets: Mutex::new(ResetsState { resets_state }),
             apb: Mutex::new(ApbState {
+                priority: sram_arbiter.priority,
                 uart,
                 spi,
                 i2c,

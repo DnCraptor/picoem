@@ -758,6 +758,8 @@ impl Emulator {
         // observe a current cycle. Staleness is bounded by one quantum.
         self.bus.master_cycle = self.clock.cycles;
         let target = self.clock.cycles + self.step_quantum as u64;
+        let timed = self.step_quantum == 1 && self.cores.is_arm() && self.bus.xip_cache.qmi.is_some();
+        self.bus.sram_arbiter.begin_cycle(timed);
 
         // (b) Pre-step region-scoped drain. Firmware-loading paths
         // (`load_bootrom`/`load_flash`) and `Bus::invalidate_all` set
@@ -803,6 +805,14 @@ impl Emulator {
 
         self.clock.advance(self.step_quantum as u64);
         self.tick_peripherals(self.step_quantum);
+        let stalls = self.bus.sram_arbiter.stalls;
+        if stalls != 0
+            && let Cores::Arm(cores) = &mut self.cores
+        {
+            for (index, core) in cores.iter_mut().enumerate() {
+                core.cycles += u64::from((stalls >> index) & 1);
+            }
+        }
         let waits = self.bus.take_dma_wait_cycles();
         if waits != 0 {
             self.advance_dma_waits(waits);
@@ -1502,6 +1512,9 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
                 qmi.cycle = cyc;
             }
             cs[core_id].step(bus);
+            let pc = bus.active_pc[core_id];
+            let wide = bus.last_fetch_addr == pc.wrapping_add(2);
+            bus.sram_arbiter.fetch(core_id, pc, wide);
 
             // (c) Drain per-instruction cache-invalidation queue into
             // the core that just ran. Phase 3 follow-up #10 — the

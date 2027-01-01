@@ -240,7 +240,7 @@ pub(super) struct IssueState {
     next_pc: u32,
     target: bool,
     refill: bool,
-    push_pop: bool,
+    masks_refill: bool,
     can_fold: bool,
     sets_flags: bool,
 }
@@ -462,11 +462,13 @@ impl CortexM33 {
         let target = self.issue.target || next_pc != pc.wrapping_add(if is_wide { 4 } else { 2 });
         let stack = hw0 & 0xf600 == 0xb400 || matches!(hw0, 0xe92d | 0xe8bd);
         let flags = hw0 < 0x4400 || hw0 & 0xff00 == 0x4500;
+        let data_wait = !is_pure && bus.extra_wait_states().saturating_sub(xip_fetch_wait) > 1;
         self.issue = IssueState {
             next_pc,
             target,
-            refill: target && next_pc & 2 != 0 && !self.issue.push_pop,
-            push_pop: cond_passed && stack,
+            refill: target && next_pc & 2 != 0 && !self.issue.masks_refill,
+            // An APB transfer immediately before the branch can hide the refill, as can PUSH/POP.
+            masks_refill: cond_passed && (stack || data_wait),
             can_fold: cond_passed
                 && !is_wide
                 && !target
@@ -493,7 +495,7 @@ impl CortexM33 {
         // Keep dynamic bus waits separate from the branch timing on the core.
         bus.reset_extra_wait_states();
 
-        let hw0 = bus.read16(pc, self.core_id);
+        let hw0 = bus.fetch16(pc, self.core_id);
         if bus.bus_fault(self.core_id) {
             // Fetch fault — DO NOT cache. Return a minimal entry so the
             // caller's dispatch path can proceed and the post-step fault
@@ -513,7 +515,7 @@ impl CortexM33 {
 
         let wide = is_wide(hw0);
         let hw1 = if wide {
-            bus.read16(pc.wrapping_add(2), self.core_id)
+            bus.fetch16(pc.wrapping_add(2), self.core_id)
         } else {
             0
         };

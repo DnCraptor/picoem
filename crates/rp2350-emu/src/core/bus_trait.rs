@@ -59,6 +59,9 @@ pub trait CoreBus {
 
     fn read8(&mut self, addr: u32, core: u8) -> u8;
     fn read16(&mut self, addr: u32, core: u8) -> u16;
+    fn fetch16(&mut self, addr: u32, core: u8) -> u16 {
+        self.read16(addr, core)
+    }
     fn read32(&mut self, addr: u32, core: u8) -> u32;
 
     fn write8(&mut self, addr: u32, val: u8, core: u8);

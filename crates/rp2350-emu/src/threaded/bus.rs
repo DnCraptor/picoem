@@ -48,6 +48,7 @@ use crate::peripherals::i2c::I2C0_BASE;
 use crate::peripherals::io_bank0::IO_BANK0_BASE;
 use crate::peripherals::pads_bank0::PADS_BANK0_BASE;
 use crate::peripherals::pwm::PWM_BASE;
+use crate::bus::arbiter::BUSCTRL_BASE;
 use crate::peripherals::qmi::QMI_BASE;
 use crate::peripherals::spi::SPI0_BASE;
 use crate::peripherals::ticks::TICKS_BASE;
@@ -207,6 +208,9 @@ impl WorkerBus {
                 .lock()
                 .unwrap()
                 .resets_read(offset),
+            BUSCTRL_BASE if offset < 8 => {
+                self.shared.peripherals.apb.lock().unwrap().priority.read(offset)
+            }
             QMI_BASE => self.shared.peripherals.qmi.lock().unwrap().qmi_read(offset),
             0x4000_0000 => crate::bus::peripherals::sysinfo_read(offset),
 
@@ -353,12 +357,18 @@ impl WorkerBus {
                     resets.resets_state
                 };
                 let mut apb = self.shared.peripherals.apb.lock().unwrap();
+                if state & (1 << crate::bus::RESET_BUSCTRL) != 0 {
+                    apb.priority = Default::default();
+                }
                 if state & (1 << crate::bus::RESET_IO_BANK0) != 0 {
                     apb.io_bank0.reset();
                 }
                 if state & (1 << crate::bus::RESET_PADS_BANK0) != 0 {
                     apb.pads_bank0.reset_registers();
                 }
+            }
+            BUSCTRL_BASE if offset < 8 => {
+                self.shared.peripherals.apb.lock().unwrap().priority.write(offset, val, alias);
             }
             QMI_BASE => self
                 .shared
@@ -1280,7 +1290,7 @@ impl CoreBus for WorkerBus {
                 // through word32 would read-then-write-back and pop
                 // the RX FIFO. Parity with `Bus::write8`
                 // (`bus/mod.rs:1319`).
-                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE | BUSCTRL_BASE) {
                     self.apb_write32(addr & !3, u32::from(val) * 0x0101_0101);
                     self.shared.monitors.snoop(addr);
                     return;
@@ -1358,7 +1368,7 @@ impl CoreBus for WorkerBus {
             }
             0x4 => {
                 // Narrow-write dispatch — same rationale as write8.
-                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE) {
+                if matches!(addr & !0x3fff, IO_BANK0_BASE | PADS_BANK0_BASE | BUSCTRL_BASE) {
                     self.apb_write32(addr & !3, u32::from(val) * 0x0001_0001);
                     self.shared.monitors.snoop(addr);
                     return;
@@ -1993,6 +2003,21 @@ mod tests {
             let cs = bus.read32(0x4005_8000, 0);
             // Any value is fine — the goal is to hit `pll_usb_read_at`.
             let _ = cs;
+        }
+
+        #[test]
+        fn bus_priority_is_shared_and_resets() {
+            let shared = fresh_shared();
+            let mut first = WorkerBus::new(0, shared.clone());
+            let mut second = WorkerBus::new(1, shared);
+            first.write32(BUSCTRL_BASE, u32::MAX, 0);
+            assert_eq!(second.read32(BUSCTRL_BASE, 1), 0x1111);
+            second.write8(BUSCTRL_BASE + 0x3000, 0x10, 1);
+            assert_eq!(first.read32(BUSCTRL_BASE, 0), 0x101);
+            first.write32(0x4002_2000, 1 << crate::bus::RESET_BUSCTRL, 0);
+            first.write32(0x4002_3000, 1 << crate::bus::RESET_BUSCTRL, 0);
+            assert_eq!(second.read32(BUSCTRL_BASE, 1), 0);
+            assert_eq!(second.read32(BUSCTRL_BASE + 4, 1), 1);
         }
 
         #[test]

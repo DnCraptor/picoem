@@ -444,6 +444,7 @@ impl ResetsState {
 
 /// APB peripheral register state. Mirrors `bus/mod.rs:253..266`.
 pub struct ApbState {
+    pub(crate) priority: crate::bus::arbiter::Priority,
     /// UART0/UART1 — PL011-derived UART at 0x4007_0000 / 0x4007_8000.
     pub uart: [UartRegs; 2],
     /// SPI0/SPI1 — PL022-derived SPI at 0x4008_0000 / 0x4008_8000.
@@ -473,6 +474,7 @@ impl ApbState {
             IRQ_SPI0_IRQ, IRQ_SPI1_IRQ, IRQ_UART0_IRQ, IRQ_UART1_IRQ,
         };
         Self {
+            priority: Default::default(),
             uart: [
                 UartRegs::new(IRQ_UART0_IRQ, DREQ_UART0_TX, DREQ_UART0_RX),
                 UartRegs::new(IRQ_UART1_IRQ, DREQ_UART1_TX, DREQ_UART1_RX),

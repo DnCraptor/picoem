@@ -712,10 +712,27 @@ impl Dma {
         }
     }
 
+    pub(crate) fn due_write(&self) -> Option<(u32, u32, u32)> {
+        let pending = self.pending.as_ref()?;
+        if let BeatStage::Write(value) = pending.stage
+            && pending.remaining == 1
+        {
+            let channel = &self.channels[pending.channel];
+            return Some((channel.write_addr, channel.transfer_size(), value));
+        }
+        None
+    }
+
     fn advance_beat(&mut self, bus: &mut Bus) -> bool {
         let Some(beat) = &mut self.pending else {
             return false;
         };
+        if beat.remaining == 1
+            && matches!(beat.stage, BeatStage::Write(_))
+            && bus.sram_arbiter.dma_write(self.channels[beat.channel].write_addr) == crate::bus::WriteGrant::Retry
+        {
+            return true;
+        }
         beat.remaining -= 1;
         if beat.remaining != 0 {
             return true;
@@ -963,7 +980,9 @@ impl Dma {
         if ch.ctrl & CTRL_SNIFF_EN != 0 {
             self.sniff(ch_idx, value, size);
         }
-        self.dma_routed_write(ch.write_addr, value, size, bus);
+        if bus.sram_arbiter.grant != crate::bus::WriteGrant::Written {
+            self.dma_routed_write(ch.write_addr, value, size, bus);
+        }
         let treq = ch.treq_sel();
         if treq <= DREQ_PIO2_RX3 && treq & 4 == 0 && treq == self.channels[ch_idx].treq_sel() {
             self.pio_available[ch_idx] = Self::pio_requests(treq, bus);

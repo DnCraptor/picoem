@@ -73,6 +73,9 @@ impl Bus {
                     block.reset();
                 }
             }
+            if self.is_held_in_reset_bit(super::RESET_BUSCTRL) {
+                self.sram_arbiter = Default::default();
+            }
             if self.is_held_in_reset_bit(super::RESET_DMA) {
                 self.dma.reset();
             }

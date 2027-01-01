@@ -1,9 +1,12 @@
+pub(crate) mod arbiter;
 pub mod clocks;
 pub mod peripherals;
 pub mod ppb;
 mod qmi_timing;
 mod stream;
 pub mod xip;
+use arbiter::{BUSCTRL_BASE, SramArbiter};
+pub(crate) use arbiter::WriteGrant;
 use qmi_timing::Master;
 use stream::{XIP_AUX_BASE, XipStream};
 
@@ -186,6 +189,8 @@ const XIP_SRAM_BASE: u32 = 0x13FF_C000;
 
 /// RESETS bit for ADC (datasheet §7.5).
 pub const RESET_ADC: u8 = 0;
+/// RESETS bit for BUSCTRL.
+pub const RESET_BUSCTRL: u8 = 1;
 /// RESETS bit for DMA.
 pub const RESET_DMA: u8 = 2;
 /// RESETS bit for HSTX.
@@ -257,6 +262,7 @@ pub const RESETS_POST_BOOTROM: u32 = {
         | (1u32 << RESET_SPI0)
         | (1u32 << RESET_I2C0)
         | (1u32 << RESET_ADC)
+        | (1u32 << RESET_BUSCTRL)
         | (1u32 << RESET_PWM)
         // Phase 3: DMA released post-bootrom.
         | (1u32 << RESET_DMA);
@@ -284,6 +290,7 @@ pub(crate) fn reset_bit_for_base(base: u32) -> Option<u8> {
         I2C0_BASE => Some(RESET_I2C0),
         I2C1_BASE => Some(RESET_I2C1),
         ADC_BASE => Some(RESET_ADC),
+        BUSCTRL_BASE => Some(RESET_BUSCTRL),
         PWM_BASE => Some(RESET_PWM),
         HSTX_CTRL_BASE | HSTX_FIFO_BASE => Some(RESET_HSTX),
         IO_BANK0_BASE => Some(RESET_IO_BANK0),
@@ -364,6 +371,7 @@ pub struct Bus {
     pub(crate) pads_bank0: PadsBank0Regs,
     /// DMA controller — 16 channels (HLD V5 §5.6, Phase 3).
     pub(crate) dma: Dma,
+    pub(crate) sram_arbiter: SramArbiter,
     /// SYSCFG — storage-only inert peripheral (HLD V5 §7.D.1).
     pub(crate) syscfg: SysCfg,
     /// TBMAN — storage-only inert peripheral.
@@ -658,6 +666,7 @@ impl Bus {
             hstx: Hstx::new(),
             pads_bank0: PadsBank0Regs::new(),
             dma: Dma::new(),
+            sram_arbiter: SramArbiter::default(),
             atomics,
             syscfg: SysCfg::new(),
             tbman: Tbman::new(),
@@ -969,13 +978,13 @@ impl Bus {
     }
 
     /// Check if a single core's access has any stall from contention.
-    /// With only one core accessing, there's never contention.
+    /// Does not include clocked DMA arbitration, which runs in the serial scheduler.
     pub fn arbitrate_stall(&self, _core: u8, _addr: u32) -> u32 {
-        0 // single core never stalls
+        0
     }
 
     /// Given two simultaneous accesses (core 0 and core 1), determine stall
-    /// cycles for each. Core 0 has higher priority (wins ties).
+    /// cycles for each. A fresh SRAM arbitration grants ties to core 0.
     /// Returns (core0_stall, core1_stall).
     pub fn arbitrate_pair(&self, core0_addr: u32, core1_addr: u32) -> (u32, u32) {
         let port0 = Self::downstream_port(core0_addr);
@@ -983,8 +992,12 @@ impl Bus {
 
         match (port0, port1) {
             (Some(p0), Some(p1)) if p0 == p1 => {
-                // Same downstream port — core 1 stalls (core 0 wins)
-                (0, 1)
+                let levels = &self.sram_arbiter.priority;
+                if bank_for_address(core0_addr).is_some() && levels.cpu(1) && !levels.cpu(0) {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                }
             }
             _ => {
                 // Different ports, or one/both are core-local — no contention
@@ -1390,6 +1403,7 @@ impl Bus {
         self.clear_watchdog_reset();
 
         self.resets_state = RESETS_POST_BOOTROM;
+        self.sram_arbiter = SramArbiter::default();
         self.sha256.reset();
         self.hstx.reset();
         self.usbctrl.reset();
@@ -2098,6 +2112,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        BUSCTRL_BASE if offset < 8 => self.sram_arbiter.priority.read(offset),
                         QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
@@ -2327,6 +2342,13 @@ impl Bus {
                         }
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 1, alias);
+                        }
+                        BUSCTRL_BASE if word_offset_for_narrow < 8 => {
+                            self.sram_arbiter.priority.write(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0101_0101,
+                                alias,
+                            );
                         }
                         QMI_BASE => {
                             self.qmi_write(
@@ -2838,6 +2860,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        BUSCTRL_BASE if offset < 8 => self.sram_arbiter.priority.read(offset),
                         QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
@@ -3073,6 +3096,13 @@ impl Bus {
                         }
                         BOOTRAM_BASE => {
                             self.bootram.write_narrow(canonical & 0xFFF, val as u32, 2, alias);
+                        }
+                        BUSCTRL_BASE if word_offset_for_narrow < 8 => {
+                            self.sram_arbiter.priority.write(
+                                word_offset_for_narrow,
+                                u32::from(val) * 0x0001_0001,
+                                alias,
+                            );
                         }
                         QMI_BASE => {
                             self.qmi_write(
@@ -3467,6 +3497,7 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        BUSCTRL_BASE if offset < 8 => self.sram_arbiter.priority.read(offset),
                         QMI_BASE => self.qmi.read32(offset),
                         BOOTRAM_BASE => self.bootram.read32(offset),
                         XIP_CTRL_BASE => self.read_xip_control(offset),
@@ -3613,6 +3644,9 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
+                        BUSCTRL_BASE if offset < 8 => {
+                            self.sram_arbiter.priority.write(offset, val, alias);
+                        }
                         QMI_BASE => self.qmi_write(offset, val, alias),
                         BOOTRAM_BASE => self.bootram.write32(offset, val, alias),
                         XIP_CTRL_BASE => self.write_xip_control(offset, val, alias),
@@ -3874,8 +3908,8 @@ impl Default for Bus {
 // ===================================================================
 // `CoreBus` impl — Phase 3 Stage 2 (LLD V7 §1).
 //
-// Every method is a one-liner forward to an existing inherent `Bus`
-// method or field. The trait is the generic surface used by
+// Data transfers arbitrate with DMA. Instruction fetches use the pipeline.
+// The trait is the generic surface used by
 // `CortexM33::step<B: CoreBus>`; in Stage 2 the only implementor is
 // `Bus`. Stage 5 adds `WorkerBus`.
 // ===================================================================
@@ -3884,27 +3918,38 @@ use crate::core::bus_trait::{CoreBus, GpioOp};
 
 impl CoreBus for Bus {
     #[inline(always)]
+    fn fetch16(&mut self, addr: u32, core: u8) -> u16 {
+        Bus::read16(self, addr, core)
+    }
+
+    #[inline(always)]
     fn read8(&mut self, addr: u32, core: u8) -> u8 {
+        self.arbitrate_data(addr, core);
         Bus::read8(self, addr, core)
     }
     #[inline(always)]
     fn read16(&mut self, addr: u32, core: u8) -> u16 {
+        self.arbitrate_data(addr, core);
         Bus::read16(self, addr, core)
     }
     #[inline(always)]
     fn read32(&mut self, addr: u32, core: u8) -> u32 {
+        self.arbitrate_data(addr, core);
         Bus::read32(self, addr, core)
     }
     #[inline(always)]
     fn write8(&mut self, addr: u32, val: u8, core: u8) {
+        self.arbitrate_data(addr, core);
         Bus::write8(self, addr, val, core)
     }
     #[inline(always)]
     fn write16(&mut self, addr: u32, val: u16, core: u8) {
+        self.arbitrate_data(addr, core);
         Bus::write16(self, addr, val, core)
     }
     #[inline(always)]
     fn write32(&mut self, addr: u32, val: u32, core: u8) {
+        self.arbitrate_data(addr, core);
         Bus::write32(self, addr, val, core)
     }
 

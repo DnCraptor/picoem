@@ -91,7 +91,9 @@ available. Drain them before starting an unrelated transfer.
 
 The serial runtime tracks changes to the QMI timing and read/write formats
 on both windows. Use one clock per step to check DMA data, BUSY and IRQ
-ordering. Set up the memory before running the firmware.
+ordering. Set up the memory before running the firmware. For a payload that
+skips firmware initialization, use `mmio_write32` for QMI and BUSCTRL
+registers. The raw memory method `poke` bypasses peripheral side effects.
 
 ```rust,no_run
 use rp2350_emu::{EmulatorBuilder, XipTimingConfig};
@@ -114,7 +116,10 @@ estimates for tests that do not program the QMI registers.
 
 Live timing includes the actual transfer size, wire format, receive
 delay, chip-select timing and sequential bursts. A foreground miss delays
-the next background stream request. The model still has only one
+the next background stream request. At one clock per step, the serial
+Cortex-M33 runtime also arbitrates staged DMA writes against instruction
+fetch and data accesses in the same SRAM bank. `BUSCTRL.BUS_PRIORITY`
+selects the higher-priority requester. The model still has only one
 outstanding DMA beat and does not resolve all contention between cores.
 See [measured errors on RP2350B A2](../../docs/rp2350-a2.md).
 
