@@ -654,7 +654,6 @@ impl CortexM33 {
     }
 
     /// Perform a single load/store memory access by size and sign.
-    /// Returns cycle count: load=2, store=2, undefined=1 (M33 measured).
     #[inline(always)]
     fn thumb32_ls_single_access<B: CoreBus>(
         &mut self,
@@ -705,13 +704,7 @@ impl CortexM33 {
             }
             _ => return 1, // undefined: signed word or size=11
         }
-        if load {
-            2
-        } else if addr >> 28 == 0xD {
-            1
-        } else {
-            2
-        } // SIO stores single-cycle
+        if load { self.loaded(rt) } else { 1 }
     }
 
     // -- Load/store multiple -------------------------------------------------
@@ -1106,7 +1099,7 @@ impl CortexM33 {
                 // under weaker host memory models (e.g. Loom, aarch64 host).
                 0x4 | 0x5 => {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    1
+                    2
                 }
                 // ISB: in addition to the SeqCst fence, flush the decode
                 // cache so that any instruction writes made before this ISB
@@ -1114,7 +1107,7 @@ impl CortexM33 {
                 0x6 => {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     self.invalidate_decode_cache_all();
-                    1
+                    2
                 }
                 _ => self.thumb32_undefined(hw0, hw1, bus),
             };

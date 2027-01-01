@@ -81,6 +81,8 @@ pub(crate) struct DecodedOp {
     /// Static bus waits on a non-sequential fetch. Live XIP waits and the
     /// branch target alignment penalty depend on the current execution.
     pub fetch_wait: u8,
+    /// Integer inputs that must be ready on the issue clock.
+    pub sources: u16,
     /// Packed flags.
     ///   bit 0 — `is_wide`
     ///   bit 1 — `is_pure` (handler does not touch the bus wait-state
@@ -104,6 +106,7 @@ impl DecodedOp {
             hw0: 0,
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: 0,
         }
     }
@@ -3916,6 +3919,11 @@ impl Default for Bus {
 use crate::core::bus_trait::{CoreBus, GpioOp};
 
 impl CoreBus for Bus {
+    #[inline(always)]
+    fn hold_access(&mut self, core: u8) -> bool {
+        self.sram_arbiter.hold(core)
+    }
+
     #[inline(always)]
     fn sram_issue(&mut self, core: u8, op: [u16; 2], lr: u32, target: bool) {
         self.issue_sram(core, op, lr, target);

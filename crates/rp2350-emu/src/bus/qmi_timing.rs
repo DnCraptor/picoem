@@ -8,7 +8,8 @@ use crate::peripherals::qmi::{
 const LINE_BYTES: u32 = 8;
 const WORD_BYTES: u32 = 4;
 const SELECT_UNIT: u32 = 64;
-const CPU_ACCESS_CYCLES: u32 = 2;
+const CPU_ISSUE_CYCLES: u32 = 1;
+const CPU_ACCESS_CYCLES: u32 = CPU_ISSUE_CYCLES + 1;
 // DS-4 §4.4.3 includes the foreground completion clock in the nine-clock interval.
 const STREAM_COOLDOWN: u64 = 9;
 
@@ -80,12 +81,13 @@ impl Window {
 
     fn continued(self, write: bool, bytes: u32, master: Master) -> u32 {
         if write {
-            self.write.byte * bytes + 3u32.saturating_sub(self.write.byte / 2).max(1)
+            let turnaround = 3u32.saturating_sub(self.write.byte / 2).max(1);
+            self.write.byte * bytes + turnaround - u32::from(master == Master::Cpu)
         } else {
             let tail = (self.sample + 3).saturating_sub(self.divider);
             let data = self.read.byte * bytes;
             match master {
-                Master::Cpu => data + tail - 1,
+                Master::Cpu => data + tail,
                 Master::Stream => data + tail.max(1),
                 Master::Dma => data + tail + 1,
             }
@@ -228,25 +230,39 @@ impl QmiTiming {
         let mut window = self.windows[chip];
         let mut start = self.cycle;
         let mut issue = start;
-        let mut cost = window.cold(write, bytes);
+        let mut cost = window.cold(write, bytes) + u32::from(master == Master::Cpu && write);
         let mut arbitration = 0;
         if let Some(prev) = &self.previous {
+            // The M33 can issue the next address in the data phase of a CPU access.
+            let ready = prev.ready - u64::from(prev.master == Master::Cpu);
             let resume = master == Master::Stream && prev.master != Master::Stream;
             if resume {
-                issue = issue.max(prev.ready + STREAM_COOLDOWN - 1);
+                issue = issue.max(ready + STREAM_COOLDOWN - 1);
                 arbitration = (issue - self.cycle) as u32;
             } else {
-                issue = issue.max(prev.ready);
+                issue = issue.max(ready);
             }
-            let idle = issue - prev.ready;
+            let idle = issue - ready;
             let held = idle < u64::from(prev.hold_open);
-            let overlap = idle.min(u64::from(prev.tail.saturating_sub(1))) as u32;
-            if held && prev.chip == chip && prev.write == write && prev.next == address {
+            let continued = held && prev.chip == chip && prev.write == write && prev.next == address;
+            let setup = if continued && write && master == Master::Cpu {
+                CPU_ACCESS_CYCLES
+            } else {
+                1
+            };
+            let overlap = idle.min(u64::from(prev.tail.saturating_sub(setup))) as u32;
+            if continued {
                 start = prev.start;
                 cost = window.continued(write, bytes, master) - overlap;
             } else {
                 let slack = idle.saturating_sub(u64::from(prev.hold_open));
-                let recovery = u64::from(prev.release - overlap).saturating_sub(slack) as u32
+                // A2 writes can retire before the last bits leave the shifter.
+                let release = match (prev.master, master, prev.write) {
+                    (Master::Cpu, Master::Cpu, true) => prev.release.saturating_sub(CPU_ACCESS_CYCLES),
+                    (Master::Cpu, Master::Cpu, false) => prev.release + CPU_ISSUE_CYCLES,
+                    _ => prev.release,
+                };
+                let recovery = u64::from(release.saturating_sub(overlap)).saturating_sub(slack) as u32
                     + u32::from(resume && held);
                 start = issue + u64::from(recovery);
                 cost += recovery;
@@ -260,7 +276,7 @@ impl QmiTiming {
             hold_open = 0;
         }
         if window.max_select != 0 && hold_open != 0 {
-            let deadline = start + u64::from(window.max_select) + u64::from(!write);
+            let deadline = start + u64::from(window.max_select) + u64::from(!write || master == Master::Cpu);
             let pipeline = if write {
                 if master == Master::Dma { tail } else { 0 }
             } else {
@@ -345,31 +361,35 @@ mod tests {
         let mut bus = timed_bus();
         bus.write32(QMI_BASE + M1_RFMT, M1_READ, 0);
         bus.write32(QMI_BASE + M1_WFMT, M1_WRITE, 0);
-        // DWT deltas for isolated, adjacent and repeated word reads and adjacent stores.
+        // The A2 interval includes the counter read, a port switch and DSB.
+        let probe = 4;
+        let single = probe + CPU_ISSUE_CYCLES;
+        let pair = probe + 2 * CPU_ISSUE_CYCLES;
         for (reg, cold, adjacent, repeat, stores) in [
-            (0x201e_2201, 25, 51, 51, 35),
-            (0x601e_2201, 25, 35, 53, 25),
-            (0x601e_2204, 90, 123, 184, 93),
-            (0x607e_8604, 92, 127, 194, 93),
-            (0x221e_2204, 91, 184, 184, 131),
-            (0x219e_2204, 90, 185, 185, 132),
+            (0x201e_2201, 30, 58, 58, 41),
+            (0x601e_2201, 30, 42, 60, 31),
+            (0x601e_2204, 95, 130, 191, 99),
+            (0x607e_8604, 97, 134, 201, 99),
+            (0x221e_2204, 96, 191, 191, 137),
+            (0x219e_2204, 95, 192, 192, 138),
         ] {
             bus.write32(QMI_BASE + M1_TIMING, reg, 0);
             let timing = bus.xip_cache.qmi.as_mut().unwrap();
-            assert_eq!(timing.transfer(Master::Cpu, true, 0, 4, false), cold);
+            let first = timing.transfer(Master::Cpu, true, 0, 4, false);
+            assert_eq!(single + first, cold);
             assert_eq!(
-                cold + timing.transfer(Master::Cpu, true, 4, 4, false),
+                pair + first + timing.transfer(Master::Cpu, true, 4, 4, false),
                 adjacent
             );
             timing.end_burst();
             assert_eq!(
-                timing.transfer(Master::Cpu, true, 0, 4, false)
+                pair + timing.transfer(Master::Cpu, true, 0, 4, false)
                     + timing.transfer(Master::Cpu, true, 0, 4, false),
                 repeat
             );
             timing.end_burst();
             assert_eq!(
-                timing.transfer(Master::Cpu, true, 0, 4, true)
+                pair + timing.transfer(Master::Cpu, true, 0, 4, true)
                     + timing.transfer(Master::Cpu, true, 4, 4, true),
                 stores
             );
@@ -400,7 +420,7 @@ mod tests {
             let mut second_access = |idle: u32, address| {
                 qmi.end_burst();
                 let first = qmi.transfer(Master::Cpu, true, 0, 4, write);
-                qmi.cycle += u64::from(first + 2 + idle);
+                qmi.cycle += u64::from(first + CPU_ISSUE_CYCLES + idle);
                 qmi.transfer(Master::Cpu, true, address, 4, write)
             };
             assert!(second_access(cutoff - 1, 4) < second_access(cutoff - 1, 0));
@@ -418,7 +438,7 @@ mod tests {
             qmi.end_burst();
             qmi.cycle = 0;
             assert_eq!(qmi.transfer(Master::Cpu, true, 0, 4, false), 25);
-            qmi.cycle = 27 + idle;
+            qmi.cycle = 25 + u64::from(CPU_ISSUE_CYCLES) + idle;
             assert_eq!(qmi.stream_word(true, next), cycles);
         }
     }
@@ -446,7 +466,7 @@ mod tests {
         bus.write32(QMI_BASE + M1_TIMING, 0x601e_2204, 0);
         let qmi = bus.xip_cache.qmi.as_mut().unwrap();
         assert_eq!(qmi.transfer(Master::Cpu, true, 0x3f8, 4, false), 90);
-        assert_eq!(qmi.transfer(Master::Cpu, true, 0x3fc, 4, false), 33);
+        assert_eq!(qmi.transfer(Master::Cpu, true, 0x3fc, 4, false), 34);
         assert!(qmi.transfer(Master::Cpu, true, 0x400, 4, false) >= 90);
         qmi.cycle += 1024;
         assert_eq!(qmi.transfer(Master::Cpu, true, 0x404, 4, false), 90);

@@ -100,6 +100,14 @@ impl SramArbiter {
         self.retrying = std::mem::take(&mut self.retry);
     }
 
+    pub(super) fn hold(&mut self, core: u8) -> bool {
+        if self.retryable & (1 << core) == 0 {
+            return false;
+        }
+        self.retry |= 1 << core;
+        true
+    }
+
     pub(crate) fn stalls(&self) -> u8 {
         self.stalls & !self.retry
     }
@@ -163,7 +171,7 @@ impl Bus {
             return;
         }
         // A scalar transfer can be retried. Loading PC can unstack an exception.
-        if matches!(op[0], 0x4800..=0x9fff) || op[0] & 0xfe00 == 0xf800 && op[1] >> 12 != 15 {
+        if crate::core::issue::scalar_transfer(op[0], op[1]) {
             arbiter.retryable |= 1 << core;
         }
         let i = usize::from(core);
@@ -179,7 +187,7 @@ impl Bus {
         if !wide {
             arbiter.narrow |= 1 << core;
         }
-        let barrier = op[0] == 0xf3bf && matches!((op[1] >> 4) & 15, 4..=6);
+        let barrier = crate::core::issue::barrier(op[0], op[1]);
         // On A2 a barrier refreshes the next word before normal prefetch resumes.
         if barrier && let Some(bank) = bank_for_address(pc + 4) {
             arbiter.last[usize::from(bank)] = Port::Fetch(core);
@@ -215,6 +223,15 @@ impl Bus {
         };
         let data = Port::Data(core);
         let Some((read, write)) = self.dma.sram_ports() else {
+            if arbiter.retryable & (1 << core) != 0
+                && arbiter.fetch[usize::from(core)] == Some(bank)
+            {
+                arbiter.data[usize::from(core)] = Some(bank);
+                if arbiter.winner(bank, None, None) != data {
+                    return arbiter.hold(core);
+                }
+                arbiter.missed |= 1 << core;
+            }
             arbiter.last[usize::from(bank)] = data;
             return false;
         };
@@ -223,8 +240,7 @@ impl Bus {
             arbiter.retryable &= !(1 << core);
             return false;
         }
-        arbiter.retry |= 1 << core;
-        true
+        arbiter.hold(core)
     }
 }
 
@@ -332,8 +348,8 @@ mod tests {
             let mut emu = sram_copy(priority, src, dst, 16);
             emu.core_mut(0).halt();
             emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
-            // The A2 probe can read a register two clocks after STR.W triggers DMA.
-            emu.run(2).unwrap();
+            // The first LDR can issue one clock after STR.W triggers DMA.
+            emu.step().unwrap();
             for &words in retired {
                 assert_eq!(emu.mmio_read32(COUNT), 16 - words);
                 assert_eq!(emu.mmio_read32(DMA_BASE), src + 4 * words);
@@ -375,7 +391,7 @@ mod tests {
         emu.core_mut(0).halt();
         emu.poke(LOW, 42);
         emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
-        emu.run(5).unwrap();
+        emu.run(4).unwrap();
         emu.mmio_write32(CHAN_ABORT, 1);
         emu.run(12).unwrap();
         assert_eq!(emu.peek(SCRATCH), 0);

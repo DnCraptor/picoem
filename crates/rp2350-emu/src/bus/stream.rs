@@ -95,7 +95,8 @@ impl Bus {
                 self.last_access_cycles
             };
             qmi.cycle = self.master_cycle + u64::from(setup);
-            return setup + qmi.stream_word(address & 0x0100_0000 != 0, address & 0x00ff_ffff);
+            // The trigger's issue clock is already part of the APB transfer.
+            return setup.saturating_sub(1) + qmi.stream_word(address & 0x0100_0000 != 0, address & 0x00ff_ffff);
         }
         let timing = &self.xip_cache.timing;
         if !timing.enabled {
@@ -269,7 +270,7 @@ mod tests {
         for (reg, next) in [(0x4000_8604, 36), (0x6002_8604, 102)] {
             bus.write32(QMI_BASE + M1_TIMING, reg, 0);
             start(&mut bus, 0x1100_0000, 2);
-            bus.tick_peripherals(95);
+            bus.tick_peripherals(94);
             assert!(!bus.dreq(DREQ_XIP_STREAM));
             bus.tick_peripherals(1);
             assert!(bus.dreq(DREQ_XIP_STREAM));

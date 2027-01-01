@@ -720,7 +720,7 @@ mod load_store_single {
         // U bit is hw0[7] = 0 → subtract.
         let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
         assert_eq!(c.reg(0), 0x1234_5678);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// STR.W SIO-region single-cycle accounting (line 619 false path).

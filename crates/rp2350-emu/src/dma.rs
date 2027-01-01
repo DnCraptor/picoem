@@ -339,7 +339,7 @@ pub struct ChannelTransferEvent {
 // In the coarse model, an unpaced write precedes count retirement by one clock.
 // With a fresh DREQ the FIFO read precedes the destination write by three clocks.
 const FIRST_BEAT_CYCLES: u32 = 4;
-const XIP_READ_CYCLES: u32 = 5;
+const PIO_TO_READ: u32 = 2;
 const DREQ_TO_READ: u32 = 3;
 const READ_TO_WRITE: u32 = 3;
 const COMPLETION_CYCLES: u32 = 1;
@@ -347,7 +347,7 @@ const COMPLETION_CYCLES: u32 = 1;
 // A2 can issue five reads while the write port is blocked. A freed slot
 // reaches the read port one clock after the write.
 const COPY_CAPACITY: usize = 5;
-const FIRST_COPY_READ: u32 = 3;
+const FIRST_COPY_READ: u32 = 2;
 
 #[derive(Default)]
 struct SramCopy {
@@ -943,12 +943,10 @@ impl Dma {
         } else if self.starting & (1 << index) != 0 && timed {
             self.pending = Some(PendingBeat {
                 channel: index,
-                remaining: if self.channels[index].treq_sel() != DREQ_FORCE {
-                    DREQ_TO_READ
-                } else if self.channels[index].reads_xip() {
-                    XIP_READ_CYCLES
-                } else {
-                    FIRST_BEAT_CYCLES
+                remaining: match ch.treq_sel() {
+                    0..=DREQ_PIO2_RX3 => PIO_TO_READ,
+                    DREQ_FORCE => FIRST_BEAT_CYCLES,
+                    _ => DREQ_TO_READ,
                 },
                 stage: BeatStage::Read,
             });
@@ -1471,8 +1469,8 @@ mod tests {
         const DST: u32 = 0x2000_1000;
         for (source, before_irq, early_value) in [
             (0x2000_0100, 5, 42),
-            (0x1500_0100, 30, 0),
-            (0x1100_0100, 38, 0),
+            (0x1500_0100, 29, 0),
+            (0x1100_0100, 37, 0),
         ] {
             let mut bus = timed_dma();
             bus.psram_mut()[0x100] = 42;
@@ -1520,7 +1518,7 @@ mod tests {
         for i in 0..2 {
             bus.tick_dma_n(10);
             assert!(bus.pio[0].push_rx(0, 11 + i));
-            bus.tick_dma_n(3);
+            bus.tick_dma_n(2);
             assert_eq!(bus.pio[0].sm[0].rx_fifo_level(), 1);
             if i == 1 {
                 // The next request can arrive on the same clock as the pending read.

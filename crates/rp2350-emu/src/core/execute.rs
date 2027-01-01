@@ -512,7 +512,7 @@ impl CortexM33 {
         let base = self.read_pc() & !3;
         let addr = base.wrapping_add(imm8 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+        self.loaded(rt)
     }
 
     // ========================================================================
@@ -537,44 +537,44 @@ impl CortexM33 {
             0b000 => {
                 // STR Rt, [Rn, Rm]
                 self.bus_write32(addr, self.regs.r[rt], bus);
-                if addr >> 28 == 0xD { 1 } else { 2 } // SIO stores single-cycle
+                1
             }
             0b001 => {
                 // STRH Rt, [Rn, Rm]
                 self.bus_write16(addr, self.regs.r[rt] as u16, bus);
-                if addr >> 28 == 0xD { 1 } else { 2 }
+                1
             }
             0b010 => {
                 // STRB Rt, [Rn, Rm]
                 self.bus_write8(addr, self.regs.r[rt] as u8, bus);
-                if addr >> 28 == 0xD { 1 } else { 2 }
+                1
             }
             0b011 => {
                 // LDRSB Rt, [Rn, Rm]
                 let val = self.bus_read8(addr, bus) as i8 as i32 as u32;
                 self.regs.r[rt] = val;
-                2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+                self.loaded(rt)
             }
             0b100 => {
                 // LDR Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read32(addr, bus);
-                2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+                self.loaded(rt)
             }
             0b101 => {
                 // LDRH Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
-                2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+                self.loaded(rt)
             }
             0b110 => {
                 // LDRB Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
-                2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+                self.loaded(rt)
             }
             _ => {
                 // 0b111: LDRSH Rt, [Rn, Rm]
                 let val = self.bus_read16(addr, bus) as i16 as i32 as u32;
                 self.regs.r[rt] = val;
-                2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+                self.loaded(rt)
             }
         }
     }
@@ -595,7 +595,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 2);
         self.bus_write32(addr, self.regs.r[rt], bus);
-        if addr >> 28 == 0xD { 1 } else { 2 } // SIO stores single-cycle
+        1
     }
 
     /// LDR Rt, [Rn, #imm5*4] (01101_imm5_Rn_Rt).
@@ -610,7 +610,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+        self.loaded(rt)
     }
 
     /// STRB Rt, [Rn, #imm5] (01110_imm5_Rn_Rt).
@@ -625,7 +625,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5);
         self.bus_write8(addr, self.regs.r[rt] as u8, bus);
-        if addr >> 28 == 0xD { 1 } else { 2 } // SIO stores single-cycle
+        1
     }
 
     /// LDRB Rt, [Rn, #imm5] (01111_imm5_Rn_Rt).
@@ -640,7 +640,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5);
         self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
-        2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+        self.loaded(rt)
     }
 
     /// STRH Rt, [Rn, #imm5*2] (10000_imm5_Rn_Rt).
@@ -655,7 +655,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 1);
         self.bus_write16(addr, self.regs.r[rt] as u16, bus);
-        if addr >> 28 == 0xD { 1 } else { 2 } // SIO stores single-cycle
+        1
     }
 
     /// LDRH Rt, [Rn, #imm5*2] (10001_imm5_Rn_Rt).
@@ -670,7 +670,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 1);
         self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
-        2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+        self.loaded(rt)
     }
 
     // ========================================================================
@@ -688,7 +688,7 @@ impl CortexM33 {
         let imm8 = (opcode & 0xFF) as u32;
         let addr = self.regs.sp().wrapping_add(imm8 << 2);
         self.bus_write32(addr, self.regs.r[rt], bus);
-        if addr >> 28 == 0xD { 1 } else { 2 } // SIO stores single-cycle
+        1
     }
 
     /// LDR Rt, [SP, #imm8*4] (10011_Rt_imm8).
@@ -702,7 +702,7 @@ impl CortexM33 {
         let imm8 = (opcode & 0xFF) as u32;
         let addr = self.regs.sp().wrapping_add(imm8 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        2 // M33 measured: 2 cycles (SRAM, zero-wait-state)
+        self.loaded(rt)
     }
 
     // ========================================================================

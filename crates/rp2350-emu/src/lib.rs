@@ -810,7 +810,10 @@ impl Emulator {
             && let Cores::Arm(cores) = &mut self.cores
         {
             for (index, core) in cores.iter_mut().enumerate() {
-                core.cycles += u64::from((stalls >> index) & 1);
+                // A wait on the next instruction can hide a lost fetch slot.
+                if core.cycles == target {
+                    core.cycles += u64::from((stalls >> index) & 1);
+                }
             }
         }
         let waits = self.bus.take_dma_wait_cycles();

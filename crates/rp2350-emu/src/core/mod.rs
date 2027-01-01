@@ -11,6 +11,7 @@ mod execute_fpu;
 #[cfg(test)]
 pub(crate) mod execute_fpu;
 pub(crate) mod execute_thumb32;
+pub(crate) mod issue;
 pub(crate) mod mpu;
 pub mod registers;
 
@@ -781,9 +782,25 @@ impl CortexM33 {
 
     #[inline]
     fn begin_access<B: CoreBus>(&mut self, addr: u32, write: bool, bus: &mut B) -> bool {
-        if addr >> 28 == 2 && bus.wait_for_sram(addr, self.core_id) {
+        use issue::DataPort;
+        let port = if addr >> 28 == 0xe && !Bus::is_boot_ram(addr) {
+            DataPort::Ppb
+        } else {
+            DataPort::System
+        };
+        let switch = self.issue.port.is_some_and(|prev| prev != port);
+        if (switch && bus.hold_access(self.core_id))
+            || (addr >> 28 == 2 && bus.wait_for_sram(addr, self.core_id))
+        {
             return false;
         }
+        if switch {
+            bus.add_extra_wait_states(1);
+            if port == DataPort::Ppb {
+                self.ppb.update_latest_cycles(self.cycles + 1);
+            }
+        }
+        self.issue.port = Some(port);
         self.counters.classify_access(addr, write);
         // Only an accepted store can clear the other core's exclusive monitor.
         self.did_write_this_quantum |= write;

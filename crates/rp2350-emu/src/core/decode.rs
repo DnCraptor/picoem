@@ -241,8 +241,24 @@ pub(super) struct IssueState {
     target: bool,
     refill: bool,
     masks_refill: bool,
+    slow_access: bool,
     can_fold: bool,
     sets_flags: bool,
+    held: bool,
+    pub(super) delayed: u16,
+    pub(super) port: Option<super::issue::DataPort>,
+}
+
+impl IssueState {
+    // A busy data port does not cause a second instruction fetch.
+    fn hold(&mut self, pc: u32, target: bool) {
+        self.next_pc = pc;
+        self.target = target;
+        self.held = true;
+        self.refill = false;
+        self.port = None;
+        self.delayed = 0;
+    }
 }
 
 impl CortexM33 {
@@ -287,8 +303,12 @@ impl CortexM33 {
             return 1;
         }
 
+        if pc != self.issue.next_pc {
+            self.issue = IssueState::default();
+        }
         let last = bus.last_fetch_addr();
-        let is_sequential = pc == last.wrapping_add(2) || pc == last.wrapping_add(4);
+        let is_sequential =
+            self.issue.held || pc == last.wrapping_add(2) || pc == last.wrapping_add(4);
 
         // Cache lookup — by-value (`DecodedOp: Copy`), so no borrow on
         // `bus` survives into dispatch. Cache lives on `self`
@@ -303,7 +323,7 @@ impl CortexM33 {
 
         let (entry, xip_fetch_wait) = match entry {
             Some(e) => {
-                let w = if (pc >> 28) == 0x1 {
+                let w = if !self.issue.held && (pc >> 28) == 0x1 {
                     bus.xip_fetch_wait(pc, e.is_wide())
                 } else {
                     0
@@ -332,9 +352,6 @@ impl CortexM33 {
 
         // Resolve U after decoding the target. A second bus read would affect XIP
         // timing and could bypass the normal cache and MPU checks.
-        if pc != self.issue.next_pc {
-            self.issue = IssueState::default();
-        }
         let at_target = self.issue.target;
         let refill = self.issue.refill && is_wide;
         self.issue.target = false;
@@ -344,7 +361,6 @@ impl CortexM33 {
         // so the next sequential PC is pc+4 (checked via wrapping_add(2)
         // on the stored value pc+2).
         bus.set_last_fetch_addr(if is_wide { pc.wrapping_add(2) } else { pc });
-        bus.sram_issue(self.core_id, [hw0, hw1], self.regs.r[14], at_target);
 
         // IT block state — identical to pre-cache behaviour.
         let in_it = self.it_state & 0xF != 0;
@@ -354,6 +370,18 @@ impl CortexM33 {
             0xE // AL (always)
         };
         let cond_passed = self.regs.condition_passed(cond);
+        let barrier = cond_passed && super::issue::barrier(hw0, hw1);
+        let scalar = super::issue::scalar_transfer(hw0, hw1);
+        let pending = std::mem::take(&mut self.issue.delayed);
+        let dependent = cond_passed && pending & entry.sources != 0;
+        bus.sram_issue(self.core_id, [hw0, hw1], self.regs.r[14], at_target);
+        if refill || dependent {
+            if bus.hold_access(self.core_id) {
+                self.issue.hold(pc, at_target);
+                return 1 + xip_fetch_wait;
+            }
+            self.ppb.update_latest_cycles(self.cycles + 1);
+        }
 
         let cycles = if is_pure {
             self.undo.valid = false;
@@ -461,28 +489,38 @@ impl CortexM33 {
 
         if !is_pure && bus.retry_access(self.core_id) {
             self.undo_instruction();
-            self.issue.target = at_target;
-            return 1;
+            self.issue.hold(pc, at_target);
+            return 1 + xip_fetch_wait;
         }
         let next_pc = self.regs.pc();
         let target = self.issue.target || next_pc != pc.wrapping_add(if is_wide { 4 } else { 2 });
         let stack = hw0 & 0xf600 == 0xb400 || matches!(hw0, 0xe92d | 0xe8bd);
         let flags = hw0 < 0x4400 || hw0 & 0xff00 == 0x4500;
-        let data_wait = !is_pure && bus.extra_wait_states().saturating_sub(xip_fetch_wait) > 1;
+        let data_wait = if is_pure {
+            0
+        } else {
+            bus.extra_wait_states().saturating_sub(xip_fetch_wait)
+        };
+        // A short instruction can use a wait slot before a conditional branch.
+        let after_wait = self.issue.slow_access && !is_wide && !target;
+        let can_refill = data_wait > 1 || after_wait && self.issue.masks_refill;
         self.issue = IssueState {
             next_pc,
             target,
-            refill: target && next_pc & 2 != 0 && !self.issue.masks_refill,
-            // An APB transfer immediately before the branch can hide the refill, as can PUSH/POP.
-            masks_refill: cond_passed && (stack || data_wait),
+            refill: next_pc & 2 != 0 && (barrier || target) && !self.issue.masks_refill,
+            masks_refill: cond_passed && (stack || can_refill),
+            slow_access: cond_passed && (data_wait > 0 || cycles == 0 && after_wait),
             can_fold: cond_passed
                 && !is_wide
                 && !target
                 && cycles != 0
-                && (!at_target || pc & 2 == 0),
-            sets_flags: flags && (!in_it || flag_only),
+                && (!at_target || pc & 2 == 0 || data_wait > 1),
+            sets_flags: flags && (!in_it || flag_only) && !after_wait,
+            held: false,
+            delayed: self.issue.delayed,
+            port: if scalar && cond_passed { self.issue.port } else { None },
         };
-        cycles + u32::from(refill)
+        cycles + u32::from(refill) + u32::from(dependent)
     }
 
     /// Populate path — runs on a cache miss. Fetches `hw0` (and `hw1`
@@ -513,6 +551,7 @@ impl CortexM33 {
                     hw0,
                     hw1: 0,
                     fetch_wait: 0,
+                    sources: 0,
                     flags: 0,
                 },
                 0,
@@ -532,6 +571,7 @@ impl CortexM33 {
                     hw0,
                     hw1,
                     fetch_wait: 0,
+                    sources: 0,
                     flags: DecodedOp::FLAG_WIDE,
                 },
                 0,
@@ -566,6 +606,7 @@ impl CortexM33 {
             hw0,
             hw1,
             fetch_wait,
+            sources: super::issue::sources(hw0, hw1),
             flags,
         };
 

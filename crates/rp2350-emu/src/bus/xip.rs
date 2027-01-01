@@ -271,6 +271,7 @@ pub struct XipCache {
     dirty_evictions: u64,
     /// Last QMI line-fill `(is_cs1, line_base_offset)` for COOLDOWN sequential burst tracking.
     last_read_line: Option<(bool, u32)>,
+    pending_store: Option<(u32, u64)>,
     pub timing: XipTimingConfig,
 }
 
@@ -289,6 +290,7 @@ impl XipCache {
             ctr_acc: 0,
             dirty_evictions: 0,
             last_read_line: None,
+            pending_store: None,
             timing: XipTimingConfig::default(),
         }
     }
@@ -316,6 +318,7 @@ impl XipCache {
     pub(crate) fn reset_control(&mut self) {
         const XIP_CTRL_RESET: u32 = 0x83;
         self.ctrl = XIP_CTRL_RESET;
+        self.pending_store = None;
     }
 
     pub fn reset_counters(&mut self) {
@@ -334,6 +337,7 @@ impl XipCache {
         }
         self.host_view.take();
         self.last_read_line = None;
+        self.pending_store = None;
     }
 
     pub(super) fn cs1_writable(&self) -> bool {
@@ -392,6 +396,7 @@ impl XipCache {
         }
         self.host_view.take();
         self.last_read_line = None;
+        self.pending_store = None;
     }
 
     /// Account for a read access without an attached memory.
@@ -490,8 +495,19 @@ impl XipCache {
                 if self.timing.enabled {
                     self.ctr_hit = self.ctr_hit.saturating_add(1);
                 }
+                let mut wait = 0;
+                if cs1 && self.master == Master::Cpu && !line.pinned && let Some(qmi) = &self.qmi {
+                    if write {
+                        wait = u32::from(!line.dirty);
+                        // Only an immediate read of the same eight-byte line waits.
+                        self.pending_store = Some((tag, qmi.cycle.wrapping_add(1)));
+                    } else if self.pending_store == Some((tag, qmi.cycle)) {
+                        self.pending_store = None;
+                        wait = 1;
+                    }
+                }
                 line.dirty |= write && !line.pinned;
-                return (0, Some((set, way)));
+                return (wait, Some((set, way)));
             }
         }
 
@@ -517,6 +533,7 @@ impl XipCache {
         let line_base = (physical as u32) & !7;
         if let Some(qmi) = &mut self.qmi {
             wait += qmi.transfer(self.master, cs1, line_base, 8, false);
+            wait += u32::from(write && self.master == Master::Cpu);
         } else if self.timing.enabled {
             let (cold, sequential, page) = if cs1 {
                 (

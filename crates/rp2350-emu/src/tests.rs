@@ -1057,9 +1057,9 @@ fn thumb32_ldr_w_routes_to_load_store_single() {
     // LDR.W R0, [R1, #0]: hw0=0xF8D1, hw1=0x0000
     // op1 = (0xF8D1 >> 11) & 0x3 = 0b11
     // op2 = (0xF8D1 >> 4) & 0x7F = 0x0D = 0b0001101
-    // op2 & 0x40 = 0, op2 & 0x20 = 0 → load_store_single → load costs 3
+    // op2 & 0x40 = 0, op2 & 0x20 = 0 → load_store_single
     let cy = c.execute_one_wide(0xF8D1, 0x0000);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 // ============================================================================
@@ -1670,7 +1670,7 @@ fn ldr_w_imm12() {
     let (hw0, hw1) = encode_ldr_w_imm12(0, 1, 100);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xDEAD_BEEF);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1682,7 +1682,7 @@ fn str_w_imm12() {
     let (hw0, hw1) = encode_str_w_imm12(0, 1, 100);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(bus.read32(0x2000_0064, 0), 0xCAFE_BABE);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1695,7 +1695,7 @@ fn ldr_w_reg() {
     let (hw0, hw1) = encode_ldr_w_reg(0, 1, 2, 2); // LSL #2
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0x1234_5678);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1707,7 +1707,7 @@ fn ldrb_w_imm12() {
     let (hw0, hw1) = encode_ldrb_w_imm12(0, 1, 10);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xAB); // zero-extended
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1719,7 +1719,7 @@ fn ldrh_w_imm12() {
     let (hw0, hw1) = encode_ldrh_w_imm12(0, 1, 6);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xBEEF); // zero-extended
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1731,7 +1731,7 @@ fn ldrsb_w_imm12() {
     let (hw0, hw1) = encode_ldrsb_w_imm12(0, 1, 0);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xFFFF_FF80); // sign-extended
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1743,7 +1743,7 @@ fn ldrsh_w_imm12() {
     let (hw0, hw1) = encode_ldrsh_w_imm12(0, 1, 2);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xFFFF_8001); // sign-extended
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1755,7 +1755,7 @@ fn strb_w_imm12() {
     let (hw0, hw1) = encode_strb_w_imm12(0, 1, 5);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(bus.read8(0x2000_0005, 0), 0x42);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1767,7 +1767,7 @@ fn strh_w_imm12() {
     let (hw0, hw1) = encode_strh_w_imm12(0, 1, 8);
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(bus.read16(0x2000_0008, 0), 0xBEEF);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1784,7 +1784,7 @@ fn ldr_w_literal() {
     let hw1: u16 = 0x0008; // Rt=R0, imm12=8
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0xAAAA_BBBB);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1798,7 +1798,7 @@ fn ldr_w_pre_index() {
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0x1111_2222); // loaded from base+4
     assert_eq!(c.reg(1), 0x2000_0004); // R1 updated (writeback)
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -1812,7 +1812,7 @@ fn ldr_w_post_index() {
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0x3333_4444); // loaded from original base
     assert_eq!(c.reg(1), 0x2000_0004); // R1 updated after load
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (SRAM, zero-wait-state)
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -2007,17 +2007,17 @@ fn dsb_dmb_isb() {
     // DSB: hw0=0xF3BF, hw1=0x8F4F (option=0xF, barrier_op=4)
     c.regs.set_pc(0x1000);
     let cy = c.execute_one_wide(0xF3BF, 0x8F4F);
-    assert_eq!(cy, 1);
+    assert_eq!(cy, 2);
 
     // DMB: hw0=0xF3BF, hw1=0x8F5F (barrier_op=5)
     c.regs.set_pc(0x2000);
     let cy = c.execute_one_wide(0xF3BF, 0x8F5F);
-    assert_eq!(cy, 1);
+    assert_eq!(cy, 2);
 
     // ISB: hw0=0xF3BF, hw1=0x8F6F (barrier_op=6)
     c.regs.set_pc(0x3000);
     let cy = c.execute_one_wide(0xF3BF, 0x8F6F);
-    assert_eq!(cy, 1);
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -9145,6 +9145,7 @@ fn decode_cache_invalidation_on_load_flash() {
             hw0: 0xDEAD,
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: crate::bus::DecodedOp::FLAG_PURE,
         });
         core.decode_cache_set(cache_slot(sram_pc), crate::bus::DecodedOp {
@@ -9152,6 +9153,7 @@ fn decode_cache_invalidation_on_load_flash() {
             hw0: 0xBEEF,
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: 0,
         });
     }
@@ -9200,6 +9202,7 @@ fn decode_cache_wide_boundary_invalidation() {
         hw0: 0xF000, // any wide prefix
         hw1: 0x8000,
         fetch_wait: 0,
+        sources: 0,
         flags: crate::bus::DecodedOp::FLAG_WIDE,
     };
     // Populate a narrow entry at wide_pc+2 too — it should also be
@@ -9209,6 +9212,7 @@ fn decode_cache_wide_boundary_invalidation() {
         hw0: 0x2001,
         hw1: 0,
         fetch_wait: 0,
+        sources: 0,
         flags: crate::bus::DecodedOp::FLAG_PURE,
     };
 
@@ -9355,6 +9359,7 @@ fn decode_cache_invalidate_all_clears_everything() {
             hw0: i as u16,
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: 0,
         };
     }
@@ -11809,7 +11814,7 @@ mod stage1_execute_coverage {
         // Align(read_pc(), 4) = 0x2000_0004, + 12 = 0x2000_0010.
         let cy = c.execute_one_with_bus(0x4803, &mut bus);
         assert_eq!(c.reg(0), 0xAABB_CCDD);
-        assert_eq!(cy, 2, "LDR literal 2-cycle SRAM cost");
+        assert_eq!(cy, 1);
     }
 
     // ---- RSBS / CMP / CMN / MVNS / BICS / TST / ORRS / AND / EOR / MULS flag sets ----
@@ -11825,42 +11830,37 @@ mod stage1_execute_coverage {
         assert_eq!(cy, 2, "M33 MULS 2-cycle cost");
     }
 
-    // STRH reg with a plain SRAM (non-SIO) address to pin the False arm
-    // of `addr >> 28 == 0xD` at line 458.
     #[test]
-    fn strh_reg_sram_costs_two_cycles() {
+    fn strh_reg_sram_issues_in_one_cycle() {
         let (mut c, mut bus) = core_and_bus();
         c.set_reg(0, 0xBEEF);
         c.set_reg(1, 0x2000_0000); // SRAM
         c.set_reg(2, 4);
         // STRH R0, [R1, R2]: 0x5288
         let cy = c.execute_one_with_bus(0x5288, &mut bus);
-        assert_eq!(cy, 2, "SRAM store is 2-cycle");
+        assert_eq!(cy, 1);
         assert_eq!(bus.read16(0x2000_0004, 0), 0xBEEF);
     }
 
-    // STRB reg SRAM path — pins the False arm at line 463 for another
-    // monomorphization instance.
     #[test]
-    fn strb_reg_sram_costs_two_cycles() {
+    fn strb_reg_sram_issues_in_one_cycle() {
         let (mut c, mut bus) = core_and_bus();
         c.set_reg(0, 0xAB);
         c.set_reg(1, 0x2000_0000);
         c.set_reg(2, 1);
         let cy = c.execute_one_with_bus(0x5488, &mut bus);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
         assert_eq!(bus.read8(0x2000_0001, 0), 0xAB);
     }
 
-    // STR reg SRAM path — pin False arm at line 453 for the with_bus path.
     #[test]
-    fn str_reg_sram_costs_two_cycles() {
+    fn str_reg_sram_issues_in_one_cycle() {
         let (mut c, mut bus) = core_and_bus();
         c.set_reg(0, 0x1234_5678);
         c.set_reg(1, 0x2000_0000);
         c.set_reg(2, 0x10);
         let cy = c.execute_one_with_bus(0x5088, &mut bus);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
         assert_eq!(bus.read32(0x2000_0010, 0), 0x1234_5678);
     }
 
@@ -25560,12 +25560,11 @@ mod stage2_thumb32_residue {
         assert_eq!(c.exclusive_address, None);
     }
 
-    /// DMB (barrier_op=5) is a no-op.
     #[test]
     fn dmb_completes() {
         let mut c = CortexM33::for_test(0);
         let cy = c.execute_one_wide(0xF3BF, 0x8F5F);
-        assert_eq!(cy, 1);
+        assert_eq!(cy, 2);
     }
 
     // ----- BL with negative offset --------------------------------------------
@@ -29132,6 +29131,7 @@ mod core_mod_branches {
             hw0: 0xBF00, // NOP
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: 0,
         };
         cpu.decode_cache_set(slot, entry);
@@ -29161,6 +29161,7 @@ mod core_mod_branches {
             hw0: 0xBF00,
             hw1: 0,
             fetch_wait: 0,
+            sources: 0,
             flags: 0,
         };
         cpu.decode_cache_set(slot, entry);

@@ -114,6 +114,9 @@ pub trait CoreBus {
     /// Address of the last instruction halfword for sequential fetch accounting.
     fn last_fetch_addr(&self) -> u32;
     fn set_last_fetch_addr(&mut self, addr: u32);
+    fn hold_access(&mut self, _core: u8) -> bool {
+        false
+    }
     fn sram_issue(&mut self, _core: u8, _op: [u16; 2], _lr: u32, _target: bool) {}
     fn wait_for_sram(&mut self, _addr: u32, _core: u8) -> bool {
         false
