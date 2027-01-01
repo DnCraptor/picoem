@@ -832,11 +832,7 @@ impl CortexM33 {
     #[cold]
     pub(crate) fn take_fault<B: CoreBus>(&mut self, bus: &mut B) -> u32 {
         let fault = self.pending_fault.take();
-        if std::mem::take(&mut self.undo.valid) {
-            self.regs.r = self.undo.r;
-            self.regs.xpsr = self.undo.xpsr;
-            self.it_state = self.undo.it_state;
-        }
+        self.undo_instruction();
         // Of both only the first counts: taking both would stack twice
         if bus.bus_fault(self.core_id) {
             self.ppb.cfsr |= (1 << 9) | (1 << 15); // PRECISERR + BFARVALID

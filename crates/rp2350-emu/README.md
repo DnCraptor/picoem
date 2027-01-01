@@ -117,10 +117,11 @@ estimates for tests that do not program the QMI registers.
 Live timing includes the actual transfer size, wire format, receive
 delay, chip-select timing and sequential bursts. A foreground miss delays
 the next background stream request. At one clock per step, the serial
-Cortex-M33 runtime also arbitrates staged DMA writes against instruction
-fetch and data accesses in the same SRAM bank. `BUSCTRL.BUS_PRIORITY`
-selects the higher-priority requester. The model still has only one
-outstanding DMA beat and does not resolve all contention between cores.
+Cortex-M33 runtime arbitrates instruction fetches, scalar data accesses and
+DMA requests in each SRAM bank. `BUSCTRL.BUS_PRIORITY` selects the higher
+priority. Equal priorities rotate. A single unpaced SRAM copy can read
+and write in the same clock on different banks. Other transfers still use
+one outstanding beat. Contention between both cores remains approximate.
 See [measured errors on RP2350B A2](../../docs/rp2350-a2.md).
 
 ## Execution models

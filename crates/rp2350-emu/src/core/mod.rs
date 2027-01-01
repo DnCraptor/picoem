@@ -465,6 +465,14 @@ impl CortexM33 {
         cycles
     }
 
+    fn undo_instruction(&mut self) {
+        if std::mem::take(&mut self.undo.valid) {
+            self.regs.r = self.undo.r;
+            self.regs.xpsr = self.undo.xpsr;
+            self.it_state = self.undo.it_state;
+        }
+    }
+
     fn sp_below_limit(&self) -> bool {
         let psp = !self.regs.in_handler_mode() && self.regs.active_sp_is_psp();
         self.regs.r[13]
@@ -771,8 +779,21 @@ impl CortexM33 {
     // overhead there.
     // -------------------------------------------------------------------
 
+    #[inline]
+    fn begin_access<B: CoreBus>(&mut self, addr: u32, write: bool, bus: &mut B) -> bool {
+        if addr >> 28 == 2 && bus.wait_for_sram(addr, self.core_id) {
+            return false;
+        }
+        self.counters.classify_access(addr, write);
+        // Only an accepted store can clear the other core's exclusive monitor.
+        self.did_write_this_quantum |= write;
+        true
+    }
+
     pub(crate) fn bus_read32<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u32 {
-        self.counters.classify_access(addr, false);
+        if !self.begin_access(addr, false, bus) {
+            return 0;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             let val = self.ppb.read32(addr);
             if bus.mmio_trace_enabled() {
@@ -789,11 +810,9 @@ impl CortexM33 {
     }
 
     pub(crate) fn bus_write32<B: CoreBus>(&mut self, addr: u32, val: u32, bus: &mut B) {
-        self.counters.classify_access(addr, true);
-        // Phase 0b.2: any data-side write invalidates a peer core's
-        // exclusive monitor. `Emulator::step` snoops this flag after the
-        // core's quantum slice and clears the peer's `exclusive_address`.
-        self.did_write_this_quantum = true;
+        if !self.begin_access(addr, true, bus) {
+            return;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             self.ppb.write32(addr, val);
             self.sync_nvic_to_irq_pending(addr, bus);
@@ -809,7 +828,9 @@ impl CortexM33 {
     }
 
     pub(crate) fn bus_read16<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u16 {
-        self.counters.classify_access(addr, false);
+        if !self.begin_access(addr, false, bus) {
+            return 0;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // ARMv8-M: halfword PPB accesses are UNPREDICTABLE (word-only
             // registers). We defensively compose the result from the
@@ -837,9 +858,9 @@ impl CortexM33 {
     }
 
     pub(crate) fn bus_write16<B: CoreBus>(&mut self, addr: u32, val: u16, bus: &mut B) {
-        self.counters.classify_access(addr, true);
-        // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
-        self.did_write_this_quantum = true;
+        if !self.begin_access(addr, true, bus) {
+            return;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // ARMv8-M: halfword PPB accesses are UNPREDICTABLE. We
             // defensively RMW the matching half of the containing 32-bit
@@ -866,7 +887,9 @@ impl CortexM33 {
     }
 
     pub(crate) fn bus_read8<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u8 {
-        self.counters.classify_access(addr, false);
+        if !self.begin_access(addr, false, bus) {
+            return 0;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // PPB registers are word-access-only; byte reads return 0.
             if bus.mmio_trace_enabled() {
@@ -883,9 +906,9 @@ impl CortexM33 {
     }
 
     pub(crate) fn bus_write8<B: CoreBus>(&mut self, addr: u32, val: u8, bus: &mut B) {
-        self.counters.classify_access(addr, true);
-        // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
-        self.did_write_this_quantum = true;
+        if !self.begin_access(addr, true, bus) {
+            return;
+        }
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // PPB registers are word-access-only; byte writes drop.
             if bus.mmio_trace_enabled() {

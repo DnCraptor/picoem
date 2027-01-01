@@ -6,7 +6,6 @@ mod qmi_timing;
 mod stream;
 pub mod xip;
 use arbiter::{BUSCTRL_BASE, SramArbiter};
-pub(crate) use arbiter::WriteGrant;
 use qmi_timing::Master;
 use stream::{XIP_AUX_BASE, XipStream};
 
@@ -3918,38 +3917,40 @@ use crate::core::bus_trait::{CoreBus, GpioOp};
 
 impl CoreBus for Bus {
     #[inline(always)]
-    fn fetch16(&mut self, addr: u32, core: u8) -> u16 {
-        Bus::read16(self, addr, core)
+    fn sram_issue(&mut self, core: u8, op: [u16; 2], lr: u32, target: bool) {
+        self.issue_sram(core, op, lr, target);
+    }
+    #[inline(always)]
+    fn wait_for_sram(&mut self, addr: u32, core: u8) -> bool {
+        self.sram_wait(addr, core)
+    }
+    #[inline(always)]
+    fn retry_access(&self, core: u8) -> bool {
+        self.sram_arbiter.retry & (1 << core) != 0
     }
 
     #[inline(always)]
     fn read8(&mut self, addr: u32, core: u8) -> u8 {
-        self.arbitrate_data(addr, core);
         Bus::read8(self, addr, core)
     }
     #[inline(always)]
     fn read16(&mut self, addr: u32, core: u8) -> u16 {
-        self.arbitrate_data(addr, core);
         Bus::read16(self, addr, core)
     }
     #[inline(always)]
     fn read32(&mut self, addr: u32, core: u8) -> u32 {
-        self.arbitrate_data(addr, core);
         Bus::read32(self, addr, core)
     }
     #[inline(always)]
     fn write8(&mut self, addr: u32, val: u8, core: u8) {
-        self.arbitrate_data(addr, core);
         Bus::write8(self, addr, val, core)
     }
     #[inline(always)]
     fn write16(&mut self, addr: u32, val: u16, core: u8) {
-        self.arbitrate_data(addr, core);
         Bus::write16(self, addr, val, core)
     }
     #[inline(always)]
     fn write32(&mut self, addr: u32, val: u32, core: u8) {
-        self.arbitrate_data(addr, core);
         Bus::write32(self, addr, val, core)
     }
 

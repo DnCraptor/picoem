@@ -35,9 +35,11 @@
 //! Per V5 §5.6: peripherals tick first (produce DREQ), then `tick_dma`
 //! looks at the DREQs (`Bus::dreq`) of the channels at work. Live QMI
 //! timing separates the data beat from channel completion. The controller
-//! models one outstanding beat, without separate read and write pipelines.
+//! pipelines unpaced SRAM copies in single-clock mode. Other transfers
+//! still have at most one beat outstanding.
 
 use crate::bus::Bus;
+use crate::memory::bank_for_address;
 use crate::peripherals::IrqMask;
 use crate::dreq::{DREQ_FORCE, DREQ_PIO2_RX3, DREQ_PWM_WRAP0, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
@@ -266,6 +268,24 @@ impl DmaChannel {
         (self.ctrl & CTRL_RING_SEL) != 0
     }
 
+    fn transfer_value(&self, value: u32) -> u32 {
+        if self.ctrl & CTRL_BSWAP != 0 {
+            swap_bytes(value, self.transfer_size())
+        } else {
+            value
+        }
+    }
+
+    fn next_read(&self, addr: u32) -> u32 {
+        let step = self.address_step(self.transfer_size(), CTRL_INCR_READ, CTRL_INCR_READ_REV);
+        Self::apply_ring(addr, if self.ring_on_write() { 0 } else { self.ring_size() }, step)
+    }
+
+    fn next_write(&self, addr: u32) -> u32 {
+        let step = self.address_step(self.transfer_size(), CTRL_INCR_WRITE, CTRL_INCR_WRITE_REV);
+        Self::apply_ring(addr, if self.ring_on_write() { self.ring_size() } else { 0 }, step)
+    }
+
     fn address_step(&self, size: u32, incr: u32, rev: u32) -> u32 {
         match (self.ctrl & incr != 0, self.ctrl & rev != 0) {
             (false, false) => 0,
@@ -316,7 +336,7 @@ pub struct ChannelTransferEvent {
     pub last_src_addr: u32,
 }
 
-// A2. An unpaced SRAM write is visible one clock before the count decreases.
+// In the coarse model, an unpaced write precedes count retirement by one clock.
 // With a fresh DREQ the FIFO read precedes the destination write by three clocks.
 const FIRST_BEAT_CYCLES: u32 = 4;
 const XIP_READ_CYCLES: u32 = 5;
@@ -324,7 +344,44 @@ const DREQ_TO_READ: u32 = 3;
 const READ_TO_WRITE: u32 = 3;
 const COMPLETION_CYCLES: u32 = 1;
 
+// A2 can issue five reads while the write port is blocked. A freed slot
+// reaches the read port one clock after the write.
+const COPY_CAPACITY: usize = 5;
+const FIRST_COPY_READ: u32 = 3;
+
+#[derive(Default)]
+struct SramCopy {
+    source: u32,
+    destination: u32,
+    data: [u32; COPY_CAPACITY],
+    len: usize,
+    read_last_cycle: bool,
+    wrote_last_cycle: bool,
+}
+
+impl SramCopy {
+    fn read_bank(&self, ch: &DmaChannel) -> Option<u8> {
+        if self.len + usize::from(self.wrote_last_cycle) >= COPY_CAPACITY
+            || self.len as u32 >= (ch.trans_count & TRANS_COUNT_MASK)
+            || bank_for_address(self.destination).is_none()
+        {
+            return None;
+        }
+        bank_for_address(self.source)
+    }
+
+    fn write_bank(&self, ch: &DmaChannel) -> Option<u8> {
+        // The write port can see a read result two clocks after issue.
+        if self.len > usize::from(self.read_last_cycle) {
+            bank_for_address(ch.write_addr)
+        } else {
+            None
+        }
+    }
+}
+
 enum BeatStage {
+    Copy(SramCopy),
     Read,
     Write(u32),
     Complete,
@@ -712,24 +769,59 @@ impl Dma {
         }
     }
 
-    pub(crate) fn due_write(&self) -> Option<(u32, u32, u32)> {
+    pub(crate) fn sram_ports(&self) -> Option<(Option<u8>, Option<u8>)> {
         let pending = self.pending.as_ref()?;
-        if let BeatStage::Write(value) = pending.stage
-            && pending.remaining == 1
-        {
-            let channel = &self.channels[pending.channel];
-            return Some((channel.write_addr, channel.transfer_size(), value));
+        if pending.remaining != 1 {
+            return None;
         }
-        None
+        let channel = &self.channels[pending.channel];
+        match &pending.stage {
+            BeatStage::Copy(copy) => Some((copy.read_bank(channel), copy.write_bank(channel))),
+            BeatStage::Write(_) => Some((None, Some(bank_for_address(channel.write_addr)?))),
+            _ => None,
+        }
     }
 
-    fn advance_beat(&mut self, bus: &mut Bus) -> bool {
+    fn advance_copy(&mut self, index: usize, mut copy: SramCopy, ready: u16, bus: &mut Bus) {
+        let ch = self.channels[index];
+        // Drain the in-flight words before the scheduler switches channels.
+        let single = ready == 1 << index && ch.treq_sel() == DREQ_FORCE;
+        let read = if single { copy.read_bank(&ch) } else { None };
+        let (reading, writing) = bus.sram_arbiter.dma_grants(read, copy.write_bank(&ch));
+        if reading {
+            let size = ch.transfer_size();
+            let value = self.dma_routed_read(copy.source, size, bus);
+            copy.data[copy.len] = ch.transfer_value(value);
+            copy.len += 1;
+            copy.source = ch.next_read(copy.source);
+            copy.destination = ch.next_write(copy.destination);
+            self.starting &= !(1 << index);
+        }
+        if writing {
+            self.write_beat(index, copy.data[0], 0, bus);
+            copy.data.rotate_left(1);
+            copy.len -= 1;
+        }
+        copy.read_last_cycle = reading;
+        copy.wrote_last_cycle = writing;
+        if copy.len != 0 || (read.is_some() && !reading) {
+            self.pending = Some(PendingBeat {
+                channel: index,
+                remaining: 1,
+                stage: BeatStage::Copy(copy),
+            });
+        }
+    }
+
+    fn advance_beat(&mut self, bus: &mut Bus, ready: u16) -> bool {
         let Some(beat) = &mut self.pending else {
             return false;
         };
         if beat.remaining == 1
             && matches!(beat.stage, BeatStage::Write(_))
-            && bus.sram_arbiter.dma_write(self.channels[beat.channel].write_addr) == crate::bus::WriteGrant::Retry
+            && bus.sram_arbiter.active
+            && let Some(bank) = bank_for_address(self.channels[beat.channel].write_addr)
+            && !bus.sram_arbiter.dma_grants(None, Some(bank)).1
         {
             return true;
         }
@@ -739,6 +831,7 @@ impl Dma {
         }
         let beat = self.pending.take().unwrap();
         match beat.stage {
+            BeatStage::Copy(copy) => self.advance_copy(beat.channel, copy, ready, bus),
             BeatStage::Read => self.issue_transfer(beat.channel, bus),
             BeatStage::Write(value) => self.write_beat(beat.channel, value, 0, bus),
             BeatStage::Complete => {
@@ -807,7 +900,7 @@ impl Dma {
             }
         }
 
-        if self.advance_beat(bus) {
+        if self.advance_beat(bus, high | low) {
             return true;
         }
 
@@ -831,7 +924,23 @@ impl Dma {
         } else {
             return false;
         } as usize;
-        if self.starting & (1 << index) != 0 && timed {
+        let ch = &self.channels[index];
+        if bus.sram_arbiter.active
+            && (high | low) == 1 << index
+            && ch.treq_sel() == DREQ_FORCE
+            && bank_for_address(ch.read_addr).is_some()
+            && bank_for_address(ch.write_addr).is_some()
+        {
+            self.pending = Some(PendingBeat {
+                channel: index,
+                remaining: FIRST_COPY_READ,
+                stage: BeatStage::Copy(SramCopy {
+                    source: ch.read_addr,
+                    destination: ch.write_addr,
+                    ..Default::default()
+                }),
+            });
+        } else if self.starting & (1 << index) != 0 && timed {
             self.pending = Some(PendingBeat {
                 channel: index,
                 remaining: if self.channels[index].treq_sel() != DREQ_FORCE {
@@ -944,13 +1053,10 @@ impl Dma {
             // On a miss the first QMI transfer follows the XIP tag lookup.
             qmi.cycle += 1;
         }
-        let mut value = self.dma_routed_read(ch.read_addr, size, bus);
+        let value = ch.transfer_value(self.dma_routed_read(ch.read_addr, size, bus));
         let treq = ch.treq_sel();
         if treq <= DREQ_PIO2_RX3 && treq & 4 != 0 {
             self.pio_available[ch_idx] = Self::pio_requests(treq, bus);
-        }
-        if ch.ctrl & CTRL_BSWAP != 0 {
-            value = swap_bytes(value, size);
         }
         if bus.xip_cache.qmi.is_some() {
             let mut wait = bus.extra_wait_states - before;
@@ -980,9 +1086,7 @@ impl Dma {
         if ch.ctrl & CTRL_SNIFF_EN != 0 {
             self.sniff(ch_idx, value, size);
         }
-        if bus.sram_arbiter.grant != crate::bus::WriteGrant::Written {
-            self.dma_routed_write(ch.write_addr, value, size, bus);
-        }
+        self.dma_routed_write(ch.write_addr, value, size, bus);
         let treq = ch.treq_sel();
         if treq <= DREQ_PIO2_RX3 && treq & 4 == 0 && treq == self.channels[ch_idx].treq_sel() {
             self.pio_available[ch_idx] = Self::pio_requests(treq, bus);
@@ -998,20 +1102,14 @@ impl Dma {
             };
         }
 
-        let read_step = ch.address_step(size, CTRL_INCR_READ, CTRL_INCR_READ_REV);
-        let write_step = ch.address_step(size, CTRL_INCR_WRITE, CTRL_INCR_WRITE_REV);
-        let write_addr = ch.write_addr;
-        let (read_ring, write_ring) = if ch.ring_on_write() {
-            (0, ch.ring_size())
-        } else {
-            (ch.ring_size(), 0)
-        };
-        let ch = &mut self.channels[ch_idx];
-        if read_step != 0 {
-            ch.read_addr = DmaChannel::apply_ring(read_addr, read_ring, read_step);
+        // A write to the DMA register aperture may have changed a fixed address.
+        let next_read = ch.next_read(read_addr);
+        let next_write = ch.next_write(ch.write_addr);
+        if next_read != read_addr {
+            self.channels[ch_idx].read_addr = next_read;
         }
-        if write_step != 0 {
-            ch.write_addr = DmaChannel::apply_ring(write_addr, write_ring, write_step);
+        if next_write != ch.write_addr {
+            self.channels[ch_idx].write_addr = next_write;
         }
 
         if bus.xip_cache.qmi.is_some() {

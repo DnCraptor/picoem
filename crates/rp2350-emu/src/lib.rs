@@ -805,7 +805,7 @@ impl Emulator {
 
         self.clock.advance(self.step_quantum as u64);
         self.tick_peripherals(self.step_quantum);
-        let stalls = self.bus.sram_arbiter.stalls;
+        let stalls = self.bus.sram_arbiter.stalls();
         if stalls != 0
             && let Cores::Arm(cores) = &mut self.cores
         {
@@ -1512,9 +1512,6 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
                 qmi.cycle = cyc;
             }
             cs[core_id].step(bus);
-            let pc = bus.active_pc[core_id];
-            let wide = bus.last_fetch_addr == pc.wrapping_add(2);
-            bus.sram_arbiter.fetch(core_id, pc, wide);
 
             // (c) Drain per-instruction cache-invalidation queue into
             // the core that just ran. Phase 3 follow-up #10 — the

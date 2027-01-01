@@ -344,6 +344,7 @@ impl CortexM33 {
         // so the next sequential PC is pc+4 (checked via wrapping_add(2)
         // on the stored value pc+2).
         bus.set_last_fetch_addr(if is_wide { pc.wrapping_add(2) } else { pc });
+        bus.sram_issue(self.core_id, [hw0, hw1], self.regs.r[14], at_target);
 
         // IT block state — identical to pre-cache behaviour.
         let in_it = self.it_state & 0xF != 0;
@@ -458,6 +459,11 @@ impl CortexM33 {
             }
         };
 
+        if !is_pure && bus.retry_access(self.core_id) {
+            self.undo_instruction();
+            self.issue.target = at_target;
+            return 1;
+        }
         let next_pc = self.regs.pc();
         let target = self.issue.target || next_pc != pc.wrapping_add(if is_wide { 4 } else { 2 });
         let stack = hw0 & 0xf600 == 0xb400 || matches!(hw0, 0xe92d | 0xe8bd);

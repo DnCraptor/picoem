@@ -1,32 +1,27 @@
-//! SRAM ports and BUSCTRL.BUS_PRIORITY, RP2350 DS-4 §§2.1.1, 4.2 and 12.15.4.
-//! In the clock-stepped serial model a data access can coincide with a DMA
-//! write, even though the CPU runs before the DMA within each clock.
-use super::Bus;
+//! Arbitration on the RP2350 SRAM banks (DS-4 §§2.1.1, 4.2 and 12.15.4).
+use super::{Bus, SRAM_SIZE};
 use crate::memory::bank_for_address;
 use crate::peripherals::apply_alias_rmw;
+use std::cmp::Reverse;
 
 pub(crate) const BUSCTRL_BASE: u32 = 0x4006_8000;
 const PRIORITY_MASK: u32 = 0x1111;
+const DMA_READ: u32 = 1 << 8;
 const DMA_WRITE: u32 = 1 << 12;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum WriteGrant {
-    #[default]
-    Normal,
-    Retry,
-    Written,
+// Equal-priority requests rotate in this order on A2.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum Port {
+    Fetch(u8),
+    Data(u8),
+    DmaRead,
+    DmaWrite,
 }
 
-#[derive(Default)]
-pub(crate) struct SramArbiter {
-    pub(crate) priority: Priority,
-    active: bool,
-    last_data: u16,
-    fetch: [Option<u8>; 2],
-    wide: u8,
-    pending_refill: u8,
-    pub(crate) stalls: u8,
-    pub(crate) grant: WriteGrant,
+impl Default for Port {
+    fn default() -> Self {
+        Self::Fetch(0)
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -51,109 +46,185 @@ impl Priority {
         self.0 & (1 << (4 * core)) != 0
     }
 
-    fn dma_write(&self) -> bool {
-        self.0 & DMA_WRITE != 0
+    fn high(&self, port: Port) -> bool {
+        match port {
+            Port::Fetch(core) | Port::Data(core) => self.cpu(usize::from(core)),
+            Port::DmaRead => self.0 & DMA_READ != 0,
+            Port::DmaWrite => self.0 & DMA_WRITE != 0,
+        }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct SramArbiter {
+    pub(crate) priority: Priority,
+    pub(crate) active: bool,
+    last: [Port; 10],
+    fetch: [Option<u8>; 2],
+    queued: [Option<u8>; 2],
+    data: [Option<u8>; 2],
+    narrow: u8,
+    missed: u8,
+    retryable: u8,
+    retrying: u8,
+    pub(super) retry: u8,
+    stalls: u8,
 }
 
 impl SramArbiter {
     pub(crate) fn begin_cycle(&mut self, active: bool) {
-        if !active && !self.active {
+        if !active {
+            if self.active {
+                *self = Self {
+                    priority: self.priority,
+                    ..Self::default()
+                };
+            }
             return;
         }
-        self.active = active;
-        self.grant = WriteGrant::Normal;
-        // The next instruction is already in the pipeline when fetch loses the port.
-        self.stalls = if active { self.pending_refill } else { 0 };
-        self.pending_refill = 0;
-        for bank in self.fetch.iter().flatten() {
-            self.last_data &= !(1 << bank);
-        }
-        self.fetch = [None; 2];
-        self.wide = 0;
-    }
-
-    #[inline]
-    pub(crate) fn fetch(&mut self, core: usize, pc: u32, wide: bool) {
-        if !self.active || pc >> 28 != 2 {
-            return;
-        }
-        // In a sequential Thumb stream the fetch port runs two words ahead.
-        // A narrow pair can absorb a one-clock delay without stopping issue.
-        if wide || pc & 2 == 0 {
-            let last_half = pc + if wide { 2 } else { 0 };
-            self.fetch[core] = bank_for_address((last_half & !3) + 8);
-        }
-        if wide {
-            self.wide |= 1 << core;
-        }
-    }
-
-    pub(crate) fn dma_write(&mut self, address: u32) -> WriteGrant {
-        if !self.active || self.grant != WriteGrant::Normal {
-            return self.grant;
-        }
-        let Some(bank) = bank_for_address(address) else {
-            return WriteGrant::Normal;
-        };
-        let mut blocked = 0;
+        self.active = true;
+        // The next instruction is already buffered. Two narrow ones can hide the delay.
+        self.stalls = self.missed & !self.narrow;
         for core in 0..2 {
-            if self.fetch[core] != Some(bank) {
+            if let Some(bank) = self.fetch[core]
+                && self.missed & (1 << core) == 0
+            {
+                self.last[usize::from(bank)] = Port::Fetch(core as u8);
+                self.fetch[core] = self.queued[core].take();
+            }
+        }
+        self.data = [None; 2];
+        self.missed = 0;
+        self.narrow = 0;
+        self.retryable = 0;
+        self.retrying = std::mem::take(&mut self.retry);
+    }
+
+    pub(crate) fn stalls(&self) -> u8 {
+        self.stalls & !self.retry
+    }
+
+    fn winner(&self, bank: u8, read: Option<u8>, write: Option<u8>) -> Port {
+        let last = self.last[usize::from(bank)];
+        [
+            (Port::Fetch(0), self.fetch[0]),
+            (Port::Fetch(1), self.fetch[1]),
+            (Port::Data(0), self.data[0]),
+            (Port::Data(1), self.data[1]),
+            (Port::DmaRead, read),
+            (Port::DmaWrite, write),
+        ]
+        .into_iter()
+        .filter_map(|(port, target)| (target == Some(bank)).then_some(port))
+        .max_by_key(|&port| {
+            // A multi-register operation may already have committed other words.
+            let committed = matches!(port, Port::Data(core) if self.retryable & (1 << core) == 0);
+            (
+                committed,
+                self.priority.high(port),
+                port > last,
+                Reverse(port),
+            )
+        })
+        .expect("bank has a requester")
+    }
+
+    pub(crate) fn dma_grants(&mut self, read: Option<u8>, write: Option<u8>) -> (bool, bool) {
+        let mut reading = false;
+        let mut writing = false;
+        let mut resolved = 0u16;
+        for bank in [read, write, self.data[0], self.data[1]]
+            .into_iter()
+            .flatten()
+        {
+            let bit = 1 << bank;
+            if resolved & bit != 0 {
                 continue;
             }
-            if self.priority.cpu(core) && !self.priority.dma_write() {
-                return WriteGrant::Retry;
+            resolved |= bit;
+            let winner = self.winner(bank, read, write);
+            self.last[usize::from(bank)] = winner;
+            reading |= winner == Port::DmaRead;
+            writing |= winner == Port::DmaWrite;
+            for core in 0..2 {
+                if self.fetch[core] == Some(bank) && winner != Port::Fetch(core as u8) {
+                    self.missed |= 1 << core;
+                }
             }
-            blocked |= 1 << core;
         }
-        self.last_data &= !(1 << bank);
-        self.pending_refill |= blocked & self.wide;
-        WriteGrant::Normal
+        (reading, writing)
     }
 }
 
 impl Bus {
-    #[inline]
-    pub(super) fn arbitrate_data(&mut self, address: u32, core: u8) {
-        if !self.sram_arbiter.active || address >> 28 != 2 {
+    pub(super) fn issue_sram(&mut self, core: u8, op: [u16; 2], lr: u32, target: bool) {
+        let arbiter = &mut self.sram_arbiter;
+        if !arbiter.active {
             return;
+        }
+        // A scalar transfer can be retried. Loading PC can unstack an exception.
+        if matches!(op[0], 0x4800..=0x9fff) || op[0] & 0xfe00 == 0xf800 && op[1] >> 12 != 15 {
+            arbiter.retryable |= 1 << core;
+        }
+        let i = usize::from(core);
+        let pc = self.active_pc[i];
+        if pc >> 28 != 2 || arbiter.retrying & (1 << core) != 0 {
+            return;
+        }
+        let last = self.last_fetch_addr;
+        let wide = last != pc;
+        if !wide && pc & 2 != 0 {
+            return;
+        }
+        if !wide {
+            arbiter.narrow |= 1 << core;
+        }
+        let barrier = op[0] == 0xf3bf && matches!((op[1] >> 4) & 15, 4..=6);
+        // On A2 a barrier refreshes the next word before normal prefetch resumes.
+        if barrier && let Some(bank) = bank_for_address(pc + 4) {
+            arbiter.last[usize::from(bank)] = Port::Fetch(core);
+        }
+        // A2 fetches a return target early if BX LR shares the instruction word.
+        const BX_LR: u16 = 0x4770;
+        let next = last + 2;
+        let offset = next & 0x00ff_ffff;
+        let prefetch = if next & 2 != 0
+            && offset + 1 < SRAM_SIZE as u32
+            && self.memory.sram_read16(offset) == BX_LR
+        {
+            lr
+        } else {
+            let refill = target && wide && !barrier;
+            (last & !3) + if refill { 4 } else { 8 }
+        };
+        let bank = bank_for_address(prefetch);
+        if arbiter.fetch[i].is_some() {
+            arbiter.queued[i] = bank;
+        } else {
+            arbiter.fetch[i] = bank;
+        }
+    }
+
+    pub(super) fn sram_wait(&mut self, address: u32, core: u8) -> bool {
+        let arbiter = &mut self.sram_arbiter;
+        if !arbiter.active {
+            return false;
         }
         let Some(bank) = bank_for_address(address) else {
-            return;
+            return false;
         };
-        let bit = 1u16 << bank;
-        let data_was_last = self.sram_arbiter.last_data & bit != 0;
-        self.sram_arbiter.last_data |= bit;
-        if self.sram_arbiter.grant != WriteGrant::Normal {
-            return;
-        }
-        let Some((target, size, value)) = self.dma.due_write() else {
-            return;
+        let data = Port::Data(core);
+        let Some((read, write)) = self.dma.sram_ports() else {
+            arbiter.last[usize::from(bank)] = data;
+            return false;
         };
-        if bank_for_address(target) != Some(bank) {
-            return;
+        arbiter.data[usize::from(core)] = Some(bank);
+        if arbiter.retryable & (1 << core) == 0 || arbiter.winner(bank, read, write) == data {
+            arbiter.retryable &= !(1 << core);
+            return false;
         }
-        let cpu_high = self.sram_arbiter.priority.cpu(usize::from(core));
-        let dma_high = self.sram_arbiter.priority.dma_write();
-        // At equal priority a previous data access gives the next turn to DMA.
-        let cpu_wins = if cpu_high == dma_high {
-            !data_was_last
-        } else {
-            cpu_high
-        };
-        if cpu_wins {
-            self.sram_arbiter.grant = WriteGrant::Retry;
-            return;
-        }
-        // Publish the winning write before the CPU reads or modifies the word.
-        // The normal DMA tick still handles the sniffer, counts, chaining and IRQ.
-        self.sram_arbiter.stalls |= 1 << core;
-        self.sram_arbiter.grant = WriteGrant::Written;
-        match size {
-            1 => self.write8(target, value as u8, 0),
-            2 => self.write16(target, value as u16, 0),
-            _ => self.write32(target, value, 0),
-        }
+        arbiter.retry |= 1 << core;
+        true
     }
 }
 
@@ -162,9 +233,9 @@ mod tests {
     use super::*;
     use crate::bus::{RESET_BUSCTRL, RESET_DMA, XIP_CTRL_BASE};
     use crate::dma::DMA_BASE;
-    use crate::dreq::DREQ_XIP_STREAM;
+    use crate::dreq::{DREQ_FORCE, DREQ_XIP_STREAM};
     use crate::peripherals::qmi::{M1_RFMT, M1_TIMING, QMI_BASE};
-    use crate::{EmulatorBuilder, ExecutionModel, XipTimingConfig};
+    use crate::{Emulator, EmulatorBuilder, ExecutionModel, XipTimingConfig};
 
     #[test]
     fn bus_priority_masks_aliases_and_reset() {
@@ -202,18 +273,12 @@ mod tests {
     const CODE: u32 = 0x2004_0000;
     const OBSERVE: u32 = CODE + 0x100c;
     const COUNT: u32 = DMA_BASE + 8;
+    const CTRL_TRIG: u32 = DMA_BASE + 12;
+    const INTR: u32 = DMA_BASE + 0x400;
+    const CHAN_ABORT: u32 = DMA_BASE + 0x464;
     const DEST: u32 = 0x2006_4000;
 
-    // The A2 probe starts the stream, branches into a run of ADDs and reads one word.
-    // The last LDR stays at the same address as the length of the run changes.
-    fn observed(
-        priority: u32,
-        dest: u32,
-        words: u32,
-        address: u32,
-        adds: u32,
-        stream: Stream,
-    ) -> u32 {
+    fn timed_dma(priority: u32) -> Emulator {
         let mut emu = EmulatorBuilder::new(Default::default())
             .execution(ExecutionModel::Serial)
             .step_quantum(1)
@@ -228,12 +293,172 @@ mod tests {
         emu.mmio_write32(QMI_BASE + M1_TIMING, 0xa07e_8604);
         emu.mmio_write32(BUSCTRL_BASE, priority);
         emu.mmio_write32(0x4002_3000, 1 << RESET_DMA);
+        emu.core_mut(1).halt();
+        emu
+    }
+
+    const COPY_CTRL: u32 = 1 | (2 << 2) | (1 << 4) | (1 << 6) | ((DREQ_FORCE as u32) << 17);
+    const LOW: u32 = 0x2001_2000;
+    const SCRATCH: u32 = 0x2008_0200;
+
+    fn sram_copy(priority: u32, src: u32, dst: u32, count: u32) -> Emulator {
+        let mut emu = timed_dma(priority);
+        emu.mmio_write32(DMA_BASE, src);
+        emu.mmio_write32(DMA_BASE + 4, dst);
+        emu.mmio_write32(COUNT, count);
+        emu
+    }
+
+    #[test]
+    fn copy_addresses_and_count_retire_together_on_a2() {
+        let cases: &[(u32, u32, u32, &[u32])] = &[
+            (0, LOW, LOW + 256, &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6]),
+            (0, LOW, LOW + 264, &[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
+            (0, SCRATCH, SCRATCH + 256, &[0, 0, 0, 0, 1, 1, 2, 2, 3, 3]),
+            (
+                DMA_READ,
+                SCRATCH,
+                SCRATCH + 256,
+                &[0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 3, 4],
+            ),
+            (
+                DMA_WRITE,
+                SCRATCH,
+                SCRATCH + 256,
+                &[0, 0, 0, 0, 1, 2, 2, 2, 3, 4],
+            ),
+        ];
+        for &(priority, src, dst, retired) in cases {
+            let mut emu = sram_copy(priority, src, dst, 16);
+            emu.core_mut(0).halt();
+            emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
+            // The A2 probe can read a register two clocks after STR.W triggers DMA.
+            emu.run(2).unwrap();
+            for &words in retired {
+                assert_eq!(emu.mmio_read32(COUNT), 16 - words);
+                assert_eq!(emu.mmio_read32(DMA_BASE), src + 4 * words);
+                assert_eq!(emu.mmio_read32(DMA_BASE + 4), dst + 4 * words);
+                assert_eq!(emu.mmio_read32(INTR), 0);
+                emu.step().unwrap();
+            }
+            emu.run(40).unwrap();
+            assert_eq!(emu.mmio_read32(COUNT), 0);
+            assert_eq!(emu.mmio_read32(INTR), 1);
+        }
+    }
+
+    #[test]
+    fn overlapping_copy_preserves_the_words_read_ahead() {
+        for (src, priority, repeats) in [
+            (LOW, 0, 16),
+            (SCRATCH, 0, 2),
+            (SCRATCH, DMA_READ, 16),
+            (SCRATCH, DMA_WRITE, 2),
+        ] {
+            let dst = src + 8;
+            let mut emu = sram_copy(priority, src, dst, 16);
+            emu.core_mut(0).halt();
+            for i in 0..16 {
+                emu.poke(src + 4 * i, i);
+            }
+            emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
+            emu.run(48).unwrap();
+            for i in 0..16 {
+                assert_eq!(emu.peek(dst + 4 * i), i % repeats);
+            }
+        }
+    }
+
+    #[test]
+    fn abort_discards_buffered_copy_data() {
+        let mut emu = sram_copy(0, LOW, SCRATCH, 4);
+        emu.core_mut(0).halt();
+        emu.poke(LOW, 42);
+        emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
+        emu.run(5).unwrap();
+        emu.mmio_write32(CHAN_ABORT, 1);
+        emu.run(12).unwrap();
+        assert_eq!(emu.peek(SCRATCH), 0);
+        assert_eq!(emu.mmio_read32(INTR), 0);
+        emu.poke(LOW, 43);
+        emu.mmio_write32(CTRL_TRIG, COPY_CTRL);
+        emu.run(12).unwrap();
+        assert_eq!(emu.peek(SCRATCH), 43);
+    }
+
+    fn race_copy(emu: &mut Emulator, adds: usize, access: &[u8], address: u32, lr: u32) {
+        // DSB, STR.W r1,[r0], a variable number of ADD.W instructions, then the access.
+        let mut program = vec![0xbf, 0xf3, 0x4f, 0x8f, 0xc0, 0xf8, 0, 0x10];
+        program.extend([0x00, 0xf1, 1, 0x00].repeat(adds));
+        program.extend_from_slice(access);
+        let stop = CODE + program.len() as u32;
+        program.extend_from_slice(&[0x70, 0x47]); // BX LR
+        emu.load_image(CODE, &program);
+        let cpu = &mut emu.core_mut(0).regs;
+        cpu.set_pc(CODE);
+        cpu.xpsr = 1 << 24;
+        cpu.primask = 1;
+        cpu.r[0] = CTRL_TRIG;
+        cpu.r[1] = COPY_CTRL;
+        cpu.r[2] = address;
+        cpu.r[3] = 43;
+        cpu.r[14] = lr;
+        for _ in 0..32 {
+            emu.step().unwrap();
+            if emu.core(0).regs.pc() == stop {
+                return;
+            }
+        }
+        panic!("copy probe did not finish");
+    }
+
+    #[test]
+    fn losing_store_retries_without_double_writeback() {
+        for (priority, expected) in [(1, 43), (DMA_READ, 42)] {
+            let mut emu = sram_copy(priority, LOW, SCRATCH, 1);
+            emu.poke(LOW, 42);
+            // STR.W r3,[r2],#4 competes with the first DMA read.
+            race_copy(&mut emu, 1, &[0x42, 0xf8, 0x04, 0x3b], LOW, CODE | 1);
+            assert_eq!(emu.core(0).regs.r[2], LOW + 4);
+            assert_eq!(emu.core(0).counters.sram_writes, 1);
+            assert_eq!(emu.peek(LOW), 43);
+            emu.core_mut(0).halt();
+            emu.run(8).unwrap();
+            assert_eq!(emu.peek(SCRATCH), expected);
+        }
+    }
+
+    #[test]
+    fn return_prefetch_competes_with_a_scalar_load() {
+        let dst = DEST + 8;
+        let src = 0x2006_1008;
+        for (return_offset, expected) in [(0, 0), (4, 0), (8, 42), (12, 0)] {
+            let mut emu = sram_copy(DMA_WRITE, src, dst, 1);
+            emu.poke(src, 42);
+            // LDR r0,[r2] and BX LR share a fetch word.
+            race_copy(&mut emu, 2, &[0x10, 0x68], dst, CODE + return_offset + 1);
+            assert_eq!(emu.core(0).regs.r[0], expected);
+            assert_eq!(emu.core(0).counters.sram_reads, 1);
+        }
+    }
+
+    // The A2 probe starts the stream, branches into a run of ADDs and reads one word.
+    // The last LDR stays at the same address as the length of the run changes.
+    fn observed(
+        priority: u32,
+        dest: u32,
+        words: u32,
+        address: u32,
+        adds: u32,
+        stream: Stream,
+    ) -> u32 {
+        let mut emu = timed_dma(priority);
         emu.mmio_write32(XIP_CTRL_BASE + 0x14, 0x1100_0000);
         emu.mmio_write32(DMA_BASE, 0x5050_0000);
         emu.mmio_write32(DMA_BASE + 4, dest);
         emu.mmio_write32(COUNT, words);
         let control = 1 | (2 << 2) | (1 << 6) | ((DREQ_XIP_STREAM as u32) << 17);
-        emu.mmio_write32(DMA_BASE + 12, control);
+        emu.mmio_write32(CTRL_TRIG, control);
         let add_wide = [0x0c, 0xf1, 1, 0x0c];
         let (observe, add): (u32, &[u8]) = match stream {
             Stream::Narrow => (OBSERVE, &[1, 0x35]),
@@ -245,7 +470,6 @@ mod tests {
         emu.load_image(CODE, &[0x2b, 0x60, 0xce, 0xf8, 0, 0x10, 0x20, 0x47]);
         emu.load_image(entry, &add.repeat(adds as usize));
         emu.load_image(observe, &[0x10, 0x68, 0xfe, 0xe7]); // LDR r0,[r2] / B .
-        emu.core_mut(1).halt();
         let cpu = &mut emu.core_mut(0).regs;
         cpu.set_pc(CODE);
         cpu.xpsr = 1 << 24;
