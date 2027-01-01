@@ -27,7 +27,7 @@ Omit the device key to leave that device disconnected. `PSRAM_CS=0` and `SD_CS=0
 | `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
 | `SD=PATH` | an SD card. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
 | `SD_BUS=SPI1` | `SPI0` (default, also `SPI`), `SPI1` or `PIO`. The PIO wiring is SCK 6, MOSI 7, MISO 4. |
-| `TIMING=1` | Model flash and PSRAM wait states from the QMI registers. The default omits these wait states. |
+| `TIMING=64` | Model flash and PSRAM wait states from the QMI registers, in steps of 1 to 1024 clocks. The default omits these wait states. |
 | `SD_CS=5` | GPIO 0 through 47 for chip select. The default is GPIO5. |
 | `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
 | `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
@@ -48,6 +48,15 @@ verify the wiring through the uncached window at `0x15000000`.
 With `TIMING=1`, the runner advances peripherals every system clock.
 This costs more host time. DMA reads can remain in flight while the CPU
 continues to run. The model tracks one outstanding beat at a time.
+
+Use `TIMING=64` to run a firmware for many seconds. Both cores still pay
+for each flash and PSRAM transfer, but SRAM contention is not modeled and
+a core can see the other core or a peripheral up to 64 clocks late. In a
+dual-core firmware that runs from SRAM and PSRAM, the busy time of core 0
+in steps of 8, 64 and 256 clocks differed by less than 0.2%. Six seconds
+took 210, 109 and 90 seconds. Without `TIMING` the same firmware runs up to
+2.3 times faster than on the board, so it can miss faults that need a late
+core.
 
 Firmware writes to either window's TIMING, RFMT and
 WFMT registers change the cost of later transfers. The model uses the

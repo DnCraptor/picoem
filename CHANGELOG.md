@@ -28,7 +28,7 @@ public release simply ships those current versions.
 - **`rp2350-emu` SD card at a PIO block's pins** (`Emulator::attach_sd_pins`,
   `SdPins`): SPI mode 0 by the edges of SCK, stepped along with the block that
   drives it. `rp2350-run` has it as `SD_BUS=PIO`, and the wait states of the
-  flash and the PSRAM as `TIMING=1`.
+  flash and the PSRAM as `TIMING=1`, or as `TIMING=N` in steps of N clocks.
 - **`rp2350-emu` QMI CS1 PSRAM and opt-in XIP cache wait-state model**:
   - Added `Bus::attach_psram` / `Emulator::attach_psram` for the QMI CS1
     window (`0x1100_0000` cached, `0x1500_0000` uncached), CS0 uncached

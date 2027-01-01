@@ -122,9 +122,9 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
     }
     emu.uart_listen(0);
     emu.reset();
-    if keys.timing {
-        // BUSY and IRQ can change between consecutive CPU accesses.
-        emu.step_quantum = 1;
+    if keys.timing != 0 {
+        // BUSY and IRQ can change between consecutive CPU accesses. Only a step of one clock shows that.
+        emu.step_quantum = keys.timing;
         emu.set_xip_timing(XipTimingConfig {
             auto_qmi_timing: true,
             ..Default::default()

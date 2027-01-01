@@ -15,7 +15,8 @@ External devices are optional. GPIO0 is a valid chip select.
                a folder, whose files are copied to a FAT32 card in memory
   SD_BUS=SPI0  SPI0 (default), SPI1, or PIO on GPIO 6/7/4
   SD_CS=5      chip-select GPIO 0 to 47, 5 if not given
-  TIMING=1     follow the QMI registers and step peripherals every clock
+  TIMING=1     follow the QMI registers and step peripherals every clock, or
+               every N clocks with TIMING=N (up to 1024), which is faster
   SCREEN=HDMI  a monitor on GPIO 12 to 19 (HDMI, VGA)
   SOUND=PWM    a listener at the sound (PWM: GPIO 10 and 11; I2S: 9 to 11)
   KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
@@ -120,8 +121,8 @@ pub struct Keys {
     pub sd: Option<String>,
     pub sd_cs: u8,
     pub sd_bus: SdBus,
-    /// Wait states of the flash and the PSRAM, by the QMI registers.
-    pub timing: bool,
+    /// Clocks in a step with the wait states of the flash and the PSRAM, by the QMI registers. 0: without them.
+    pub timing: u32,
     pub screen: Option<Screen>,
     pub sound: Option<Sound>,
     pub keyboard: bool,
@@ -206,7 +207,7 @@ impl Keys {
             sd: None,
             sd_cs: 5,
             sd_bus: SdBus::Spi(0),
-            timing: false,
+            timing: 0,
             screen: None,
             sound: None,
             keyboard: false,
@@ -244,7 +245,13 @@ impl Keys {
                 "PSRAM_CS" => keys.psram_cs = Some(chip_select()?),
                 "SD" => keys.sd = (!matches!(value, "" | "0")).then(|| value.into()),
                 "SD_CS" => keys.sd_cs = chip_select()?,
-                "TIMING" => keys.timing = on(key, value)?,
+                "TIMING" => {
+                    keys.timing = number(key, value)?
+                        .try_into()
+                        .ok()
+                        .filter(|&clocks| clocks <= 1024)
+                        .ok_or_else(|| format!("{key}={value} needs 0 to 1024 clocks"))?
+                }
                 "SD_BUS" => {
                     keys.sd_bus = one_of(
                         key,
@@ -386,6 +393,14 @@ mod tests {
         assert!(parse(&["a.bin", "SD_BUS=SPI2"]).is_err());
         assert_eq!(parse(&["a.bin", "SD_CS=0"]).unwrap().sd_cs, 0);
         assert!(parse(&["a.bin", "SD_CS=48"]).is_err());
+    }
+
+    #[test]
+    fn timing_gives_the_clocks_of_a_step() {
+        for (key, clocks) in [("TIMING=0", 0), ("TIMING=1", 1), ("TIMING=64", 64)] {
+            assert_eq!(parse(&["a.bin", key]).unwrap().timing, clocks);
+        }
+        assert!(parse(&["a.bin", "TIMING=1025"]).is_err());
     }
 
     #[test]
