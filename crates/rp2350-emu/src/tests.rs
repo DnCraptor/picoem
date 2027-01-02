@@ -1236,7 +1236,7 @@ fn orr_w_imm() {
     let (hw0, hw1) = encode_dp_mod_imm(0b0010, false, 1, 0, 0xC7F);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 0x1234_FF00);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (rotated imm)
+    assert_eq!(cy, 1); // the result is late (rotated imm)
 }
 
 #[test]
@@ -2074,8 +2074,7 @@ fn stm_w_ia() {
     assert_eq!(bus.read32(0x2000_010C, 0), 0xDDDD_3333); // R3
     // Writeback: R4 = 0x2000_0100 + 4*4 = 0x2000_0110
     assert_eq!(c.reg(4), 0x2000_0110);
-    // Cost: 1 + 4 = 5
-    assert_eq!(cy, 5);
+    assert_eq!(cy, 4);
 }
 
 #[test]
@@ -2099,8 +2098,7 @@ fn ldm_w_ia() {
     assert_eq!(c.reg(3), 0x4444_4444);
     // Writeback: R4 = base + 16
     assert_eq!(c.reg(4), base + 16);
-    // Cost: 1 + 4 = 5
-    assert_eq!(cy, 5);
+    assert_eq!(cy, 4);
 }
 
 #[test]
@@ -2129,8 +2127,7 @@ fn stm_w_db() {
     assert_eq!(bus.read32(start + 16, 0), 0xEEEE_EEEE); // LR
     // Writeback: SP = SP - 5*4 = 0x2000_0FEC
     assert_eq!(c.reg(13), start);
-    // Cost: 1 + 5 = 6
-    assert_eq!(cy, 6);
+    assert_eq!(cy, 5);
 }
 
 #[test]
@@ -2177,7 +2174,7 @@ fn push_w_pop_w_roundtrip() {
     // Push: STMDB SP!, {R8-R11} — reglist bits 8,9,10,11 = 0x0F00
     let (hw0, hw1) = encode_stmdb_w(13, true, 0x0F00);
     let cy_push = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
-    assert_eq!(cy_push, 5); // 1 + 4
+    assert_eq!(cy_push, 4);
     assert_eq!(c.reg(13), sp - 16);
 
     // Clobber registers
@@ -2190,7 +2187,7 @@ fn push_w_pop_w_roundtrip() {
     // Pop: LDMIA SP!, {R8-R11}
     let (hw0, hw1) = encode_ldmia_w(13, true, 0x0F00);
     let cy_pop = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
-    assert_eq!(cy_pop, 5); // 1 + 4
+    assert_eq!(cy_pop, 4);
     assert_eq!(c.reg(13), sp); // SP restored
 
     // Verify values roundtripped correctly
@@ -2440,7 +2437,7 @@ fn mul_w() {
     let (hw0, hw1) = encode_mul_w(0, 1, 2);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 42);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2453,7 +2450,7 @@ fn mla_w() {
     let (hw0, hw1) = encode_mla(0, 1, 2, 3);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 17);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2466,7 +2463,7 @@ fn mls_w() {
     let (hw0, hw1) = encode_mls(0, 1, 2, 3);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 58);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2479,7 +2476,7 @@ fn smull_basic() {
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 20_000_000); // lo
     assert_eq!(c.reg(1), 0); // hi = 0
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2492,7 +2489,7 @@ fn smull_negative() {
     let cy = c.execute_one_wide(hw0, hw1);
     let result = ((c.reg(1) as u64) << 32) | c.reg(0) as u64;
     assert_eq!(result as i64, -21);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2505,7 +2502,7 @@ fn umull_basic() {
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 2_000_000);
     assert_eq!(c.reg(1), 0);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2518,7 +2515,7 @@ fn umull_large() {
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 0xFFFF_FFFE); // lo
     assert_eq!(c.reg(1), 1); // hi
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2598,7 +2595,7 @@ fn smlal_basic() {
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 1021); // lo
     assert_eq!(c.reg(1), 0); // hi
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 #[test]
@@ -2613,7 +2610,7 @@ fn umlal_basic() {
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 20500);
     assert_eq!(c.reg(1), 0);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (multiplier)
+    assert_eq!(cy, 1); // the result is late (multiplier)
 }
 
 // ============================================================================
@@ -2666,7 +2663,7 @@ fn sub_w_shifted_reg() {
     let (hw0, hw1) = encode_dp_shifted_reg(0b1101, false, 1, 0, 2, 0b01, 1);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 90);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (barrel shifter)
+    assert_eq!(cy, 1); // the result is late (barrel shifter)
 }
 
 #[test]
@@ -2741,7 +2738,7 @@ fn orr_w_shifted() {
     let (hw0, hw1) = encode_dp_shifted_reg(0b0010, false, 1, 0, 2, 0b11, 8);
     let cy = c.execute_one_wide(hw0, hw1);
     assert_eq!(c.reg(0), 0xFF00_0000 | 0xAB00_0000);
-    assert_eq!(cy, 2); // M33 measured: 2 cycles (barrel shifter)
+    assert_eq!(cy, 1); // the result is late (barrel shifter)
 }
 
 // ============================================================================
@@ -2784,7 +2781,7 @@ fn ldrd_basic() {
     assert_eq!(c.reg(0), 0xAAAA_BBBB);
     assert_eq!(c.reg(1), 0xCCCC_DDDD);
     assert_eq!(c.reg(2), 0x2000_0000); // no writeback
-    assert_eq!(cy, 3); // M33 measured: 3 cycles (two word transfers)
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -2798,7 +2795,7 @@ fn strd_basic() {
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(bus.read32(0x2000_0008, 0), 0x1111_2222);
     assert_eq!(bus.read32(0x2000_000C, 0), 0x3333_4444);
-    assert_eq!(cy, 3); // M33 measured: 3 cycles (two word transfers)
+    assert_eq!(cy, 2);
 }
 
 #[test]
@@ -2835,7 +2832,7 @@ fn ldrd_literal() {
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.reg(0), 0x1234_5678);
     assert_eq!(c.reg(1), 0x9ABC_DEF0);
-    assert_eq!(cy, 3); // M33 measured: 3 cycles (two word transfers)
+    assert_eq!(cy, 2);
 }
 
 // ============================================================================
@@ -3711,7 +3708,7 @@ fn fpu_vldr_vstr() {
     let (hw0, hw1) = enc_vldr(6, 0, 0); // VLDR.32 S6, [R0, #0]
     let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
     assert_eq!(c.regs.s[6], 2.5);
-    assert_eq!(cy, 2);
+    assert_eq!(cy, 1);
 }
 
 #[test]
@@ -3724,7 +3721,7 @@ fn fpu_vldr_d7_literal_and_vstr_negative_offset() {
     let words = [0x7f80_0123, 0x8000_0000];
     bus.write32(literal, words[0], 0);
     bus.write32(literal + 4, words[1], 0);
-    assert_eq!(c.execute_one_wide_with_bus(0xed9f, 0x7b99, &mut bus), 3);
+    assert_eq!(c.execute_one_wide_with_bus(0xed9f, 0x7b99, &mut bus), 2);
     assert_eq!(c.regs.s[14].to_bits(), words[0]);
     assert_eq!(c.regs.s[15].to_bits(), words[1]);
     c.set_reg(2, dst + 8);
@@ -3750,7 +3747,7 @@ fn fpu_vpush_vpop_d14_d15_preserve_word_order_and_sp() {
         assert_eq!(bus.read32(top - 16 + 4 * i as u32, 0), *word);
     }
     c.regs.s[28..].fill(0.0);
-    assert_eq!(c.execute_one_wide_with_bus(0xecbd, 0xeb04, &mut bus), 5);
+    assert_eq!(c.execute_one_wide_with_bus(0xecbd, 0xeb04, &mut bus), 4);
     assert_eq!(c.regs.r[13], top);
     for (reg, word) in c.regs.s[28..].iter().zip(words) {
         assert_eq!(reg.to_bits(), word);
@@ -11556,16 +11553,16 @@ mod stage1_execute_coverage {
         );
     }
 
-    // line 719 else arm: POP without PC → cost = 1 + count (no +3).
+    // line 719 else arm: POP without PC → one cycle per word.
     #[test]
     fn pop_without_pc_cycle_cost() {
         let (mut c, mut bus) = core_and_bus();
         c.set_reg(13, 0x2000_0FF8);
         bus.write32(0x2000_0FF8, 0, 0);
         bus.write32(0x2000_0FFC, 0, 0);
-        // POP {R0, R1}: 0xBC03, count = 2 → expected cycles = 1 + 2 = 3.
+        // POP {R0, R1}: one cycle per word.
         let cy = c.execute_one_with_bus(0xBC03, &mut bus);
-        assert_eq!(cy, 3);
+        assert_eq!(cy, 2);
     }
 
     // ---- IT encoding vs hint encoding (line 731 branch) ----
@@ -18192,7 +18189,7 @@ mod stage3_fpu_coverage {
         let hw0: u16 = 0xEC00 | (1 << 7) | (1 << 4);
         let hw1: u16 = 0x0A00 | 4;
         let cy = c.execute_one_wide_with_bus(hw0, hw1, &mut bus);
-        assert_eq!(cy, 5);
+        assert_eq!(cy, 4);
     }
 
     #[test]
@@ -25341,11 +25338,10 @@ mod stage2_thumb32_residue {
         let hw1: u16 = (0xFu16 << 12) | (3u16 << 8) | (0xFu16 << 4) | 1u16;
         let cy = c.execute_one_wide(hw0, hw1);
         assert_eq!(c.reg(3), 0x8000_0000);
-        // 32-bit dividend → bits=32 → cycles = 5 + (32-20)*7/11 = 5 + 84/11 = 5+7 = 12.
-        assert_eq!(cy, 12);
+        assert_eq!(cy, 11);
     }
 
-    /// SDIV with bits<=20 takes the floor-of-5 cycle path.
+    /// SDIV makes four quotient bits per cycle.
     #[test]
     fn sdiv_small_dividend_takes_5_cycles() {
         let mut c = CortexM33::for_test(0);
@@ -25369,8 +25365,7 @@ mod stage2_thumb32_residue {
         let cy = c.execute_one_wide(hw0, hw1);
         // -0x100000 / 3 = -0x55555 (truncated toward zero)
         assert_eq!(c.reg(3) as i32, (-0x10_0000i32) / 3);
-        // bits = 21 → cycles = 5 + (21-20)*7/11 = 5 + 7/11 = 5.
-        assert_eq!(cy, 5);
+        assert_eq!(cy, 8);
     }
 
     // ----- Misc REV / CLZ / SEL ----------------------------------------------
@@ -34449,7 +34444,7 @@ mod stage11_parallel_extend {
         let r = c.reg(0);
         assert_eq!(r & 0xFFFF, 0x7FFF, "lo saturates to +32767");
         assert_eq!(r >> 16, 0x8000, "hi saturates to -32768");
-        assert_eq!(cy, 2, "M33 measured: 2 cycles");
+        assert_eq!(cy, 1, "the result is late");
     }
 
     /// QSUB16: per-half saturating signed subtract. Lo: -30000 - +5000 →
@@ -34583,7 +34578,7 @@ mod stage11_parallel_extend {
         let cy = c.execute_one_wide(hw0, hw1);
         // 0x1000 + (-128) = 0x0F80.
         assert_eq!(c.reg(0), 0x0000_0F80);
-        assert_eq!(cy, 2, "M33 measured: 2 cycles");
+        assert_eq!(cy, 1, "the result is late");
     }
 
     /// UXTAH: Rd = Rn + zero_extend(rotated[15:0]). Same input as SXTAH

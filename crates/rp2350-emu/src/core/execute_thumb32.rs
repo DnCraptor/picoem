@@ -95,6 +95,14 @@ pub(crate) fn barrel_shift(val: u32, shift_type: u8, amount: u32, carry_in: bool
     }
 }
 
+/// The divider makes four quotient bits per clock, measured on A2.
+fn division_cycles(dividend: u32, divisor: u32) -> u32 {
+    match divisor.leading_zeros().checked_sub(dividend.leading_zeros()) {
+        Some(quotient_bits) => 4 + quotient_bits / 4,
+        None => 2,
+    }
+}
+
 // ============================================================================
 // Thumb-32 instruction handlers
 // ============================================================================
@@ -114,8 +122,13 @@ impl CortexM33 {
         let rd = ((hw1 >> 8) & 0xF) as usize;
         let imm12 = extract_imm12(hw0, hw1);
         let (imm32, te_carry) = thumb_expand_imm_c(imm12, self.regs.flag_c());
-        // M33 measured: 1 cycle (plain imm), 2 cycles (rotated imm)
-        let cy = if (imm12 >> 10) & 3 != 0 { 2 } else { 1 };
+        let rotated = imm12 >> 10 != 0;
+        let mov = op == 0b0010 && rn == 15;
+        let cy = if rotated && !mov {
+            self.shifter(rd, s)
+        } else {
+            1
+        };
 
         match op {
             // AND / TST / ANDS
@@ -321,7 +334,7 @@ impl CortexM33 {
                     self.regs.set_flag_q();
                 }
                 self.regs.r[rd] = (sat_low as u16 as u32) | ((sat_high as u16 as u32) << 16);
-                2 // Assumed equal to the other DSP operations. Not measured.
+                self.late(rd)
             }
             // SSAT — signed saturate (LSL: op=0b10000, ASR: op=0b10010)
             0b10000 | 0b10010 => {
@@ -426,13 +439,12 @@ impl CortexM33 {
         let (shifted, shift_carry) =
             barrel_shift(self.regs.r[rm], shift_type, shift_n, self.regs.flag_c());
 
-        // MOV.W/MVN.W (Rn=15): shift is the primary operation, always 1 cycle.
-        // Otherwise: LSL #0..=#2 = 1 cycle (barrel-shifter fast path); other
-        // shifts = 2 cycles.
-        let cy = if rn == 15 || (shift_type == 0 && shift_n <= 2) {
+        let mov = op == 0b0010 && rn == 15;
+        let short_shift = shift_type == 0 && shift_n <= 2;
+        let cy = if mov || short_shift {
             1
         } else {
-            2
+            self.shifter(rd, s)
         };
 
         match op {
@@ -512,7 +524,7 @@ impl CortexM33 {
                     (self.regs.r[rn], shifted)
                 };
                 self.regs.r[rd] = (top & 0xFFFF_0000) | (bottom & 0xFFFF);
-                2 // Assumed equal to the other DSP operations. Not measured.
+                self.late(rd)
             }
             // ADD / CMN
             0b1000 => {
@@ -704,7 +716,7 @@ impl CortexM33 {
             }
             _ => return 1, // undefined: signed word or size=11
         }
-        if load { self.loaded(rt) } else { 1 }
+        if load { self.late(rt) } else { 1 }
     }
 
     // -- Load/store multiple -------------------------------------------------
@@ -762,9 +774,14 @@ impl CortexM33 {
             };
         }
 
-        // Cost: 1 + N, plus 3 extra if PC was loaded
         let pc_loaded = load && reglist & (1 << 15) != 0;
-        1 + count + if pc_loaded { 3 } else { 0 }
+        if pc_loaded {
+            count + 4
+        } else if load {
+            self.late_list(reglist)
+        } else {
+            count
+        }
     }
 
     // -- Load/store dual, exclusive, table branch ----------------------------
@@ -988,7 +1005,10 @@ impl CortexM33 {
             self.regs.r[rn] = offset_addr;
         }
 
-        3 // M33 measured: 3 cycles (two word transfers)
+        if load {
+            self.late(rt2);
+        }
+        2
     }
 
     // -- Branches and miscellaneous control ----------------------------------
@@ -1449,7 +1469,7 @@ impl CortexM33 {
             }
             _ => return self.thumb32_undefined(hw0, hw1, bus),
         }
-        2 // M33 measured: 2 cycles (multiplier)
+        self.late(rd)
     }
 
     // -- Long multiply / divide (64-bit result) ------------------------------
@@ -1473,14 +1493,14 @@ impl CortexM33 {
                 let result = (self.regs.r[rn] as i32 as i64) * (self.regs.r[rm] as i32 as i64);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             (0b010, 0b0000) => {
                 // UMULL
                 let result = (self.regs.r[rn] as u64) * (self.regs.r[rm] as u64);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             (0b100, 0b0000) => {
                 // SMLAL
@@ -1489,7 +1509,7 @@ impl CortexM33 {
                 let result = (acc as i64).wrapping_add(product);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             (0b110, 0b0000) => {
                 // UMLAL
@@ -1498,33 +1518,20 @@ impl CortexM33 {
                 let result = acc.wrapping_add(product);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             (0b001, 0b1111) => {
                 // SDIV
                 let a = self.regs.r[rn] as i32;
                 let b = self.regs.r[rm] as i32;
                 self.regs.r[rd_hi] = if b == 0 { 0 } else { a.wrapping_div(b) as u32 };
-                // M33 measured: data-dependent early termination [1..12]
-                // Floor of 5 for all non-zero divisors, scaling to 12 for large dividends
-                let dividend_abs = if a < 0 {
-                    a.wrapping_neg() as u32
-                } else {
-                    a as u32
-                };
+                self.late(rd_hi);
+                // The divider counts the sign bits of a negative divisor as its zeros.
+                let divisor = if b < 0 { !b } else { b };
                 if b == 0 {
                     1
                 } else {
-                    let bits = if dividend_abs == 0 {
-                        0
-                    } else {
-                        32 - dividend_abs.leading_zeros()
-                    };
-                    if bits <= 20 {
-                        5
-                    } else {
-                        5 + (bits - 20) * 7 / 11
-                    }
+                    division_cycles(a.unsigned_abs(), divisor as u32)
                 }
             }
             (0b011, 0b1111) => {
@@ -1532,18 +1539,8 @@ impl CortexM33 {
                 let a = self.regs.r[rn];
                 let b = self.regs.r[rm];
                 self.regs.r[rd_hi] = a.checked_div(b).unwrap_or(0);
-                // M33 measured: data-dependent early termination [1..12]
-                // Floor of 5 for all non-zero divisors, scaling to 12 for large dividends
-                if b == 0 {
-                    1
-                } else {
-                    let bits = if a == 0 { 0 } else { 32 - a.leading_zeros() };
-                    if bits <= 20 {
-                        5
-                    } else {
-                        5 + (bits - 20) * 7 / 11
-                    }
-                }
+                self.late(rd_hi);
+                if b == 0 { 1 } else { division_cycles(a, b) }
             }
             // SMLALBB/BT/TB/TT: op1=100, op2=10xx
             (0b100, 0b1000..=0b1011) => {
@@ -1564,7 +1561,7 @@ impl CortexM33 {
                 let result = (acc as i64).wrapping_add(product);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             // SMLALD/SMLALDX: op1=100, op2=1100/1101
             (0b100, 0b1100 | 0b1101) => {
@@ -1588,7 +1585,7 @@ impl CortexM33 {
                 let result = (acc as i64).wrapping_add(p1).wrapping_add(p2);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             // SMLSLD/SMLSLDX: op1=101, op2=1100/1101
             (0b101, 0b1100 | 0b1101) => {
@@ -1612,7 +1609,7 @@ impl CortexM33 {
                 let result = (acc as i64).wrapping_add(p1).wrapping_sub(p2);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             // UMAAL: op1=110, op2=0110
             (0b110, 0b0110) => {
@@ -1622,7 +1619,7 @@ impl CortexM33 {
                     .wrapping_add(self.regs.r[rd_hi] as u64);
                 self.regs.r[rd_lo] = result as u32;
                 self.regs.r[rd_hi] = (result >> 32) as u32;
-                2 // M33 measured: 2 cycles (multiplier)
+                self.late_pair(rd_lo, rd_hi)
             }
             _ => self.thumb32_undefined(hw0, hw1, bus),
         }
@@ -1709,7 +1706,7 @@ impl CortexM33 {
                             self.regs.set_flag_q();
                         }
                         self.regs.r[rd] = saturate(result, overflow) as u32;
-                        2 // M33 measured: 2 cycles (DSP hardware)
+                        self.late(rd)
                     }
                     (0b00, 0b01) => {
                         // QDADD: Rd = saturate(Rm + saturate(2*Rn))
@@ -1725,7 +1722,7 @@ impl CortexM33 {
                             self.regs.set_flag_q();
                         }
                         self.regs.r[rd] = saturate(result, ov2) as u32;
-                        2 // M33 measured: 2 cycles (DSP hardware)
+                        self.late(rd)
                     }
                     (0b00, 0b10) => {
                         // QSUB: Rd = saturate(Rm - Rn)
@@ -1736,7 +1733,7 @@ impl CortexM33 {
                             self.regs.set_flag_q();
                         }
                         self.regs.r[rd] = saturate(result, overflow) as u32;
-                        2 // M33 measured: 2 cycles (DSP hardware)
+                        self.late(rd)
                     }
                     (0b00, 0b11) => {
                         // QDSUB: Rd = saturate(Rm - saturate(2*Rn))
@@ -1752,7 +1749,7 @@ impl CortexM33 {
                             self.regs.set_flag_q();
                         }
                         self.regs.r[rd] = saturate(result, ov2) as u32;
-                        2 // M33 measured: 2 cycles (DSP hardware)
+                        self.late(rd)
                     }
                     (0b01, 0b00) => {
                         // SEL: select bytes based on GE flags
@@ -1769,7 +1766,7 @@ impl CortexM33 {
                             }
                         }
                         self.regs.r[rd] = result;
-                        2 // M33 measured: 2 cycles (DSP hardware)
+                        self.late(rd)
                     }
                     _ => self.thumb32_undefined(hw0, hw1, bus),
                 }
@@ -1802,7 +1799,8 @@ impl CortexM33 {
                     _ => return self.thumb32_undefined(hw0, hw1, bus),
                 };
                 self.regs.r[rd] = result;
-                1 // M33 measured: 1 cycle (plain extend)
+                let two_bytes = matches!(ext, 0b010 | 0b011);
+                if two_bytes { self.late(rd) } else { 1 }
             } else {
                 // Extend-and-add (SXTAH, UXTAH, SXTAB, UXTAB)
                 let addend = self.regs.r[rn];
@@ -1830,7 +1828,7 @@ impl CortexM33 {
                     _ => return self.thumb32_undefined(hw0, hw1, bus),
                 };
                 self.regs.r[rd] = result;
-                2 // M33 measured: 2 cycles (DSP hardware)
+                self.late(rd)
             }
         } else {
             // -- Wide shifts by register (hw0[7]=0, hw1[7:4]=0000) --------------
@@ -1967,7 +1965,7 @@ impl CortexM33 {
             (r_lo, r_hi)
         };
         self.regs.r[rd] = (lo as u16 as u32) | ((hi as u16 as u32) << 16);
-        2 // M33 measured: 2 cycles (DSP hardware)
+        self.late(rd)
     }
 
     fn parallel_unsigned_16(
@@ -2058,7 +2056,7 @@ impl CortexM33 {
             (r_lo_i as u32, r_hi_i as u32)
         };
         self.regs.r[rd] = (lo as u16 as u32) | ((hi as u16 as u32) << 16);
-        2 // M33 measured: 2 cycles (DSP hardware)
+        self.late(rd)
     }
 
     fn parallel_8(&mut self, rd: usize, a: u32, b: u32, op: u8, modifier: u8) -> u32 {
@@ -2096,7 +2094,7 @@ impl CortexM33 {
             self.regs.set_ge_flags(ge);
         }
         self.regs.r[rd] = result;
-        2 // M33 measured: 2 cycles (DSP hardware)
+        self.late(rd)
     }
 
     // -- BL (branch with link) -----------------------------------------------

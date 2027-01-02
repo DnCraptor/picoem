@@ -33,6 +33,7 @@ pub(super) fn sources(hw0: u16, hw1: u16) -> u16 {
             _ => rn,
         },
         0xf380..=0xf39f if hw1 & 0xd000 == 0x8000 => rn, // MSR
+        0xee00..=0xee0f if hw1 & 0x0f10 == 0x0a10 => reg(hw1 >> 12), // VMOV Sn,Rt
         0xf800..=0xf9ff if hw0 & 0x80 == 0 && hw1 & 0x800 == 0 && hw0 & 15 != 15 => rn | rm,
         0xf800..=0xf9ff => rn,
         // The multiplier accepts an accumulator a cycle later than its operands.
@@ -74,9 +75,26 @@ pub(super) enum DataPort {
 }
 
 impl CortexM33 {
-    pub(super) fn loaded(&mut self, rt: usize) -> u32 {
-        self.issue.delayed = 1 << rt;
+    /// A one-clock operation whose result the next instruction must wait for.
+    pub(super) fn late(&mut self, rd: usize) -> u32 {
+        self.issue.delayed = 1 << rd;
         1
+    }
+
+    pub(super) fn late_pair(&mut self, lo: usize, hi: usize) -> u32 {
+        self.issue.delayed = 1 << lo | 1 << hi;
+        1
+    }
+
+    /// The last word of a register list arrives one clock late.
+    pub(super) fn late_list(&mut self, registers: u32) -> u32 {
+        self.issue.delayed = registers.checked_ilog2().map_or(0, |last| 1 << last);
+        registers.count_ones()
+    }
+
+    /// Cost of a data operation with a shifted register or a rotated constant.
+    pub(super) fn shifter(&mut self, rd: usize, sets_flags: bool) -> u32 {
+        if sets_flags { 2 } else { self.late(rd) }
     }
 }
 
@@ -143,6 +161,49 @@ mod tests {
             assert_eq!(measured(addr, &independent), 34 + extra);
             assert_eq!(measured(addr, &use_result), 50 + extra);
         }
+    }
+
+    #[test]
+    fn multiplier_and_shifter_results_arrive_one_clock_late() {
+        let late: [[u16; 2]; 8] = [
+            [0xfb03, 0xf205], // MUL r2,r3,r5
+            [0xfba3, 0x2805], // UMULL r2,r8,r3,r5
+            [0xfba3, 0x8205], // UMULL r8,r2,r3,r5
+            [0xeac3, 0x4205], // PKHBT r2,r3,r5,LSL #16
+            [0xea43, 0x1205], // ORR.W r2,r3,r5,LSL #4
+            [0xf443, 0x4280], // ORR.W r2,r3,#0x4000
+            [0xfaa3, 0xf285], // SEL r2,r3,r5
+            [0xee10, 0x2a10], // VMOV r2,s0
+        ];
+        for producer in late {
+            assert_eq!(measured(DATA, &[producer, ADD].concat().repeat(8)), 17);
+            assert_eq!(measured(DATA, &[producer, USE].concat().repeat(8)), 25);
+        }
+        let ready = [
+            [0xeb03, 0x0285], // ADD.W r2,r3,r5,LSL #2
+            [0xf44f, 0x4280], // MOV.W r2,#0x4000
+            [0xf3c3, 0x120f], // UBFX r2,r3,#4,#16
+        ];
+        for producer in ready {
+            assert_eq!(measured(DATA, &[producer, USE].concat().repeat(8)), 17);
+        }
+        let sets_flags = [0xea53, 0x1205]; // ORRS.W r2,r3,r5,LSL #4
+        assert_eq!(measured(DATA, &[sets_flags, USE].concat().repeat(8)), 25);
+    }
+
+    #[test]
+    fn a_register_list_takes_one_clock_per_word() {
+        let load_list = [0xe891, 0x0120]; // LDM.W r1,{r5,r8}
+        let use_last = [0xf108, 0x0401]; // ADD.W r4,r8,#1
+        let use_first = [0xf105, 0x0401]; // ADD.W r4,r5,#1
+        assert_eq!(
+            measured(DATA, &[load_list, use_first].concat().repeat(8)),
+            26
+        );
+        assert_eq!(
+            measured(DATA, &[load_list, use_last].concat().repeat(8)),
+            34
+        );
     }
 
     #[test]
