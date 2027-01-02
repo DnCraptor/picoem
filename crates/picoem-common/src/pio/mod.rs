@@ -437,6 +437,15 @@ impl PioBlock {
         self.merge_pin_outputs();
     }
 
+    /// [`Self::step_n_with_pins`] with somebody who looks at the block's
+    /// outputs after each of the `n` clocks.
+    pub fn step_n_seen(&mut self, n: u32, gpio_pins: u64, mut see: impl FnMut(u32)) {
+        for _ in 0..n {
+            self.step_with_pins(gpio_pins);
+            see(self.pad_out);
+        }
+    }
+
     #[inline]
     fn local_gpio_window(&self, gpio_pins: u64) -> u32 {
         (gpio_pins >> self.gpio_base) as u32

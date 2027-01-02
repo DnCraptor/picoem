@@ -413,7 +413,7 @@ impl SdCard {
 }
 
 /// Physical GPIOs of a card connected to a PIO block.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdPins {
     pub sck: u8,
     pub mosi: u8,

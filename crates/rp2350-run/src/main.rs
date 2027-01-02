@@ -2,6 +2,7 @@
 //! its UART on the console. What a board has around the chip is off unless
 //! its key says otherwise. See README.md.
 
+mod board;
 mod card;
 mod image;
 mod keys;
@@ -111,10 +112,8 @@ fn board(keys: &Keys) -> Result<Emulator, String> {
             SdBus::Spi(index) => emu.attach_sd(index, keys.sd_cs, store),
             SdBus::Pio => {
                 let pins = rp2350_emu::SdPins {
-                    sck: 6,
-                    mosi: 7,
-                    miso: 4,
                     cs: keys.sd_cs,
+                    ..keys.board.sd
                 };
                 emu.attach_sd_pins(pins, store);
             }

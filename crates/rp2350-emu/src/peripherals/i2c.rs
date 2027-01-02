@@ -137,6 +137,8 @@ pub struct I2cRegs {
     nvic_irq: u32,
     dreq_tx: u8,
     dreq_rx: u8,
+    /// Devices outside the chip that only take what is written to them.
+    sinks: Vec<u32>,
 }
 
 impl I2cRegs {
@@ -171,6 +173,7 @@ impl I2cRegs {
             nvic_irq,
             dreq_tx,
             dreq_rx,
+            sinks: Vec::new(),
         }
     }
 
@@ -178,7 +181,13 @@ impl I2cRegs {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let sinks = std::mem::take(&mut self.sinks);
         *self = Self::new(irq, dtx, drx);
+        self.sinks = sinks;
+    }
+
+    pub(crate) fn attach_sink(&mut self, address: u8) {
+        self.sinks.push(u32::from(address));
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -251,7 +260,8 @@ impl I2cRegs {
         self.raw_intr_stat |= INT_ACTIVITY | INT_START_DET;
         let slave = self.tar & 0x3FF;
         let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
-        let ack = !ten_bit && ALWAYS_ACK_ADDRS.contains(&slave);
+        let sink = self.sinks.contains(&slave);
+        let ack = !ten_bit && (sink || ALWAYS_ACK_ADDRS.contains(&slave));
         let is_read = (cmd & DATA_CMD_READ) != 0;
 
         if !ack {
@@ -269,6 +279,8 @@ impl I2cRegs {
             if self.rx_fifo.len() > (self.rx_tl as usize) {
                 self.raw_intr_stat |= INT_RX_FULL;
             }
+        } else if sink {
+            self.raw_intr_stat |= INT_TX_EMPTY;
         } else if self.tx_fifo.len() < I2C_FIFO_DEPTH {
             self.tx_fifo.push_back(cmd & 0xFF);
             if self.tx_fifo.len() <= self.tx_tl as usize {
@@ -1123,6 +1135,27 @@ mod tests {
 
     /// reset() returns to power-on defaults preserving the wiring
     /// constants (irq, dreq tx/rx).
+    #[test]
+    fn a_sink_takes_more_than_a_fifo_and_stays_after_a_reset() {
+        let mut i = i0();
+        let mut irqs = 0u64;
+        i.attach_sink(0x18);
+        i.reset();
+        i.write32(IC_TAR, 0x18, 0, &mut irqs);
+        i.write32(IC_ENABLE, 1, 0, &mut irqs);
+        for _ in 0..3 * I2C_FIFO_DEPTH {
+            i.write32(IC_DATA_CMD, 0x55, 0, &mut irqs);
+        }
+        i.write32(IC_DATA_CMD, DATA_CMD_STOP, 0, &mut irqs);
+        let raw = i.read32(IC_RAW_INTR_STAT);
+        assert_eq!(raw & INT_TX_ABRT, 0);
+        assert_eq!(
+            raw & (INT_TX_EMPTY | INT_STOP_DET),
+            INT_TX_EMPTY | INT_STOP_DET
+        );
+        assert!(i.tx_fifo.is_empty());
+    }
+
     #[test]
     fn reset_preserves_wiring_constants() {
         let mut i = i0();

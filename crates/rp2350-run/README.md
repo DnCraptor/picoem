@@ -21,19 +21,20 @@ Omit the device key to leave that device disconnected. `PSRAM_CS=0` and `SD_CS=0
 
 | Key | |
 |---|---|
+| `BOARD=M1` | which pins all below is at, see Boards; `M2` if not given |
 | `FLASH=4` | a flash chip on chip select 0: 1, 2, 4, 8 or 16 MB. It can be erased and programmed; the file is not changed |
 | `FLASH_FILE=FILE` | what the flash holds from one run to the next: read at the start if the file is there, the image over it, and written at the end |
 | `PSRAM=8` | a PSRAM chip on chip select 1: 2, 4, 8 or 16 MB |
 | `PSRAM_CS=47` | GPIO wired to PSRAM CS1n. Valid pins are 0, 8, 19 and 47. Omit this key to connect CS1n directly. |
-| `SD=PATH` | an SD card. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
-| `SD_BUS=SPI1` | `SPI0` (default, also `SPI`), `SPI1` or `PIO`. The PIO wiring is SCK 6, MOSI 7, MISO 4. |
+| `SD=PATH` | an SD card on the board's SPI. An image file is read and written. Of a folder, a FAT32 card is made in memory: what the firmware writes there is gone at the end |
+| `SD_BUS=SPI1` | `SPI0`, `SPI1`, or `PIO` for a firmware that drives the card at the board's pins by a PIO program. The board's SPI if not given |
 | `TIMING=64` | Model flash and PSRAM wait states from the QMI registers, in steps of 1 to 1024 clocks. The default omits these wait states. |
-| `SD_CS=5` | GPIO 0 through 47 for chip select. The default is GPIO5. |
-| `SCREEN=HDMI` | a monitor on HSTX, GPIO 12 to 19, on the HDMI socket or, `SCREEN=VGA`, on the VGA one |
-| `SOUND=PWM` | a listener at the sound's pins: the PWM of GPIO 10 and 11 or, `SOUND=I2S`, a DAC with the data on GPIO 9, BCLK on 10, LRCK on 11 |
-| `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |
-| `MOUSE=1` | a PS/2 mouse with a wheel, CLK on GPIO 0, DAT on 1. A console on UART0 has the same pins |
-| `PAD=1` | NES pad with the Murr M2 wiring, equivalent to `PAD=20,21,26`. Use `PAD=CLK,LATCH,DATA` for other GPIOs, such as `PAD=20,26,21` for Pico PlayStation or `PAD=14,15,16` for M1. |
+| `SD_CS=5` | GPIO 0 through 47 for chip select, the board's if not given |
+| `SCREEN=HDMI` | a monitor on the HDMI socket or, `SCREEN=VGA`, on the VGA one; from HSTX or from a PIO block, whichever the board has there |
+| `SOUND=PWM` | a listener at the sound's pins: two PWM outputs or, `SOUND=I2S`, a DAC |
+| `KEYBOARD=1` | a PS/2 keyboard |
+| `MOUSE=1` | a PS/2 mouse with a wheel. A console on UART0 has the same pins as this or the keyboard |
+| `PAD=1` | an NES pad at the board's pins, or at others with `PAD=CLK,LATCH,DATA`, such as `PAD=20,26,21` for Pico PlayStation |
 | `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK`, `COMPUTER`, or a serial adapter, `ACM` or `CH340`. A script can change it |
 | `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
 | `USB_SERIAL=PORT` | what is at the other end of the serial adapter in the USB port: a program at that TCP port of this computer |
@@ -73,9 +74,22 @@ external memories and attached devices survive the reboot. A script
 can wait for a second banner without starting another process. Selective
 domain resets and a ROM request to enter BOOTSEL remain separate cases.
 
-The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
-detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,
-GPIO 9 to 11 with `PWM`.
+With `SCREEN` and `SOUND` a firmware's detection by the pins works too: the
+first two pins of the video are held low with `VGA`, the sound's with `PWM`.
+
+## Boards
+
+| `BOARD` | Board | Video | SD: SCK MOSI MISO CS | Keyboard, mouse: CLK, DAT | Pad: CLK LATCH DATA | I2S: data BCLK LRCK | PWM |
+|---|---|---|---|---|---|---|---|
+| `M2` | Murmulator 2.0 | HSTX 12-19 | SPI0 6 7 4 5 | 2 3, 0 1 | 20 21 26 | 9 10 11 | 10 11 |
+| `M1` | Murmulator 1.x | PIO 6-13 | SPI0 2 3 4 5 | 0 1, 14 15 | 14 15 16 | 26 27 28 | 26 27 |
+| `PC` | Olimex RP2040-PICO-PC | HSTX 12-19 | SPI0 6 7 4 22 | 0 1, 2 3 | 5 9 20 | | 27 28 |
+| `RP2350PC` | Olimex RP2350pc | HSTX 12-19 | SPI1 10 11 24 9 | | | 31 30 29 | |
+| `PIZERO` | Waveshare RP2350-PiZero | PIO 32-39 | SPI1 30 31 40 43 | 2 3, 0 1 | 4 5 7 | 10 11 12 | 10 11 |
+| `CORE2` | FRANK Core 2 | HSTX 12-19 | SPI0 6 7 4 5 | | | 9 10 11 | |
+
+`RP2350PC` and `CORE2` have HDMI only. The RP2350pc's sound chip, an ES8311,
+takes what is written by I2C and has no effect on the samples that are recorded.
 
 The run:
 

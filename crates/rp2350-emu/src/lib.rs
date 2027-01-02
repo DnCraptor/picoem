@@ -11,6 +11,7 @@ pub mod irq;
 pub mod memory;
 pub mod peripherals;
 pub mod pio;
+mod pio_screen;
 pub mod sio;
 pub mod threaded;
 
@@ -344,6 +345,8 @@ pub struct Emulator {
     pub step_quantum: u32,
     /// An SD card at the pins of a PIO block, see [`Self::attach_sd_pins`].
     sd_at_pins: Option<Box<peripherals::sdcard::SdAtPins>>,
+    /// Who looks at the picture that a PIO block sends.
+    pio_screen: Option<Box<pio_screen::PioScreen>>,
     /// Execution model chosen at build time; cannot change
     /// post-construction. Dispatch for [`Self::step`] / [`Self::run`] /
     /// [`Self::run_quantum`] branches on this.
@@ -573,6 +576,12 @@ impl Emulator {
         )));
     }
 
+    /// A device at I2C `n` that takes what is written to it and reads as 0xFF.
+    /// Not modelled by the threaded runtime.
+    pub fn attach_i2c_sink(&mut self, n: usize, address: u8) {
+        self.bus.i2c[n].attach_sink(address);
+    }
+
     /// A host at UART `n`'s TX pin, from now on.
     pub fn uart_listen(&mut self, n: usize) {
         self.bus.uart[n].listen();
@@ -614,6 +623,20 @@ impl Emulator {
     /// the threaded runtime: there the HSTX does nothing.
     pub fn hstx_listen(&mut self) {
         self.bus.hstx.listen();
+    }
+
+    /// A host at eight GPIOs from `first` on, to which a PIO block sends a
+    /// picture of `dot_hz` pixels a second. A pixel begins when the GPIO
+    /// `first + start` rises. Not modelled by the threaded runtime.
+    pub fn pio_screen_listen(&mut self, first: u8, start: u8, dot_hz: u32) {
+        self.pio_screen = Some(Box::new(pio_screen::PioScreen::new(first, start, dot_hz)));
+    }
+
+    /// The levels of those GPIOs (the first is bit 0) in ten parts of each
+    /// pixel since the last call.
+    pub fn pio_screen_take_sent(&mut self) -> Vec<[u8; 10]> {
+        let screen = self.pio_screen.as_mut();
+        screen.map_or_else(Vec::new, |s| std::mem::take(&mut s.sent))
     }
 
     /// What has gone through the HSTX's output shift register since the last
@@ -1069,6 +1092,7 @@ impl Emulator {
             clock: seeded_clock,
             step_quantum: self.step_quantum,
             sd_at_pins: None,
+            pio_screen: None,
             execution_model: ExecutionModel::Serial,
             threaded: None,
             panic_info: None,
@@ -1165,6 +1189,8 @@ impl Emulator {
     fn tick_pio(&mut self, cycles: u32) {
         let gpio_pins = self.gpio_read_all();
         let resets = self.bus.resets_state;
+        let hz = self.pio_screen.as_ref().map_or(0, |_| self.sys_clk_hz());
+        let mut screen = self.pio_screen.as_deref_mut();
         let mut card = self.sd_at_pins.as_deref_mut().and_then(|card| {
             card.select(self.bus.pads_bank0.chip_select_levels())
                 .then_some(card)
@@ -1184,6 +1210,12 @@ impl Emulator {
                     card.see(u64::from(out) << base);
                     others | card.level()
                 });
+            } else if let Some(screen) = &mut screen
+                && (u64::from(pio.pad_oe) << base) >> screen.first & 0xFF == 0xFF
+            {
+                screen.at_clock(hz);
+                let shift = screen.first - base;
+                pio.step_n_seen(cycles, gpio_pins, |out| screen.see((out >> shift) as u8));
             } else {
                 pio.step_n_with_pins(cycles, gpio_pins);
             }
@@ -1702,6 +1734,7 @@ impl EmulatorBuilder {
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
             sd_at_pins: None,
+            pio_screen: None,
             execution_model: self.execution,
             #[cfg(all(
                 feature = "threading",

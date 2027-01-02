@@ -5,6 +5,9 @@ use rp2350_emu::peripherals::io_bank0::GPIO_COUNT;
 pub const USAGE: &str = "usage: rp2350-run IMAGE [KEY=VALUE]...
   IMAGE        .uf2, .elf or .bin (for the start of the flash)
 External devices are optional. GPIO0 is a valid chip select.
+  BOARD=M2     whose pins all that follows is at: M2 (Murmulator 2.0, also if
+               not given), M1 (Murmulator 1.x), PC (Olimex PICO-PC),
+               RP2350PC (Olimex), PIZERO (Waveshare), CORE2 (FRANK)
   FLASH=4      a flash chip of 4 MB on chip select 0 (1, 2, 4, 8, 16)
   FLASH_FILE=FILE
                what the flash holds, from the last run: read at the start if
@@ -13,15 +16,15 @@ External devices are optional. GPIO0 is a valid chip select.
   PSRAM_CS=47  check CS1n wiring on GPIO 0, 8, 19 or 47 (omit to skip the check)
   SD=PATH      an SD card: an image, which is written to as well, or
                a folder, whose files are copied to a FAT32 card in memory
-  SD_BUS=SPI0  SPI0 (default), SPI1, or PIO on GPIO 6/7/4
-  SD_CS=5      chip-select GPIO 0 to 47, 5 if not given
+  SD_BUS=SPI0  SPI0, SPI1, or PIO at the same pins; the board's SPI if not given
+  SD_CS=5      chip-select GPIO 0 to 47, the board's if not given
   TIMING=1     follow the QMI registers and step peripherals every clock, or
                every N clocks with TIMING=N (up to 1024), which is faster
-  SCREEN=HDMI  a monitor on GPIO 12 to 19 (HDMI, VGA)
-  SOUND=PWM    a listener at the sound (PWM: GPIO 10 and 11; I2S: 9 to 11)
-  KEYBOARD=1   a PS/2 keyboard on GPIO 2 and 3
-  MOUSE=1      a PS/2 mouse on GPIO 0 and 1, where the console's UART is too
-  PAD=1        an NES pad on GPIO 20, 21 and 26, or PAD=CLK,LATCH,DATA
+  SCREEN=HDMI  a monitor (HDMI, VGA)
+  SOUND=PWM    a listener at the sound (PWM, I2S)
+  KEYBOARD=1   a PS/2 keyboard
+  MOUSE=1      a PS/2 mouse
+  PAD=1        an NES pad, or PAD=CLK,LATCH,DATA at other pins
   USB=KEYBOARD what is in the USB port at the start (KEYBOARD, MOUSE, STICK,
                COMPUTER, and the serial adapters ACM and CH340); a script can
                change it
@@ -41,6 +44,8 @@ the run:
   RECORD=FILE  the sound as WAV
   DUMP=FILE    at the end, the SRAM as from 0x20000000
   BOOTROM=FILE another boot ROM than the one inside, of roms/rp2350";
+
+use crate::board::{BOARDS, Board};
 
 /// The cable that is plugged in, of the two that a board has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,10 +94,10 @@ pub struct PadPins {
 }
 
 impl PadPins {
-    fn parse(value: &str) -> Result<Option<Self>, String> {
+    fn parse(value: &str, here: Option<Self>) -> Result<Option<Self>, String> {
         let pins = match value {
             "0" => return Ok(None),
-            "1" => "20,21,26",
+            "1" => return Ok(here),
             pins => pins,
         };
         let invalid =
@@ -111,6 +116,7 @@ impl PadPins {
 
 #[derive(Debug)]
 pub struct Keys {
+    pub board: &'static Board,
     pub image: String,
     pub bootrom: Option<String>,
     /// MB
@@ -197,7 +203,15 @@ pub fn text(value: &str) -> Vec<u8> {
 
 impl Keys {
     pub fn parse(args: &[String]) -> Result<Self, String> {
+        // Other keys' defaults are the board's, wherever it stands
+        let mut board = &BOARDS[0];
+        for value in args.iter().filter_map(|arg| arg.strip_prefix("BOARD=")) {
+            let boards = BOARDS.each_ref().map(|b| (b.name, b));
+            board = one_of("BOARD", value, &boards)?.unwrap_or(&BOARDS[0]);
+        }
+        let mut no_pad = false;
         let mut keys = Keys {
+            board,
             image: String::new(),
             bootrom: None,
             flash: 0,
@@ -205,8 +219,8 @@ impl Keys {
             psram: 0,
             psram_cs: None,
             sd: None,
-            sd_cs: 5,
-            sd_bus: SdBus::Spi(0),
+            sd_cs: board.sd.cs,
+            sd_bus: SdBus::Spi(board.sd_spi),
             timing: 0,
             screen: None,
             sound: None,
@@ -237,6 +251,7 @@ impl Keys {
                 gpio_number(value).ok_or_else(|| format!("{key}={value} needs a GPIO from 0 to 47"))
             };
             match key {
+                "BOARD" => {}
                 "FLASH" => keys.flash = megabytes(key, value, &[1, 2, 4, 8, 16])?,
                 "FLASH_FILE" => {
                     keys.flash_file = (!matches!(value, "" | "0")).then(|| value.into())
@@ -257,13 +272,13 @@ impl Keys {
                         key,
                         value,
                         &[
-                            ("SPI", SdBus::Spi(0)),
+                            ("SPI", SdBus::Spi(board.sd_spi)),
                             ("SPI0", SdBus::Spi(0)),
                             ("SPI1", SdBus::Spi(1)),
                             ("PIO", SdBus::Pio),
                         ],
                     )?
-                    .unwrap_or(SdBus::Spi(0));
+                    .unwrap_or(SdBus::Spi(board.sd_spi));
                 }
                 "SCREEN" => {
                     keys.screen =
@@ -274,7 +289,10 @@ impl Keys {
                 }
                 "KEYBOARD" => keys.keyboard = on(key, value)?,
                 "MOUSE" => keys.mouse = on(key, value)?,
-                "PAD" => keys.pad = PadPins::parse(value)?,
+                "PAD" => {
+                    keys.pad = PadPins::parse(value, board.pad)?;
+                    no_pad = value == "1" && board.pad.is_none();
+                }
                 "USB" => keys.usb = one_of(key, value, &USB)?,
                 "STICK" => keys.stick = (!matches!(value, "" | "0")).then(|| value.into()),
                 "USB_SERIAL" => keys.usb_serial = tcp(key, value)?,
@@ -308,6 +326,26 @@ impl Keys {
         }
         if keys.psram_cs.is_some() && keys.psram == 0 {
             return Err("PSRAM_CS without PSRAM".into());
+        }
+        let lacks = [
+            (
+                "SCREEN=VGA",
+                keys.screen == Some(Screen::Vga) && !board.video.vga,
+            ),
+            (
+                "SOUND=I2S",
+                keys.sound == Some(Sound::I2s) && board.i2s.is_none(),
+            ),
+            (
+                "SOUND=PWM",
+                keys.sound == Some(Sound::Pwm) && board.pwm.is_none(),
+            ),
+            ("KEYBOARD", keys.keyboard && board.keyboard.is_none()),
+            ("MOUSE", keys.mouse && board.mouse.is_none()),
+            ("PAD", no_pad),
+        ];
+        if let Some((key, _)) = lacks.iter().find(|(_, lacks)| *lacks) {
+            return Err(format!("{key}: BOARD={} has no such socket", board.name));
         }
         if keys.picture.is_some() && keys.screen.is_none() {
             return Err("PICTURE without SCREEN".into());
@@ -345,6 +383,9 @@ mod tests {
             parse(&["a.uf2", "SD=c:\\card"]).unwrap().sd.unwrap(),
             "c:\\card"
         );
+        assert_eq!((k.board.name, k.board.sd.cs), ("M2", 5));
+        let k = parse(&["a.uf2", "BOARD=PIZERO"]).unwrap();
+        assert_eq!((k.sd_bus, k.sd_cs), (SdBus::Spi(1), 43));
         let k = parse(&["a.uf2", "SCREEN=vga", "SOUND=0", "MOUSE=1"]).unwrap();
         assert_eq!((k.screen, k.sound), (Some(Screen::Vga), None));
         assert!(k.mouse && k.usb.is_none());
@@ -372,13 +413,19 @@ mod tests {
 
     #[test]
     fn pad_wiring_uses_clock_latch_data_order() {
-        assert_eq!(PadPins::parse("0").unwrap(), None);
-        assert_eq!(PadPins::parse("1"), PadPins::parse("20,21,26"));
+        assert_eq!(parse(&["a.uf2", "PAD=0"]).unwrap().pad, None);
+        let pad = |keys: &[&str]| {
+            let pad = parse(&[&["a.uf2"], keys].concat()).unwrap().pad.unwrap();
+            (pad.clock, pad.latch, pad.data)
+        };
+        assert_eq!(pad(&["PAD=1"]), (20, 21, 26));
+        assert_eq!(pad(&["PAD=1", "BOARD=M1"]), (14, 15, 16));
+        assert_eq!(pad(&["PAD=1,2,3", "BOARD=CORE2"]), (1, 2, 3));
         let pad = parse(&["test.uf2", "PAD=20,26,21"]).unwrap().pad.unwrap();
         assert_eq!((pad.clock, pad.latch, pad.data), (20, 26, 21));
-        assert!(PadPins::parse("32,45,47").is_ok());
+        assert!(PadPins::parse("32,45,47", None).is_ok());
         for pins in ["20,21", "20,21,22,23", "20,20,21", "0,48,1", "clk,1,2"] {
-            assert!(PadPins::parse(pins).is_err());
+            assert!(PadPins::parse(pins, None).is_err());
         }
     }
 
@@ -410,6 +457,9 @@ mod tests {
         assert!(parse(&["a.uf2", "FLSH=4"]).is_err());
         assert!(parse(&["a.uf2", "SD_CS=48"]).is_err());
         assert!(parse(&["FLASH=4"]).is_err());
+        assert!(parse(&["a.uf2", "BOARD=M3"]).is_err());
+        assert!(parse(&["a.uf2", "BOARD=CORE2", "PAD=1"]).is_err());
+        assert!(parse(&["a.uf2", "BOARD=PC", "SOUND=I2S"]).is_err());
         assert!(parse(&["a.uf2", "FLASH_FILE=f"]).is_err());
         assert!(parse(&["a.uf2", "SCREEN=CGA"]).is_err());
         assert!(parse(&["a.uf2", "KEYBOARD=yes"]).is_err());
