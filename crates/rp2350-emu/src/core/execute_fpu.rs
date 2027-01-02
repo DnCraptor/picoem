@@ -1105,6 +1105,7 @@ impl CortexM33 {
                     self.regs.xpsr = (self.regs.xpsr & 0x0FFF_FFFF) | nzcv;
                 } else {
                     self.regs.r[rt] = self.regs.fpscr;
+                    return self.late(rt);
                 }
             } else {
                 // VMSR FPSCR, Rt — write ARM register to FPSCR
@@ -1123,6 +1124,7 @@ impl CortexM33 {
         } else {
             // VMOV Rt, Sn — FPU → ARM
             self.regs.r[rt] = self.regs.s[sn].to_bits();
+            return self.late(rt);
         }
         1
     }
@@ -1218,7 +1220,7 @@ impl CortexM33 {
         if writeback {
             self.regs.r[rn] = adjusted;
         }
-        words as u32 + u32::from(load)
+        words as u32
     }
 
     /// Flush lazy FP context.

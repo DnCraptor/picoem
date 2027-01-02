@@ -399,7 +399,7 @@ mod dp_shifted_reg {
         let (hw0, hw1) = encode_dp_shifted_reg(0b1000, false, 1, 0, 2, 0b00, 3);
         let cy = c.execute_one_wide(hw0, hw1);
         assert_eq!(c.reg(0), 1 + (2 << 3));
-        assert_eq!(cy, 2); // slow path
+        assert_eq!(cy, 1); // the result is late
     }
 
     /// TST with shifted reg (line 399 true: s && rd==15).
@@ -1497,10 +1497,10 @@ mod long_multiply {
         let hw0: u16 = 0xFB90u16 | 1;
         let hw1: u16 = 0xF000u16 | 0x00F0 | 2;
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 5);
+        assert_eq!(cy, 2);
     }
 
-    /// SDIV large dividend → bits > 20 → line 1342 true.
+    /// SDIV with a quotient of 21 bits.
     #[test]
     fn sdiv_large_dividend() {
         let mut c = CortexM33::for_test(0);
@@ -1508,10 +1508,7 @@ mod long_multiply {
         c.set_reg(2, 1);
         let hw0: u16 = 0xFB90u16 | 1;
         let hw1: u16 = 0xF000u16 | 0x00F0 | 2;
-        let cy = c.execute_one_wide(hw0, hw1);
-        // bits=21, cycles = 5 + (21-20)*7/11 = 5 + 0 = 5 (truncated).
-        // bits=21 gives 5+(1*7/11)=5. Try larger.
-        let _ = cy;
+        assert_eq!(c.execute_one_wide(hw0, hw1), 9);
     }
 
     /// UDIV zero dividend (line 1355 false) — bits == 0.
@@ -1523,7 +1520,7 @@ mod long_multiply {
         let hw0: u16 = 0xFBB0u16 | 1;
         let hw1: u16 = 0xF000u16 | 0x00F0 | 2;
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 5);
+        assert_eq!(cy, 2);
     }
 
     /// UDIV large dividend (line 1356 true).
@@ -2961,11 +2958,11 @@ mod more_coverage {
 mod rotation_cycle_paths {
     // ===========================================================================
     // These tests use the rotation-mode ThumbExpandImm (imm12 >> 10 != 0) to
-    // push the 2-cycle branch of line 113 in thumb32_dp_modified_imm.
+    // check that the operation takes one cycle and its result is late.
 
     use super::*;
 
-    /// AND.W with rotated imm → 2 cycle path.
+    /// AND.W rotated imm.
     #[test]
     fn and_w_rotated() {
         let mut c = CortexM33::for_test(0);
@@ -2973,7 +2970,7 @@ mod rotation_cycle_paths {
         // imm12 = 0x400 → 0x8000_0000
         let (hw0, hw1) = encode_dp_mod_imm(0b0000, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// BIC.W rotated imm.
@@ -2983,7 +2980,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0xFFFF_FFFF);
         let (hw0, hw1) = encode_dp_mod_imm(0b0001, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// ORR.W rotated imm.
@@ -2993,7 +2990,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b0010, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// ORN.W rotated imm.
@@ -3003,7 +3000,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b0011, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// EOR.W rotated imm.
@@ -3013,7 +3010,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0xFFFF_FFFF);
         let (hw0, hw1) = encode_dp_mod_imm(0b0100, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// ADD.W rotated imm.
@@ -3023,7 +3020,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b1000, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// ADC.W rotated imm.
@@ -3033,7 +3030,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b1010, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// SBC.W rotated imm.
@@ -3043,7 +3040,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b1011, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// SUB.W rotated imm.
@@ -3053,7 +3050,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0x8000_0000);
         let (hw0, hw1) = encode_dp_mod_imm(0b1101, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 
     /// RSB.W rotated imm.
@@ -3063,7 +3060,7 @@ mod rotation_cycle_paths {
         c.set_reg(1, 0);
         let (hw0, hw1) = encode_dp_mod_imm(0b1110, false, 1, 0, 0x400);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 2);
+        assert_eq!(cy, 1);
     }
 }
 

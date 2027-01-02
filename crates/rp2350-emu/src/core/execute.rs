@@ -512,7 +512,7 @@ impl CortexM33 {
         let base = self.read_pc() & !3;
         let addr = base.wrapping_add(imm8 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        self.loaded(rt)
+        self.late(rt)
     }
 
     // ========================================================================
@@ -553,28 +553,28 @@ impl CortexM33 {
                 // LDRSB Rt, [Rn, Rm]
                 let val = self.bus_read8(addr, bus) as i8 as i32 as u32;
                 self.regs.r[rt] = val;
-                self.loaded(rt)
+                self.late(rt)
             }
             0b100 => {
                 // LDR Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read32(addr, bus);
-                self.loaded(rt)
+                self.late(rt)
             }
             0b101 => {
                 // LDRH Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
-                self.loaded(rt)
+                self.late(rt)
             }
             0b110 => {
                 // LDRB Rt, [Rn, Rm]
                 self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
-                self.loaded(rt)
+                self.late(rt)
             }
             _ => {
                 // 0b111: LDRSH Rt, [Rn, Rm]
                 let val = self.bus_read16(addr, bus) as i16 as i32 as u32;
                 self.regs.r[rt] = val;
-                self.loaded(rt)
+                self.late(rt)
             }
         }
     }
@@ -610,7 +610,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        self.loaded(rt)
+        self.late(rt)
     }
 
     /// STRB Rt, [Rn, #imm5] (01110_imm5_Rn_Rt).
@@ -640,7 +640,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5);
         self.regs.r[rt] = self.bus_read8(addr, bus) as u32;
-        self.loaded(rt)
+        self.late(rt)
     }
 
     /// STRH Rt, [Rn, #imm5*2] (10000_imm5_Rn_Rt).
@@ -670,7 +670,7 @@ impl CortexM33 {
         let imm5 = ((opcode >> 6) & 0x1F) as u32;
         let addr = self.regs.r[rn].wrapping_add(imm5 << 1);
         self.regs.r[rt] = self.bus_read16(addr, bus) as u32;
-        self.loaded(rt)
+        self.late(rt)
     }
 
     // ========================================================================
@@ -702,7 +702,7 @@ impl CortexM33 {
         let imm8 = (opcode & 0xFF) as u32;
         let addr = self.regs.sp().wrapping_add(imm8 << 2);
         self.regs.r[rt] = self.bus_read32(addr, bus);
-        self.loaded(rt)
+        self.late(rt)
     }
 
     // ========================================================================
@@ -782,9 +782,7 @@ impl CortexM33 {
                     }
                 }
                 bus.set_burst_mode(false);
-                // M33 K-delta steady-state: 1+N for all N (the halt-step
-                // 2*N for N<=2 includes debug pipeline disruption).
-                1 + count
+                count
             }
             0b0110 => {
                 // CPS: CPSIE/CPSID — affects PRIMASK/FAULTMASK
@@ -849,7 +847,11 @@ impl CortexM33 {
                 }
                 bus.set_burst_mode(false);
                 self.regs.set_sp(addr);
-                if pop_pc { 1 + count + 3 } else { 1 + count }
+                if pop_pc {
+                    count + 4
+                } else {
+                    self.late_list(reglist)
+                }
             }
             0b1110 => {
                 // BKPT #imm8 — halt the core for debugger inspection.
@@ -924,7 +926,7 @@ impl CortexM33 {
         bus.set_burst_mode(false);
         // Writeback
         self.regs.r[rn] = addr;
-        1 + count
+        count
     }
 
     /// LDM Rn!, {reglist} (11001_Rn_reglist).
@@ -932,7 +934,6 @@ impl CortexM33 {
     pub(crate) fn thumb16_ldm<B: CoreBus>(&mut self, opcode: u16, _hw1: u16, bus: &mut B) -> u32 {
         let rn = ((opcode >> 8) & 0x7) as usize;
         let reglist = (opcode & 0xFF) as u32;
-        let count = reglist.count_ones();
         let mut addr = self.regs.r[rn];
 
         bus.set_burst_mode(true);
@@ -947,7 +948,7 @@ impl CortexM33 {
         if reglist & (1 << rn) == 0 {
             self.regs.r[rn] = addr;
         }
-        1 + count
+        self.late_list(reglist)
     }
 
     // ========================================================================
